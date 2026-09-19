@@ -4,21 +4,34 @@
 
 ## H4에서
 - testkit 자체 테스트에 `Client::check_engine_version`을 포함한다: 목 서버 버전 `v0.79.9` → `Error::UnsupportedEngine`, `v0.107.0` → 성공, 요청에 `authorization: Bearer <token>` 메타데이터가 실림. (H2에서는 서버가 없어 RPC 경로를 검증하지 못했다.)
+- 같은 테스트에서 gzip 협상도 확인한다: 요청 헤더 `grpc-encoding: gzip`, `grpc-accept-encoding`에 gzip 포함 (설계 §5.2, H2에서 미검증).
 
-## H5 또는 H7에서
+## H5에서
+- 수신 루프는 `retry::StreamErrorClass`의 네 분류를 모두 처리한다: `Transient`(무한 재연결), `Fatal`(오류 반환), `Other`(연속 10회 후 오류), `StopClean`(`Cancelled` — 오류 없이 종료). `retry`의 항목별 `#[allow(dead_code)]`를 제거한다.
+- 워커 시작 순서의 첫 단계로 `Client::check_engine_version`을 호출한다.
+
+## H5·H7에서 (RPC 호출부 공통)
+- `retry::unary`로 감싸는 호출은 `tonic::Request::set_timeout(retry::UNARY_ATTEMPT_TIMEOUT)`로 `grpc-timeout` 헤더도 보낸다 — 로컬 타임아웃만으로는 엔진이 버려진 호출을 계속 처리한다(Go의 `WithPerRetryTimeout`은 서버에도 기한을 전달).
 - `/v1.V1Dispatcher/…` 경로 테스트를 `crates/hatchet-proto/tests/grpc_paths.rs`에 추가 (처음 그 서비스를 쓰는 단계에서).
+
+## H7에서
+- 워커 없이 트리거만 하는 사용자는 버전 확인을 거치지 않는다. 첫 RPC 전에 한 번 확인할지(지연 1회) 문서로만 안내할지 결정한다.
 
 ## H8에서
 - 통합 테스트는 feature 또는 `#[ignore]`로 분리해 `check` 잡의 `cargo test --workspace`가 Docker를 요구하지 않게 한다.
+- hatchet-lite가 돌려주는 실제 버전 문자열이 `version::ensure_supported`의 파서를 통과하는지 확인한다(Go SDK는 파싱 실패를 "지원함"으로 취급하지만 우리는 오류다 — `+build` 접미사 등).
 
 ## H9에서
 - 각 크레이트 패키지에 라이선스 파일·README 포함, `readme`·`keywords`·`categories`·`documentation` 메타데이터, `hatchet-proto` path 의존성에 `version` 병기.
 - `hatchet-proto` 패키지에 상위 Hatchet MIT 고지(`api-contracts/LICENSE`)를 포함한다 — 생성 코드가 상위 proto 주석을 그대로 담은 파생물이다.
 - CI에 `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` 잡, `[package.metadata.docs.rs] all-features = true`.
 - README/CHANGELOG에 "`hatchet-proto`는 prost·tonic을 재노출하므로 그 메이저 버전 변경은 breaking"을 명시. 복사한 Hatchet 버전을 `pub const`로 노출할지 검토.
+- README의 "Go SDK와의 차이"에 네임스페이스 규칙을 적는다: 이미 `_`로 끝나면 덧붙이지 않는다(Python·TypeScript와 같음, Go는 `dev_` → `dev__`).
+- `hatchet-client`의 TLS를 feature로 노출한다: `tls`(기본 켜짐) / `tls-ring` / `tls-aws-lc` / `tls-webpki-roots`. gzip 끄기 옵션(Go의 `DisableGzipCompression`)은 MVP 이후.
 - `examples/` 위치 결정 (`crates/hatchet-client/examples/` 또는 워크스페이스 멤버).
 
 ## 언제든 (유지보수자 전용 경로, 낮은 우선순위)
 - `xtask`의 `vendor::install`·`codegen::run`은 대상 디렉터리를 먼저 지운다. 중간 실패 시 부분 상태가 남는다(git으로 복구 가능). 고친다면 임시 디렉터리에 만든 뒤 교체.
 - `vendor-protos`의 PID 기반 임시 디렉터리 이름 → `tempfile::TempDir`.
 - `cargo test --workspace`는 `protoc-bin-vendored`가 지원하는 호스트가 필요하다(신선도 테스트). musl/BSD 기여자가 생기면 AGENTS.md에 기록.
+- `Client::new`는 TLS 자료(시스템 루트·인증서 파일)를 동기 I/O로 읽는다. 비동기 생성자가 필요해지면 `spawn_blocking`.
