@@ -1,0 +1,8 @@
+[package]
+name = "hatchet-proto"
+description = "Generated prost/tonic code for the Hatchet gRPC API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
