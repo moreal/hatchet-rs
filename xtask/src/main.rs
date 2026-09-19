@@ -1,11 +1,27 @@
+mod vendor;
+
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cargo xtask <subcommand>\n\nNo subcommands are available yet.";
+const USAGE: &str = "usage: cargo xtask <subcommand>
+
+subcommands:
+  vendor-protos <tag>   copy api-contracts/ protos from the official Hatchet repository";
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives one level below the workspace root")
+        .to_path_buf()
+}
 
 fn run(args: &[String]) -> Result<(), String> {
-    match args.first().map(String::as_str) {
+    match args.split_first() {
         None => Err(USAGE.to_string()),
-        Some(other) => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
+        Some((subcommand, rest)) => match subcommand.as_str() {
+            "vendor-protos" => vendor::run(rest, &workspace_root()),
+            other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
+        },
     }
 }
 
