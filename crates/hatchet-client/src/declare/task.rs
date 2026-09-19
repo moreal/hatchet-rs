@@ -1,0 +1,396 @@
+//! Declaring a task: options, a typed handler, and its type-erased form.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use super::{Concurrency, DesiredLabel, Priority, RateLimit};
+use crate::{Context, TaskError};
+
+/// A handler with its input and output types erased at the JSON boundary,
+/// so the worker can run any task without knowing its types.
+// The function-pointer-like trait object is inherent to type erasure here;
+// splitting it up would not make it clearer.
+#[allow(clippy::type_complexity)]
+pub(crate) type ErasedHandler = Arc<
+    dyn Fn(Context, Value) -> Pin<Box<dyn Future<Output = Result<Value, TaskError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Per-task scheduling options.
+#[derive(Clone, Default)]
+pub(crate) struct TaskOptions {
+    pub(crate) retries: u32,
+    /// `(factor, max_seconds)`.
+    pub(crate) backoff: Option<(f32, u32)>,
+    pub(crate) execution_timeout: Option<Duration>,
+    pub(crate) schedule_timeout: Option<Duration>,
+    pub(crate) concurrency: Vec<Concurrency>,
+    pub(crate) rate_limits: Vec<RateLimit>,
+    pub(crate) worker_labels: BTreeMap<String, DesiredLabel>,
+}
+
+/// Options that belong to a workflow as a whole: how it is triggered and
+/// described. A standalone task carries them for its implicit workflow.
+#[derive(Clone, Default)]
+pub(crate) struct WorkflowOptions {
+    pub(crate) description: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) on_events: Vec<String>,
+    pub(crate) on_crons: Vec<String>,
+    pub(crate) cron_input: Option<Value>,
+    pub(crate) default_priority: Option<Priority>,
+    #[allow(dead_code)] // Used by the request mapping (next task).
+    pub(crate) concurrency: Vec<Concurrency>,
+}
+
+impl WorkflowOptions {
+    #[allow(dead_code)] // Used by the request mapping (next task).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.description.is_none()
+            && self.version.is_none()
+            && self.on_events.is_empty()
+            && self.on_crons.is_empty()
+            && self.cron_input.is_none()
+            && self.default_priority.is_none()
+            && self.concurrency.is_empty()
+    }
+}
+
+/// A task with its types erased: what a workflow and the worker hold.
+#[derive(Clone)]
+pub(crate) struct TaskDef {
+    pub(crate) name: String,
+    #[allow(dead_code)] // Used by the request mapping (next task).
+    pub(crate) options: TaskOptions,
+    pub(crate) parents: Vec<String>,
+    #[allow(dead_code)] // Used by the worker runtime (next task).
+    pub(crate) handler: ErasedHandler,
+}
+
+/// Configures a task before its handler is attached.
+///
+/// `I` is the input the handler receives and `O` the output it returns; both
+/// cross the wire as JSON.
+pub struct TaskBuilder<I, O> {
+    name: String,
+    options: TaskOptions,
+    standalone: WorkflowOptions,
+    _types: PhantomData<fn(I) -> O>,
+}
+
+impl<I, O> TaskBuilder<I, O> {
+    /// Starts declaring a task. Registered on its own, the task name is also
+    /// the workflow name used to trigger it.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            options: TaskOptions::default(),
+            standalone: WorkflowOptions::default(),
+            _types: PhantomData,
+        }
+    }
+
+    /// How many times Hatchet retries the task after a retryable failure.
+    pub fn retries(mut self, retries: u32) -> Self {
+        self.options.retries = retries;
+        self
+    }
+
+    /// Exponential backoff between retries: multiply the delay by `factor`
+    /// each time, up to `max_seconds`.
+    pub fn retry_backoff(mut self, factor: f32, max_seconds: u32) -> Self {
+        self.options.backoff = Some((factor, max_seconds));
+        self
+    }
+
+    /// How long a run may execute before the engine times it out.
+    pub fn execution_timeout(mut self, timeout: Duration) -> Self {
+        self.options.execution_timeout = Some(timeout);
+        self
+    }
+
+    /// How long a run may wait for a worker before the engine gives up.
+    pub fn schedule_timeout(mut self, timeout: Duration) -> Self {
+        self.options.schedule_timeout = Some(timeout);
+        self
+    }
+
+    /// Adds a concurrency limit on this task.
+    pub fn concurrency(mut self, concurrency: Concurrency) -> Self {
+        self.options.concurrency.push(concurrency);
+        self
+    }
+
+    /// Makes each run consume units of a static rate limit.
+    pub fn rate_limit(mut self, rate_limit: RateLimit) -> Self {
+        self.options.rate_limits.push(rate_limit);
+        self
+    }
+
+    /// Asks for a worker whose label `key` satisfies `label`.
+    pub fn worker_label(mut self, key: impl Into<String>, label: DesiredLabel) -> Self {
+        self.options.worker_labels.insert(key.into(), label);
+        self
+    }
+
+    /// Describes the task. Standalone registration only.
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.standalone.description = Some(description.into());
+        self
+    }
+
+    /// Labels this version of the task. Standalone registration only.
+    pub fn version(mut self, version: impl Into<String>) -> Self {
+        self.standalone.version = Some(version.into());
+        self
+    }
+
+    /// Runs the task whenever one of these event keys is pushed. Standalone
+    /// registration only; inside a workflow, set triggers on the workflow.
+    pub fn on_events(mut self, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.standalone
+            .on_events
+            .extend(keys.into_iter().map(Into::into));
+        self
+    }
+
+    /// Runs the task on a cron schedule. May be called repeatedly.
+    /// Standalone registration only.
+    pub fn cron(mut self, expression: impl Into<String>) -> Self {
+        self.standalone.on_crons.push(expression.into());
+        self
+    }
+
+    /// The input given to cron-triggered runs. Standalone registration only.
+    pub fn cron_input(mut self, input: Value) -> Self {
+        self.standalone.cron_input = Some(input);
+        self
+    }
+
+    /// The priority of runs that do not specify one. Standalone registration only.
+    pub fn default_priority(mut self, priority: Priority) -> Self {
+        self.standalone.default_priority = Some(priority);
+        self
+    }
+
+    /// Attaches the handler and finishes the declaration.
+    pub fn handler<F, Fut>(self, handler: F) -> Task<I, O>
+    where
+        F: Fn(Context, I) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, TaskError>> + Send + 'static,
+        I: DeserializeOwned + Send + 'static,
+        O: Serialize + 'static,
+    {
+        let handler = Arc::new(handler);
+        let erased: ErasedHandler = Arc::new(move |context, input| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                let input: I = match serde_json::from_value(input) {
+                    Ok(input) => input,
+                    Err(e) => {
+                        return Err(TaskError::non_retryable(format!(
+                            "the input does not match the task's input type: {e}"
+                        )));
+                    }
+                };
+                let output = handler(context, input).await?;
+                serde_json::to_value(output).map_err(|e| {
+                    TaskError::non_retryable(format!(
+                        "the output could not be serialized to JSON: {e}"
+                    ))
+                })
+            })
+        });
+        Task {
+            def: TaskDef {
+                name: self.name,
+                options: self.options,
+                parents: Vec::new(),
+                handler: erased,
+            },
+            standalone: self.standalone,
+            _types: PhantomData,
+        }
+    }
+}
+
+/// A declared task: register it on a worker by itself, or add it to a
+/// `Workflow`.
+pub struct Task<I, O> {
+    pub(crate) def: TaskDef,
+    pub(crate) standalone: WorkflowOptions,
+    _types: PhantomData<fn(I) -> O>,
+}
+
+impl<I, O> Clone for Task<I, O> {
+    fn clone(&self) -> Self {
+        Self {
+            def: self.def.clone(),
+            standalone: self.standalone.clone(),
+            _types: PhantomData,
+        }
+    }
+}
+
+impl<I, O> Task<I, O> {
+    /// The task's name as declared.
+    pub fn name(&self) -> &str {
+        &self.def.name
+    }
+
+    /// Makes this task run after `parent` within a workflow. Call once per
+    /// parent. The parent must be added to the same workflow.
+    pub fn parent<PI, PO>(mut self, parent: &Task<PI, PO>) -> Self {
+        self.def.parents.push(parent.def.name.clone());
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[derive(Deserialize, Serialize)]
+    struct In {
+        repo: String,
+    }
+
+    #[derive(Deserialize, Serialize, Debug, PartialEq)]
+    struct Out {
+        pr: Option<String>,
+    }
+
+    fn echo_task(name: &str) -> Task<In, Out> {
+        TaskBuilder::<In, Out>::new(name).handler(|_ctx, input: In| async move {
+            Ok(Out {
+                pr: Some(input.repo),
+            })
+        })
+    }
+
+    #[test]
+    fn builder_collects_task_options() {
+        let task = TaskBuilder::<In, Out>::new("agent-run")
+            .retries(3)
+            .retry_backoff(2.0, 60)
+            .execution_timeout(Duration::from_secs(7200))
+            .schedule_timeout(Duration::from_secs(300))
+            .concurrency(Concurrency::expr("input.device_id").max_runs(1))
+            .rate_limit(RateLimit::new("github-api", 1))
+            .worker_label("os", DesiredLabel::eq("macos").required())
+            .handler(|_ctx, _input: In| async move { Ok(Out { pr: None }) });
+
+        assert_eq!(task.name(), "agent-run");
+        let options = &task.def.options;
+        assert_eq!(options.retries, 3);
+        assert_eq!(options.backoff, Some((2.0, 60)));
+        assert_eq!(options.execution_timeout, Some(Duration::from_secs(7200)));
+        assert_eq!(options.schedule_timeout, Some(Duration::from_secs(300)));
+        assert_eq!(
+            options.concurrency,
+            [Concurrency::expr("input.device_id").max_runs(1)]
+        );
+        assert_eq!(options.rate_limits, [RateLimit::new("github-api", 1)]);
+        assert_eq!(
+            options.worker_labels["os"],
+            DesiredLabel::eq("macos").required()
+        );
+        assert!(task.standalone.is_empty());
+        assert!(task.def.parents.is_empty());
+    }
+
+    #[test]
+    fn builder_collects_standalone_trigger_options() {
+        let task = TaskBuilder::<In, Out>::new("nightly")
+            .description("Nightly sweep")
+            .version("v2")
+            .on_events(["approval.granted", "approval.revoked"])
+            .cron("0 * * * *")
+            .cron("30 2 * * *")
+            .cron_input(json!({"repo": "hatchet-rs"}))
+            .default_priority(Priority::High)
+            .handler(|_ctx, _input: In| async move { Ok(Out { pr: None }) });
+
+        let standalone = &task.standalone;
+        assert!(!standalone.is_empty());
+        assert_eq!(standalone.description.as_deref(), Some("Nightly sweep"));
+        assert_eq!(standalone.version.as_deref(), Some("v2"));
+        assert_eq!(
+            standalone.on_events,
+            ["approval.granted", "approval.revoked"]
+        );
+        assert_eq!(standalone.on_crons, ["0 * * * *", "30 2 * * *"]);
+        assert_eq!(standalone.cron_input, Some(json!({"repo": "hatchet-rs"})));
+        assert_eq!(standalone.default_priority, Some(Priority::High));
+    }
+
+    #[test]
+    fn parents_are_recorded_by_name_across_input_and_output_types() {
+        let a = echo_task("fetch");
+        let b =
+            TaskBuilder::<(), u32>::new("count").handler(|_ctx, _input: ()| async move { Ok(1) });
+        let c = echo_task("report").parent(&a).parent(&b);
+        assert_eq!(c.def.parents, ["fetch", "count"]);
+    }
+
+    #[tokio::test]
+    async fn erased_handler_round_trips_json() {
+        let task = echo_task("agent-run");
+        let output = (task.def.handler)(Context::placeholder(), json!({"repo": "hatchet-rs"}))
+            .await
+            .unwrap();
+        assert_eq!(output, json!({"pr": "hatchet-rs"}));
+    }
+
+    #[tokio::test]
+    async fn input_of_the_wrong_shape_is_a_non_retryable_error() {
+        let task = echo_task("agent-run");
+        let error = (task.def.handler)(Context::placeholder(), json!({"repo": 42}))
+            .await
+            .unwrap_err();
+        assert!(!error.is_retryable());
+        assert!(error.message().contains("input"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn handler_errors_pass_through_unchanged() {
+        let task = TaskBuilder::<In, Out>::new("fails")
+            .handler(|_ctx, _input: In| async move { Err(TaskError::non_retryable("nope")) });
+        let error = (task.def.handler)(Context::placeholder(), json!({"repo": "x"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error, TaskError::non_retryable("nope"));
+    }
+
+    #[tokio::test]
+    async fn output_that_cannot_be_serialized_is_a_non_retryable_error() {
+        use std::collections::HashMap;
+        // JSON object keys must be strings; a tuple key cannot be serialized.
+        let task = TaskBuilder::<(), HashMap<(i32, i32), i32>>::new("bad-output")
+            .handler(|_ctx, _input: ()| async move { Ok(HashMap::from([((1, 2), 3)])) });
+        let error = (task.def.handler)(Context::placeholder(), json!(null))
+            .await
+            .unwrap_err();
+        assert!(!error.is_retryable());
+        assert!(error.message().contains("output"), "{error}");
+    }
+
+    #[test]
+    fn tasks_are_cheap_to_clone_and_share_the_handler() {
+        let task = echo_task("agent-run");
+        let clone = task.clone();
+        assert!(Arc::ptr_eq(&task.def.handler, &clone.def.handler));
+    }
+}

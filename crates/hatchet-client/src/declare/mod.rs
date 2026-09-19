@@ -2,12 +2,16 @@
 //! request the engine expects.
 
 mod options;
+mod task;
 
 use std::time::Duration;
 
 pub use options::{
     Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit,
 };
+#[allow(unused_imports)] // Used by the request mapping (next task).
+pub(crate) use task::{ErasedHandler, TaskDef, TaskOptions, WorkflowOptions};
+pub use task::{Task, TaskBuilder};
 
 /// The engine takes timeouts as whole seconds with an `s` suffix.
 #[allow(dead_code)] // Used by the request mapping in the next task.

@@ -26,7 +26,8 @@ pub use client::Client;
 pub use config::{ClientBuilder, ClientConfig, TlsStrategy};
 pub use context::Context;
 pub use declare::{
-    Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit,
+    Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit, Task,
+    TaskBuilder,
 };
 pub use error::{Error, Result};
 /// Re-exported so users can name the generated gRPC types that appear in
