@@ -27,8 +27,8 @@ pub fn run(args: &[String], workspace_root: &Path) -> Result<(), String> {
 fn generate(api_contracts: &Path, out_dir: &Path) -> Result<(), String> {
     let protoc =
         protoc_bin_vendored::protoc_bin_path().map_err(|e| format!("locating protoc: {e}"))?;
-    // SAFETY: the only environment access in this binary; always the same value.
-    unsafe { std::env::set_var("PROTOC", protoc) };
+    let mut config = tonic_prost_build::Config::new();
+    config.protoc_executable(protoc);
 
     let protos = PROTO_FILES.map(|file| api_contracts.join(file));
     tonic_prost_build::configure()
@@ -36,7 +36,7 @@ fn generate(api_contracts: &Path, out_dir: &Path) -> Result<(), String> {
         .build_server(true)
         .server_mod_attribute(".", "#[cfg(feature = \"server\")]")
         .out_dir(out_dir)
-        .compile_protos(&protos, &[api_contracts.to_path_buf()])
+        .compile_with_config(config, &protos, &[api_contracts.to_path_buf()])
         .map_err(|e| format!("compiling protos: {e}"))
 }
 
