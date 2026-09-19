@@ -87,6 +87,19 @@ impl Client {
             .send_compressed(CompressionEncoding::Gzip)
             .accept_compressed(CompressionEncoding::Gzip)
     }
+
+    /// Starts declaring a task with input `I` and output `O`. Shorthand for
+    /// [`TaskBuilder::new`](crate::TaskBuilder::new); the declaration is not
+    /// tied to this client.
+    pub fn task<I, O>(&self, name: impl Into<String>) -> crate::TaskBuilder<I, O> {
+        crate::TaskBuilder::new(name)
+    }
+
+    /// Starts declaring a workflow. Shorthand for
+    /// [`Workflow::new`](crate::Workflow::new).
+    pub fn workflow(&self, name: impl Into<String>) -> crate::Workflow {
+        crate::Workflow::new(name)
+    }
 }
 
 #[cfg(test)]
@@ -117,6 +130,21 @@ mod tests {
             .build()
             .unwrap();
         assert!(!format!("{client:?}").contains(TOKEN));
+    }
+
+    #[tokio::test]
+    async fn client_offers_the_declaration_entry_points() {
+        let client = Client::builder()
+            .token(TOKEN)
+            .tls(TlsStrategy::None)
+            .build()
+            .unwrap();
+        let task = client
+            .task::<serde_json::Value, serde_json::Value>("agent-run")
+            .handler(|_ctx, input| async move { Ok(input) });
+        let workflow = client.workflow("pipeline").task(task.clone());
+        assert_eq!(task.name(), "agent-run");
+        assert_eq!(workflow.name(), "pipeline");
     }
 
     #[tokio::test(start_paused = true)]

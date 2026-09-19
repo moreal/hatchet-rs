@@ -1,6 +1,6 @@
 //! Rust SDK for [Hatchet](https://hatchet.run): run workers and trigger tasks.
 //!
-//! Pre-alpha: configuration and connection only.
+//! Pre-alpha: configuration, connection, and task/workflow declaration.
 //!
 //! ```no_run
 //! # async fn example() -> hatchet_client::Result<()> {
@@ -26,8 +26,8 @@ pub use client::Client;
 pub use config::{ClientBuilder, ClientConfig, TlsStrategy};
 pub use context::Context;
 pub use declare::{
-    Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit, Task,
-    TaskBuilder,
+    Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit, Register,
+    Task, TaskBuilder, Workflow,
 };
 pub use error::{Error, Result};
 /// Re-exported so users can name the generated gRPC types that appear in

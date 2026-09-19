@@ -1,7 +1,7 @@
 //! Client configuration: explicit settings > `HATCHET_CLIENT_*` environment
 //! variables > claims inside the API token.
 
-mod namespace;
+pub(crate) mod namespace;
 mod token;
 
 use std::fmt;

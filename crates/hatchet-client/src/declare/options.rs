@@ -43,7 +43,7 @@ impl Concurrency {
         self
     }
 
-    #[allow(dead_code)] // Used by the request mapping (next task).
+    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) fn to_proto(&self) -> v1::Concurrency {
         v1::Concurrency {
             expression: self.expression.clone(),
@@ -83,7 +83,7 @@ impl RateLimit {
         }
     }
 
-    #[allow(dead_code)] // Used by the request mapping (next task).
+    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) fn to_proto(&self) -> v1::CreateTaskRateLimit {
         v1::CreateTaskRateLimit {
             key: self.key.clone(),
@@ -183,7 +183,7 @@ impl DesiredLabel {
         self
     }
 
-    #[allow(dead_code)] // Used by the request mapping (next task).
+    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) fn to_proto(&self) -> v1::DesiredWorkerLabels {
         let (str_value, int_value) = match &self.value {
             LabelValue::Str(value) => (Some(value.clone()), None),
@@ -211,7 +211,7 @@ pub enum Priority {
 }
 
 impl Priority {
-    #[allow(dead_code)] // Used by the request mapping (next task).
+    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) fn to_proto(self) -> i32 {
         match self {
             Self::Low => 1,
@@ -221,7 +221,7 @@ impl Priority {
     }
 }
 
-#[allow(dead_code)] // Used by the request mapping (next task).
+#[allow(dead_code)] // Used by the worker (H5).
 pub(crate) fn saturating_i32(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
 }

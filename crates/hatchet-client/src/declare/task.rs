@@ -48,12 +48,10 @@ pub(crate) struct WorkflowOptions {
     pub(crate) on_crons: Vec<String>,
     pub(crate) cron_input: Option<Value>,
     pub(crate) default_priority: Option<Priority>,
-    #[allow(dead_code)] // Used by the request mapping (next task).
     pub(crate) concurrency: Vec<Concurrency>,
 }
 
 impl WorkflowOptions {
-    #[allow(dead_code)] // Used by the request mapping (next task).
     pub(crate) fn is_empty(&self) -> bool {
         self.description.is_none()
             && self.version.is_none()
@@ -69,10 +67,10 @@ impl WorkflowOptions {
 #[derive(Clone)]
 pub(crate) struct TaskDef {
     pub(crate) name: String,
-    #[allow(dead_code)] // Used by the request mapping (next task).
+    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) options: TaskOptions,
     pub(crate) parents: Vec<String>,
-    #[allow(dead_code)] // Used by the worker runtime (next task).
+    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) handler: ErasedHandler,
 }
 
@@ -224,7 +222,7 @@ impl<I, O> TaskBuilder<I, O> {
 }
 
 /// A declared task: register it on a worker by itself, or add it to a
-/// `Workflow`.
+/// [`Workflow`](crate::Workflow).
 pub struct Task<I, O> {
     pub(crate) def: TaskDef,
     pub(crate) standalone: WorkflowOptions,
