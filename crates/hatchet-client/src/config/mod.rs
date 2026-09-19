@@ -231,6 +231,13 @@ impl ClientBuilder {
         self.resolve(&|key| std::env::var(key).ok())
     }
 
+    /// Resolves the configuration and creates a [`Client`](crate::Client).
+    ///
+    /// Must be called inside a tokio runtime.
+    pub fn build(self) -> Result<crate::Client> {
+        crate::Client::new(self.build_config()?)
+    }
+
     /// Resolves with an injected environment lookup (tests pass a map).
     pub(crate) fn resolve(self, env: &dyn Fn(&str) -> Option<String>) -> Result<ClientConfig> {
         let env = |key: &str| env(key).filter(|value| !value.is_empty());

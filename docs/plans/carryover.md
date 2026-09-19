@@ -2,8 +2,8 @@
 
 각 단계의 최종 리뷰에서 나온, 이후 단계에서 처리할 항목. 해당 단계 계획을 쓸 때 반영하고 지운다.
 
-## H2에서
-- `hatchet-proto`의 tonic을 `default-features = false, features = ["codegen", "channel"]`로 줄이고 `server = ["tonic/server", "tonic/router"]`로 바꾼다 (지금은 클라이언트 전용 사용자도 axum 등 서버 스택을 컴파일한다). gzip·TLS feature는 `hatchet-client` 쪽에서 켠다.
+## H4에서
+- testkit 자체 테스트에 `Client::check_engine_version`을 포함한다: 목 서버 버전 `v0.79.9` → `Error::UnsupportedEngine`, `v0.107.0` → 성공, 요청에 `authorization: Bearer <token>` 메타데이터가 실림. (H2에서는 서버가 없어 RPC 경로를 검증하지 못했다.)
 
 ## H5 또는 H7에서
 - `/v1.V1Dispatcher/…` 경로 테스트를 `crates/hatchet-proto/tests/grpc_paths.rs`에 추가 (처음 그 서비스를 쓰는 단계에서).
