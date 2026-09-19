@@ -9,12 +9,12 @@ repository.workspace = true
 
 [features]
 # Generated tonic server traits, for building mock engines in tests.
-server = []
+server = ["tonic/server", "tonic/router"]
 
 [dependencies]
 prost.workspace = true
 prost-types.workspace = true
-tonic.workspace = true
+tonic = { workspace = true, features = ["codegen", "channel"] }
 tonic-prost.workspace = true
 
 [dev-dependencies]

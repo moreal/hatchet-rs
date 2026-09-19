@@ -13,8 +13,15 @@ repository = "https://github.com/moreal/hatchet-rs"
 [workspace.dependencies]
 prost = "0.14"
 prost-types = "0.14"
-tonic = "0.14"
+tonic = { version = "0.14", default-features = false }
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 tempfile = "3"
+base64 = "0.22"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = "1"
+tracing = "0.1"
