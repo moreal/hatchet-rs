@@ -39,6 +39,11 @@ pub enum Error {
         /// The oldest version this SDK works with.
         minimum: String,
     },
+
+    /// A task or workflow declaration is invalid (duplicate task names, an
+    /// unknown parent, …). Reported when the declaration is registered.
+    #[error("invalid declaration: {0}")]
+    InvalidDeclaration(String),
 }
 
 /// Joins an error's message with the messages of its whole `source()` chain,

@@ -1,0 +1,341 @@
+//! Options that refine how Hatchet schedules a task.
+
+use hatchet_proto::v1;
+
+/// What happens to runs beyond a concurrency limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConcurrencyLimitStrategy {
+    /// Cancel the oldest running run to make room (the engine default).
+    CancelInProgress,
+    /// Queue runs and take them round-robin across groups.
+    GroupRoundRobin,
+    /// Cancel the newly arriving run.
+    CancelNewest,
+}
+
+/// A concurrency limit keyed by a CEL expression over the run's input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Concurrency {
+    expression: String,
+    max_runs: Option<u32>,
+    strategy: Option<ConcurrencyLimitStrategy>,
+}
+
+impl Concurrency {
+    /// Groups runs by the value of a CEL expression such as `input.device_id`.
+    pub fn expr(expression: impl Into<String>) -> Self {
+        Self {
+            expression: expression.into(),
+            max_runs: None,
+            strategy: None,
+        }
+    }
+
+    /// How many runs of one group may execute at once (engine default: 1).
+    pub fn max_runs(mut self, max_runs: u32) -> Self {
+        self.max_runs = Some(max_runs);
+        self
+    }
+
+    /// What to do with runs beyond the limit.
+    pub fn strategy(mut self, strategy: ConcurrencyLimitStrategy) -> Self {
+        self.strategy = Some(strategy);
+        self
+    }
+
+    #[allow(dead_code)] // Used by the request mapping (next task).
+    pub(crate) fn to_proto(&self) -> v1::Concurrency {
+        v1::Concurrency {
+            expression: self.expression.clone(),
+            max_runs: self.max_runs.map(saturating_i32),
+            limit_strategy: self.strategy.map(|strategy| {
+                let proto = match strategy {
+                    ConcurrencyLimitStrategy::CancelInProgress => {
+                        v1::ConcurrencyLimitStrategy::CancelInProgress
+                    }
+                    ConcurrencyLimitStrategy::GroupRoundRobin => {
+                        v1::ConcurrencyLimitStrategy::GroupRoundRobin
+                    }
+                    ConcurrencyLimitStrategy::CancelNewest => {
+                        v1::ConcurrencyLimitStrategy::CancelNewest
+                    }
+                };
+                proto as i32
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+/// Consumption of a static rate limit that already exists on the engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RateLimit {
+    key: String,
+    units: u32,
+}
+
+impl RateLimit {
+    /// Each run consumes `units` of the rate limit named `key`.
+    pub fn new(key: impl Into<String>, units: u32) -> Self {
+        Self {
+            key: key.into(),
+            units,
+        }
+    }
+
+    #[allow(dead_code)] // Used by the request mapping (next task).
+    pub(crate) fn to_proto(&self) -> v1::CreateTaskRateLimit {
+        v1::CreateTaskRateLimit {
+            key: self.key.clone(),
+            units: Some(saturating_i32(self.units)),
+            ..Default::default()
+        }
+    }
+}
+
+/// A worker label value: a string or an integer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LabelValue {
+    /// A string label such as `"macos"`.
+    Str(String),
+    /// An integer label such as `16`.
+    Int(i32),
+}
+
+impl From<&str> for LabelValue {
+    fn from(value: &str) -> Self {
+        Self::Str(value.to_string())
+    }
+}
+
+impl From<String> for LabelValue {
+    fn from(value: String) -> Self {
+        Self::Str(value)
+    }
+}
+
+impl From<i32> for LabelValue {
+    fn from(value: i32) -> Self {
+        Self::Int(value)
+    }
+}
+
+/// A label a task wants its worker to have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesiredLabel {
+    value: LabelValue,
+    comparator: v1::WorkerLabelComparator,
+    required: bool,
+    weight: Option<i32>,
+}
+
+impl DesiredLabel {
+    fn new(value: impl Into<LabelValue>, comparator: v1::WorkerLabelComparator) -> Self {
+        Self {
+            value: value.into(),
+            comparator,
+            required: false,
+            weight: None,
+        }
+    }
+
+    /// The worker's label equals `value`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn eq(value: impl Into<LabelValue>) -> Self {
+        Self::new(value, v1::WorkerLabelComparator::Equal)
+    }
+
+    /// The worker's label differs from `value`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn ne(value: impl Into<LabelValue>) -> Self {
+        Self::new(value, v1::WorkerLabelComparator::NotEqual)
+    }
+
+    /// The worker's label is greater than `value`.
+    pub fn gt(value: impl Into<LabelValue>) -> Self {
+        Self::new(value, v1::WorkerLabelComparator::GreaterThan)
+    }
+
+    /// The worker's label is at least `value`.
+    pub fn gte(value: impl Into<LabelValue>) -> Self {
+        Self::new(value, v1::WorkerLabelComparator::GreaterThanOrEqual)
+    }
+
+    /// The worker's label is less than `value`.
+    pub fn lt(value: impl Into<LabelValue>) -> Self {
+        Self::new(value, v1::WorkerLabelComparator::LessThan)
+    }
+
+    /// The worker's label is at most `value`.
+    pub fn lte(value: impl Into<LabelValue>) -> Self {
+        Self::new(value, v1::WorkerLabelComparator::LessThanOrEqual)
+    }
+
+    /// Only workers satisfying this label may take the task.
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    /// How strongly to prefer workers satisfying this label.
+    pub fn weight(mut self, weight: i32) -> Self {
+        self.weight = Some(weight);
+        self
+    }
+
+    #[allow(dead_code)] // Used by the request mapping (next task).
+    pub(crate) fn to_proto(&self) -> v1::DesiredWorkerLabels {
+        let (str_value, int_value) = match &self.value {
+            LabelValue::Str(value) => (Some(value.clone()), None),
+            LabelValue::Int(value) => (None, Some(*value)),
+        };
+        v1::DesiredWorkerLabels {
+            str_value,
+            int_value,
+            required: Some(self.required),
+            comparator: Some(self.comparator as i32),
+            weight: self.weight,
+        }
+    }
+}
+
+/// Run priority; higher runs are scheduled first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    /// Priority 1.
+    Low,
+    /// Priority 2.
+    Medium,
+    /// Priority 3.
+    High,
+}
+
+impl Priority {
+    #[allow(dead_code)] // Used by the request mapping (next task).
+    pub(crate) fn to_proto(self) -> i32 {
+        match self {
+            Self::Low => 1,
+            Self::Medium => 2,
+            Self::High => 3,
+        }
+    }
+}
+
+#[allow(dead_code)] // Used by the request mapping (next task).
+pub(crate) fn saturating_i32(value: u32) -> i32 {
+    i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hatchet_proto::v1;
+
+    #[test]
+    fn concurrency_maps_expression_max_runs_and_strategy() {
+        let concurrency = Concurrency::expr("input.device_id")
+            .max_runs(1)
+            .strategy(ConcurrencyLimitStrategy::GroupRoundRobin);
+        assert_eq!(
+            concurrency.to_proto(),
+            v1::Concurrency {
+                expression: "input.device_id".to_string(),
+                max_runs: Some(1),
+                limit_strategy: Some(v1::ConcurrencyLimitStrategy::GroupRoundRobin as i32),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn concurrency_leaves_unset_fields_to_the_engine_defaults() {
+        assert_eq!(
+            Concurrency::expr("input.user").to_proto(),
+            v1::Concurrency {
+                expression: "input.user".to_string(),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn every_strategy_maps_to_its_proto_value() {
+        use ConcurrencyLimitStrategy::*;
+        for (ours, theirs) in [
+            (
+                CancelInProgress,
+                v1::ConcurrencyLimitStrategy::CancelInProgress,
+            ),
+            (
+                GroupRoundRobin,
+                v1::ConcurrencyLimitStrategy::GroupRoundRobin,
+            ),
+            (CancelNewest, v1::ConcurrencyLimitStrategy::CancelNewest),
+        ] {
+            let proto = Concurrency::expr("x").strategy(ours).to_proto();
+            assert_eq!(proto.limit_strategy, Some(theirs as i32));
+        }
+    }
+
+    #[test]
+    fn static_rate_limit_maps_key_and_units() {
+        assert_eq!(
+            RateLimit::new("github-api", 2).to_proto(),
+            v1::CreateTaskRateLimit {
+                key: "github-api".to_string(),
+                units: Some(2),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn required_string_label() {
+        assert_eq!(
+            DesiredLabel::eq("macos").required().to_proto(),
+            v1::DesiredWorkerLabels {
+                str_value: Some("macos".to_string()),
+                int_value: None,
+                required: Some(true),
+                comparator: Some(v1::WorkerLabelComparator::Equal as i32),
+                weight: None,
+            }
+        );
+    }
+
+    #[test]
+    fn weighted_integer_label() {
+        assert_eq!(
+            DesiredLabel::gte(8).weight(50).to_proto(),
+            v1::DesiredWorkerLabels {
+                str_value: None,
+                int_value: Some(8),
+                required: Some(false),
+                comparator: Some(v1::WorkerLabelComparator::GreaterThanOrEqual as i32),
+                weight: Some(50),
+            }
+        );
+    }
+
+    #[test]
+    fn every_comparator_maps_to_its_proto_value() {
+        use v1::WorkerLabelComparator as C;
+        for (label, comparator) in [
+            (DesiredLabel::eq(1), C::Equal),
+            (DesiredLabel::ne(1), C::NotEqual),
+            (DesiredLabel::gt(1), C::GreaterThan),
+            (DesiredLabel::gte(1), C::GreaterThanOrEqual),
+            (DesiredLabel::lt(1), C::LessThan),
+            (DesiredLabel::lte(1), C::LessThanOrEqual),
+        ] {
+            assert_eq!(label.to_proto().comparator, Some(comparator as i32));
+        }
+    }
+
+    #[test]
+    fn priorities_are_one_to_three() {
+        assert_eq!(Priority::Low.to_proto(), 1);
+        assert_eq!(Priority::Medium.to_proto(), 2);
+        assert_eq!(Priority::High.to_proto(), 3);
+    }
+}
