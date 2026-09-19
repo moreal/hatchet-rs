@@ -6,3 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[features]
+# Generated tonic server traits, for building mock engines in tests.
+server = []
+
+[dependencies]
+prost.workspace = true
+prost-types.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+
+[dev-dependencies]
+http = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+tower = "0.5"

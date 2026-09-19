@@ -1,0 +1,95 @@
+//! The generated clients must call the exact gRPC paths the engine serves.
+
+use std::convert::Infallible;
+use std::future::{Ready, ready};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+use hatchet_proto::root::dispatcher_client::DispatcherClient;
+use hatchet_proto::root::events_service_client::EventsServiceClient;
+use hatchet_proto::root::workflow_service_client::WorkflowServiceClient;
+use hatchet_proto::tonic::body::Body;
+use hatchet_proto::v1::admin_service_client::AdminServiceClient;
+use hatchet_proto::{root, v1};
+
+/// A transport that records the requested path and answers UNIMPLEMENTED.
+#[derive(Clone, Default)]
+struct PathRecorder {
+    seen: Arc<Mutex<Option<String>>>,
+}
+
+impl PathRecorder {
+    fn path(&self) -> String {
+        self.seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("no request was sent")
+    }
+}
+
+impl tower::Service<http::Request<Body>> for PathRecorder {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        *self.seen.lock().unwrap() = Some(request.uri().path().to_string());
+        let response = http::Response::builder()
+            .header("content-type", "application/grpc")
+            .header("grpc-status", "12")
+            .body(Body::empty())
+            .unwrap();
+        ready(Ok(response))
+    }
+}
+
+#[tokio::test]
+async fn dispatcher_register() {
+    let recorder = PathRecorder::default();
+    let mut client = DispatcherClient::new(recorder.clone());
+    let _ = client
+        .register(root::WorkerRegisterRequest::default())
+        .await;
+    assert_eq!(recorder.path(), "/Dispatcher/Register");
+}
+
+#[tokio::test]
+async fn dispatcher_listen_v2() {
+    let recorder = PathRecorder::default();
+    let mut client = DispatcherClient::new(recorder.clone());
+    let _ = client.listen_v2(root::WorkerListenRequest::default()).await;
+    assert_eq!(recorder.path(), "/Dispatcher/ListenV2");
+}
+
+#[tokio::test]
+async fn events_push() {
+    let recorder = PathRecorder::default();
+    let mut client = EventsServiceClient::new(recorder.clone());
+    let _ = client.push(root::PushEventRequest::default()).await;
+    assert_eq!(recorder.path(), "/EventsService/Push");
+}
+
+#[tokio::test]
+async fn workflow_service_trigger_workflow() {
+    let recorder = PathRecorder::default();
+    let mut client = WorkflowServiceClient::new(recorder.clone());
+    let _ = client
+        .trigger_workflow(v1::TriggerWorkflowRequest::default())
+        .await;
+    assert_eq!(recorder.path(), "/WorkflowService/TriggerWorkflow");
+}
+
+#[tokio::test]
+async fn v1_admin_put_workflow() {
+    let recorder = PathRecorder::default();
+    let mut client = AdminServiceClient::new(recorder.clone());
+    let _ = client
+        .put_workflow(v1::CreateWorkflowVersionRequest::default())
+        .await;
+    assert_eq!(recorder.path(), "/v1.AdminService/PutWorkflow");
+}

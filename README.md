@@ -20,9 +20,9 @@ and the Go/Python/TypeScript SDKs). Minimum supported engine: v0.80.0.
 ## Development
 
 ```sh
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
 ```
 
 ## License

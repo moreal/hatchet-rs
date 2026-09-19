@@ -23,9 +23,14 @@ Per-milestone code-level plans live in `docs/plans/`.
 ## Checks (must pass at every milestone and before every commit)
 
 ```sh
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
 ```
 
-Repo tasks run through `cargo xtask <subcommand>`.
+Repo tasks run through `cargo xtask <subcommand>`:
+
+- `cargo xtask vendor-protos <tag>` copies the protos from the official repository into `api-contracts/` (never edit them by hand).
+- `cargo xtask codegen` regenerates `crates/hatchet-proto/src/gen/` (never edit it by hand; a test fails if it is stale).
+
+Proto update procedure: `vendor-protos <tag>` → `codegen` → all tests → commit.
