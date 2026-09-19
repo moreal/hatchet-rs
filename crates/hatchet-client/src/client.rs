@@ -38,15 +38,22 @@ impl Client {
 
     /// Configures a client from `HATCHET_CLIENT_*` environment variables.
     ///
-    /// Must be called inside a tokio runtime.
+    /// # Panics
+    ///
+    /// Panics if called outside a tokio runtime.
     pub fn from_env() -> Result<Self> {
         Self::new(ClientConfig::from_env()?)
     }
 
     /// Creates a client. The connection is established lazily, on the first
-    /// call, so this succeeds even while the engine is unreachable.
+    /// call, so this succeeds even while the engine is unreachable. TLS
+    /// material (system roots, certificate files) is loaded eagerly here, so
+    /// TLS misconfiguration fails at construction rather than on the first
+    /// call.
     ///
-    /// Must be called inside a tokio runtime.
+    /// # Panics
+    ///
+    /// Panics if called outside a tokio runtime.
     pub fn new(config: ClientConfig) -> Result<Self> {
         let service = transport::connect(&config)?;
         Ok(Self {
@@ -121,6 +128,15 @@ mod tests {
             .build()
             .unwrap();
         let err = client.check_engine_version().await.unwrap_err();
-        assert!(matches!(err, Error::Grpc(_)), "{err:?}");
+        let Error::Grpc(status) = err else {
+            panic!("{err:?}")
+        };
+        assert!(
+            matches!(
+                status.code(),
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+            ),
+            "{status:?}"
+        );
     }
 }

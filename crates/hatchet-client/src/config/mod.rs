@@ -233,7 +233,9 @@ impl ClientBuilder {
 
     /// Resolves the configuration and creates a [`Client`](crate::Client).
     ///
-    /// Must be called inside a tokio runtime.
+    /// # Panics
+    ///
+    /// Panics if called outside a tokio runtime.
     pub fn build(self) -> Result<crate::Client> {
         crate::Client::new(self.build_config()?)
     }
@@ -303,11 +305,24 @@ impl ClientBuilder {
     }
 }
 
-/// `"https://engine.example.com:7077"` → `"engine.example.com"`.
-fn host_of(host_port: &str) -> &str {
-    let without_scheme = host_port
+/// Strips a leading `scheme://`, if any: `"https://engine.example.com:7077"`
+/// → `"engine.example.com:7077"`; `"engine.example.com:7077"` unchanged.
+pub(crate) fn strip_scheme(host_port: &str) -> &str {
+    host_port
         .split_once("://")
-        .map_or(host_port, |(_, rest)| rest);
+        .map_or(host_port, |(_, rest)| rest)
+}
+
+/// `"https://engine.example.com:7077"` → `"engine.example.com"`.
+/// Bracketed IPv6 literals keep their address without the brackets or port:
+/// `"[::1]:7077"` → `"::1"`.
+fn host_of(host_port: &str) -> &str {
+    let without_scheme = strip_scheme(host_port);
+    if let Some(rest) = without_scheme.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return &rest[..end];
+    }
     without_scheme
         .rsplit_once(':')
         .map_or(without_scheme, |(host, _)| host)
@@ -468,6 +483,14 @@ mod tests {
         assert_eq!(config.tls_cert_file(), Some(Path::new("/certs/client.pem")));
         assert_eq!(config.tls_key_file(), Some(Path::new("/certs/client.key")));
         assert_eq!(config.tls_root_ca_file(), Some(Path::new("/certs/ca.pem")));
+    }
+
+    #[test]
+    fn host_of_strips_scheme_port_and_ipv6_brackets() {
+        assert_eq!(host_of("engine.example.com:7077"), "engine.example.com");
+        assert_eq!(host_of("localhost"), "localhost");
+        assert_eq!(host_of("[::1]:7077"), "::1");
+        assert_eq!(host_of("https://[2001:db8::1]:443"), "2001:db8::1");
     }
 
     #[test]

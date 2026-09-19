@@ -7,6 +7,7 @@ use tonic::metadata::{Ascii, MetadataValue};
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
+use crate::config::strip_scheme;
 use crate::{ClientConfig, Error, Result, TlsStrategy};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -55,6 +56,8 @@ pub(crate) fn connect(config: &ClientConfig) -> Result<GrpcService> {
         source,
     };
 
+    warn_on_scheme_mismatch(config);
+
     let mut endpoint = Endpoint::from_shared(endpoint_uri(config))
         .map_err(transport_error)?
         .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
@@ -72,15 +75,33 @@ pub(crate) fn connect(config: &ClientConfig) -> Result<GrpcService> {
 }
 
 fn endpoint_uri(config: &ClientConfig) -> String {
-    let host_port = config.host_port();
-    let authority = host_port
-        .split_once("://")
-        .map_or(host_port, |(_, rest)| rest);
+    let authority = strip_scheme(config.host_port());
     let scheme = match config.tls_strategy() {
         TlsStrategy::None => "http",
         TlsStrategy::Tls | TlsStrategy::Mtls => "https",
     };
     format!("{scheme}://{authority}")
+}
+
+/// Warns (without ever including the token) when `host_port` carries an
+/// explicit scheme that contradicts the resolved TLS strategy, since that
+/// scheme is silently overridden by [`endpoint_uri`].
+fn warn_on_scheme_mismatch(config: &ClientConfig) {
+    let host_port = config.host_port();
+    let Some((scheme, _)) = host_port.split_once("://") else {
+        return;
+    };
+    let contradicts = match config.tls_strategy() {
+        TlsStrategy::None => scheme.eq_ignore_ascii_case("https"),
+        TlsStrategy::Tls | TlsStrategy::Mtls => scheme.eq_ignore_ascii_case("http"),
+    };
+    if contradicts {
+        tracing::warn!(
+            scheme,
+            tls_strategy = ?config.tls_strategy(),
+            "host_port's scheme contradicts the TLS strategy; the scheme is ignored"
+        );
+    }
 }
 
 fn tls_config(config: &ClientConfig) -> Result<Option<ClientTlsConfig>> {
@@ -176,11 +197,12 @@ mod tests {
 
     #[test]
     fn tls_uses_system_roots_when_no_ca_is_given() {
-        assert!(
-            tls_config(&resolve(config(TlsStrategy::Tls)))
-                .unwrap()
-                .is_some()
-        );
+        let tls = tls_config(&resolve(config(TlsStrategy::Tls)))
+            .unwrap()
+            .unwrap();
+        let debug = format!("{tls:?}");
+        assert!(debug.contains("with_native_roots: true"), "{debug}");
+        assert!(debug.contains(r#"domain: Some("localhost")"#), "{debug}");
     }
 
     #[test]
