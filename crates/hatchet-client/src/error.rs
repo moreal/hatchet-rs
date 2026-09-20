@@ -44,6 +44,32 @@ pub enum Error {
     /// unknown parent, …). Reported when the declaration is registered.
     #[error("invalid declaration: {0}")]
     InvalidDeclaration(String),
+
+    /// A parent task's output was asked for but is not available: either the
+    /// named task is not actually a recorded parent, or its output does not
+    /// deserialize into the type asked for.
+    #[error("parent output for task {task:?}: {reason}")]
+    ParentOutput {
+        /// The parent task name that was asked for.
+        task: String,
+        /// Why the lookup failed.
+        reason: String,
+    },
+
+    /// The call needs a [`Context`](crate::Context) attached to a client
+    /// (e.g. a `refresh_timeout` or `spawn` call), but this one is not — it
+    /// was built for tests, without a worker behind it.
+    #[error("this task context is not attached to an engine: {0}")]
+    Detached(String),
+
+    /// An argument given to the SDK is not valid (a zero-duration timeout
+    /// increment, a priority out of range, …).
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    /// A value could not be serialized to, or deserialized from, JSON.
+    #[error("{0}")]
+    Json(String),
 }
 
 /// Joins an error's message with the messages of its whole `source()` chain,

@@ -52,6 +52,7 @@ mod error;
 mod retry;
 mod task_error;
 mod transport;
+mod trigger;
 mod version;
 mod worker;
 
@@ -70,5 +71,6 @@ pub use hatchet_proto;
 /// `tonic::Code`) that appear in [`Error`].
 pub use hatchet_proto::tonic;
 pub use task_error::TaskError;
+pub use trigger::RunOpts;
 pub use version::MIN_ENGINE_VERSION;
 pub use worker::{ShutdownHandle, Worker, WorkerBuilder};

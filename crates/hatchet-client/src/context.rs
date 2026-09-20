@@ -1,50 +1,61 @@
 //! The context handed to a task handler.
 
+mod wire;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use hatchet_proto::root::AssignedAction;
 use serde::Deserialize;
-use serde_json::Value;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::Client;
+use crate::{Client, Error, Task};
 
 /// What a running task knows about itself and can ask of the engine.
 ///
 /// A handler receives its own context; cloning one is cheap and every clone
 /// observes the same cancellation.
 ///
-/// Pre-alpha: parent outputs, child spawning, and logging arrive later.
-#[derive(Debug, Clone)]
+/// Pre-alpha: child spawning and RPCs to the engine (refreshing a timeout,
+/// logging, streaming, releasing a slot) arrive in later H6 work.
+#[derive(Clone)]
 pub struct Context {
     inner: Arc<Inner>,
 }
 
-/// The marker below is per field rather than on the whole struct: `payload`
-/// and `cancel` are read today, and a blanket one would go on hiding a field
-/// that stops being read later.
-#[derive(Debug)]
+/// A [`Context`]'s `Debug` output is deliberately thin: the task's input,
+/// parent outputs, and additional metadata may carry secrets a handler was
+/// given for its own use, not for a log line, so only identifying ids and
+/// the retry count are shown.
+impl std::fmt::Debug for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Context")
+            .field("workflow_run_id", &self.workflow_run_id())
+            .field("task_run_id", &self.task_run_id())
+            .field("action_id", &self.action_id())
+            .field("retry_count", &self.retry_count())
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+/// The marker below is per field rather than on the whole struct: fields get
+/// their marker removed one by one as soon as something reads them outside
+/// `cfg(test)`, so a stray unused field never hides behind a blanket
+/// `allow`.
 struct Inner {
-    // `action`, `worker_id` and `client` are what the context will answer from
-    // once it can look things up (parent outputs, child runs, logging);
-    // nothing in the worker reads them yet. `expect` rather than `allow`, so
-    // the marker fails the build the moment it stops being true, and only
-    // outside `cfg(test)` because the tests below read every one of them.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the context's own state, read from H6 on")
-    )]
     action: AssignedAction,
     payload: ActionPayload,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the context's own state, read from H6 on")
-    )]
+    /// `action.additional_metadata`, parsed once at construction so
+    /// `additional_metadata()` can hand back a reference rather than
+    /// reparsing (and re-failing) on every call.
+    metadata: Map<String, Value>,
     worker_id: String,
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the context's own state, read from H6 on")
+        expect(dead_code, reason = "used by Context's RPC methods, added later in H6")
     )]
     client: Option<Client>,
     cancel: CancellationToken,
@@ -77,9 +88,95 @@ impl Context {
     }
 }
 
-/// What the worker and, from H6 on, the context's own methods read. The
-/// accessors nothing calls yet are marked one by one, for the reason given on
-/// [`Inner`]: `new` and `input` are called today.
+/// Read-only lookups over the task's own input, its parents' outputs, and
+/// its identity. None of these talk to the engine — they only read what the
+/// engine sent along with the action.
+impl Context {
+    /// The task's input, exactly as the engine sent it — before this SDK
+    /// tries to deserialize it into the handler's typed input.
+    pub fn input_raw(&self) -> &Value {
+        self.input()
+    }
+
+    /// The typed output of a parent task in the same workflow, looked up
+    /// through the [`Task`] handle itself so the return type is inferred
+    /// from what `parent` actually produces.
+    ///
+    /// Fails with [`Error::ParentOutput`] when `parent` has no output
+    /// recorded for this task (it is not declared as a parent, or has not
+    /// run yet) or its recorded output does not deserialize into `O`.
+    pub fn parent_output<PI, O>(&self, parent: &Task<PI, O>) -> crate::Result<O>
+    where
+        O: DeserializeOwned,
+    {
+        self.parent_output_by_name(parent.name())
+    }
+
+    /// Like [`Context::parent_output`], but looked up by name rather than by
+    /// a [`Task`] handle — for a parent declared in another crate, where no
+    /// handle is available to borrow.
+    pub fn parent_output_by_name<T>(&self, task_name: &str) -> crate::Result<T>
+    where
+        T: DeserializeOwned,
+    {
+        let output = self
+            .parents()
+            .get(task_name)
+            .ok_or_else(|| Error::ParentOutput {
+                task: task_name.to_string(),
+                reason: "no output is recorded for this task; check that it is declared as a \
+                         parent and has run"
+                    .to_string(),
+            })?;
+        serde_json::from_value(output.clone()).map_err(|error| Error::ParentOutput {
+            task: task_name.to_string(),
+            reason: error.to_string(),
+        })
+    }
+
+    /// Additional metadata attached to the workflow run, as a JSON object.
+    /// Empty when the engine sent none, or sent something that is not a
+    /// JSON object.
+    pub fn additional_metadata(&self) -> &Map<String, Value> {
+        &self.inner.metadata
+    }
+
+    /// How many times this task has already been retried; `0` on the first
+    /// attempt.
+    pub fn retry_count(&self) -> u32 {
+        u32::try_from(self.action().retry_count).unwrap_or(0)
+    }
+
+    /// The id of the workflow run this task belongs to.
+    pub fn workflow_run_id(&self) -> &str {
+        &self.action().workflow_run_id
+    }
+
+    /// This task run's external id — the key every later RPC that acts on
+    /// this specific run (refreshing its timeout, releasing its slot,
+    /// logging, streaming, triggering a child) addresses it by.
+    pub fn task_run_id(&self) -> &str {
+        &self.action().task_run_external_id
+    }
+
+    /// The task's own name, as declared.
+    pub fn task_name(&self) -> &str {
+        &self.action().task_name
+    }
+
+    /// The action id this task is running: `lower(<workflow>:<task>)`.
+    pub fn action_id(&self) -> &str {
+        &self.action().action_id
+    }
+
+    /// The id of the worker running this task.
+    pub fn worker_id(&self) -> &str {
+        &self.inner.worker_id
+    }
+}
+
+/// Construction and the private accessors the query methods above, and
+/// later H6 work, build on.
 impl Context {
     /// Builds the context for one assigned action. Fails, with an explanation,
     /// when the action's payload is not the JSON object the engine promises;
@@ -91,10 +188,12 @@ impl Context {
         cancel: CancellationToken,
     ) -> Result<Self, String> {
         let payload = parse_payload(&action.action_payload)?;
+        let metadata = wire::parse_metadata(action.additional_metadata.as_deref());
         Ok(Self {
             inner: Arc::new(Inner {
                 action,
                 payload,
+                metadata,
                 worker_id,
                 client,
                 cancel,
@@ -108,36 +207,19 @@ impl Context {
     }
 
     /// Outputs of the parent tasks, by task name.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the context's own accessors, used from H6 on")
-    )]
     pub(crate) fn parents(&self) -> &HashMap<String, Value> {
         &self.inner.payload.parents
     }
 
     /// The action this task is running.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the context's own accessors, used from H6 on")
-    )]
     pub(crate) fn action(&self) -> &AssignedAction {
         &self.inner.action
-    }
-
-    /// The id of the worker running this task.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the context's own accessors, used from H6 on")
-    )]
-    pub(crate) fn worker_id(&self) -> &str {
-        &self.inner.worker_id
     }
 
     /// The client the worker was built from, when it has one.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the context's own accessors, used from H6 on")
+        expect(dead_code, reason = "used by Context's RPC methods, added later in H6")
     )]
     pub(crate) fn client(&self) -> Option<&Client> {
         self.inner.client.as_ref()
@@ -246,5 +328,120 @@ mod tests {
         assert!(ctx.is_cancelled());
         // Awaiting an already-cancelled context returns at once.
         ctx.cancelled().await;
+    }
+
+    /// An action carrying every identifying field the query accessors read,
+    /// plus a payload and metadata a test can shape as it likes.
+    fn full_action(payload: &str, metadata: Option<&str>) -> AssignedAction {
+        AssignedAction {
+            action_payload: payload.to_string(),
+            action_id: "pipeline:step".to_string(),
+            task_name: "step".to_string(),
+            workflow_run_id: "run-1".to_string(),
+            task_run_external_id: "task-run-1".to_string(),
+            retry_count: 2,
+            additional_metadata: metadata.map(str::to_string),
+            ..AssignedAction::default()
+        }
+    }
+
+    fn context_with(action: AssignedAction) -> Context {
+        Context::new(
+            action,
+            "worker-1".to_string(),
+            None,
+            CancellationToken::new(),
+        )
+        .expect("a valid payload parses")
+    }
+
+    #[test]
+    fn ids_and_retry_count_come_from_the_action() {
+        let ctx = context_with(full_action("", None));
+        assert_eq!(ctx.workflow_run_id(), "run-1");
+        assert_eq!(ctx.task_run_id(), "task-run-1");
+        assert_eq!(ctx.task_name(), "step");
+        assert_eq!(ctx.action_id(), "pipeline:step");
+        assert_eq!(ctx.worker_id(), "worker-1");
+        assert_eq!(ctx.retry_count(), 2);
+    }
+
+    #[test]
+    fn input_raw_is_the_unparsed_input() {
+        let payload = json!({"input": {"repo": "hatchet-rs"}}).to_string();
+        let ctx = context_with(full_action(&payload, None));
+        assert_eq!(ctx.input_raw(), &json!({"repo": "hatchet-rs"}));
+    }
+
+    #[test]
+    fn additional_metadata_parses_the_actions_json_object() {
+        let ctx = context_with(full_action("", Some(r#"{"a":"b","n":1}"#)));
+        let metadata = ctx.additional_metadata();
+        assert_eq!(metadata.len(), 2);
+        assert_eq!(metadata.get("a"), Some(&json!("b")));
+        assert_eq!(metadata.get("n"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn additional_metadata_is_empty_when_the_action_has_none() {
+        let ctx = context_with(full_action("", None));
+        assert!(ctx.additional_metadata().is_empty());
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+    struct FetchOutput {
+        n: i32,
+    }
+
+    fn fetch_task() -> Task<(), FetchOutput> {
+        crate::TaskBuilder::new("fetch")
+            .handler(|_ctx, _input: ()| async { Ok(FetchOutput { n: 0 }) })
+    }
+
+    #[test]
+    fn parent_output_deserializes_a_recorded_parent() {
+        let payload = json!({"parents": {"fetch": {"n": 3}}}).to_string();
+        let ctx = context_with(full_action(&payload, None));
+        let output: FetchOutput = ctx.parent_output(&fetch_task()).unwrap();
+        assert_eq!(output, FetchOutput { n: 3 });
+    }
+
+    #[test]
+    fn parent_output_of_a_missing_parent_names_the_task() {
+        let ctx = context_with(full_action("", None));
+        let error = ctx.parent_output(&fetch_task()).unwrap_err();
+        let Error::ParentOutput { task, .. } = &error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(task, "fetch");
+    }
+
+    #[test]
+    fn parent_output_of_the_wrong_type_names_the_task_and_the_serde_error() {
+        let payload = json!({"parents": {"fetch": "not an object"}}).to_string();
+        let ctx = context_with(full_action(&payload, None));
+        let error = ctx.parent_output(&fetch_task()).unwrap_err();
+        let Error::ParentOutput { task, reason } = &error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(task, "fetch");
+        assert!(!reason.is_empty(), "{error:?}");
+    }
+
+    #[test]
+    fn parent_output_by_name_looks_up_by_string_rather_than_a_task_handle() {
+        let payload = json!({"parents": {"fetch": {"n": 5}}}).to_string();
+        let ctx = context_with(full_action(&payload, None));
+        let output: FetchOutput = ctx.parent_output_by_name("fetch").unwrap();
+        assert_eq!(output, FetchOutput { n: 5 });
+    }
+
+    #[test]
+    fn debug_hides_input_and_metadata_but_shows_the_task_run_id() {
+        let payload = json!({"input": {"token": "s3cr3t"}}).to_string();
+        let ctx = context_with(full_action(&payload, Some(r#"{"key": "s3cr3t"}"#)));
+        let debug = format!("{ctx:?}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains("task-run-1"), "{debug}");
     }
 }
