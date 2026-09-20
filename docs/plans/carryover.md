@@ -17,6 +17,9 @@
 - 워커 없이 트리거만 하는 사용자는 버전 확인을 거치지 않는다. 첫 RPC 전에 한 번 확인할지(지연 1회) 문서로만 안내할지 결정한다.
 - 트리거하는 실행 이름은 `declare::wire_name(namespace, name)`으로 만든다(등록 때와 같은 소문자화·네임스페이스 규칙). 하위 실행 트리거(H6)도 같다.
 
+- 목 엔진의 `send_run_event`는 실행 ID별 라우팅 없이 모든 구독자에게 방송하고(읽지 않는 구독자는 32개 초과분을 버림), 구독 요청을 읽는 태스크는 `disconnect_run_subscribers` 뒤에도 기록을 계속한다. 따라서 "재연결 시 구독 ID 재전송" 기준은 이벤트 도착이 아니라 **기록된 요청**(`requests_to::<SubscribeToWorkflowRunsRequest>("SubscribeToWorkflowRuns")`)으로 단언한다. 필요하면 H7에서 testkit에 ID별 라우팅과 "구독 스트림을 `Status`로 끝내기"를 추가한다.
+- `start_paused` + `MockEngine` 테스트는 `hatchet_testkit::pin_paused_clock()`을 잡는다(H4에서 실측한 가짜 시계 도약 플레이크 방지). 소켓 없는 순수 타이머 테스트는 잡지 않는다.
+
 ## H8에서
 - 통합 테스트는 feature 또는 `#[ignore]`로 분리해 `check` 잡의 `cargo test --workspace`가 Docker를 요구하지 않게 한다.
 - hatchet-lite가 돌려주는 실제 버전 문자열이 `version::ensure_supported`의 파서를 통과하는지 확인한다(Go SDK는 파싱 실패를 "지원함"으로 취급하지만 우리는 오류다 — `+build` 접미사 등).
@@ -30,6 +33,7 @@
 - README/CHANGELOG에 "`hatchet-proto`는 prost·tonic을 재노출하므로 그 메이저 버전 변경은 breaking"을 명시. 복사한 Hatchet 버전을 `pub const`로 노출할지 검토.
 - README의 "Go SDK와의 차이"에 네임스페이스 규칙을 적는다: 이미 `_`로 끝나면 덧붙이지 않는다(Python·TypeScript와 같음, Go는 `dev_` → `dev__`).
 - `hatchet-client`의 TLS를 feature로 노출한다: `tls`(기본 켜짐) / `tls-ring` / `tls-aws-lc` / `tls-webpki-roots`. gzip 끄기 옵션(Go의 `DisableGzipCompression`)은 MVP 이후.
+- `hatchet-client`의 `hatchet-testkit` dev-의존성은 **version 없는 path 의존성으로 유지**한다(cargo는 그런 dev-dep만 게시 때 제거한다; `version`을 붙이면 게시가 막힌다). 게시되는 `.crate`에 `tests/`가 들어가면 testkit 없이 컴파일되지 않으므로 `exclude = ["tests/**"]`를 검토한다.
 - `examples/` 위치 결정 (`crates/hatchet-client/examples/` 또는 워크스페이스 멤버).
 
 ## MVP 이후
