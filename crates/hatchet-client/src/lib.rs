@@ -1,11 +1,16 @@
 //! Rust SDK for [Hatchet](https://hatchet.run): run workers and trigger tasks.
 //!
-//! Pre-alpha: configuration, connection, task/workflow declaration, and the
-//! worker that runs them. Triggering runs from the client side comes later.
+//! Pre-alpha: configuration, connection, task/workflow declaration, the
+//! worker that runs them, and the [`Context`] a handler gets. Triggering runs
+//! from the client side comes later.
 //!
-//! Declare a task, register it on a worker, and let the engine hand it work:
+//! Declare a task, register it on a worker, and let the engine hand it work.
+//! The handler's [`Context`] is how it talks back: logging, asking for more
+//! time, streaming partial results, spawning child runs.
 //!
 //! ```no_run
+//! use std::time::Duration;
+//!
 //! use hatchet_client::{Client, Context, TaskError, TaskBuilder};
 //! use serde::{Deserialize, Serialize};
 //!
@@ -20,6 +25,9 @@
 //! }
 //!
 //! async fn review(ctx: Context, input: Review) -> Result<Verdict, TaskError> {
+//!     ctx.log(format!("reviewing {}", input.repo)).await?;
+//!     // Cloning a repository may take longer than the task's timeout allows.
+//!     ctx.refresh_timeout(Duration::from_secs(5 * 60)).await?;
 //!     if ctx.is_cancelled() {
 //!         return Err(TaskError::new("asked to stop"));
 //!     }

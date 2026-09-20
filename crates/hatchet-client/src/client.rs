@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use hatchet_proto::root::GetVersionRequest;
 use hatchet_proto::root::dispatcher_client::DispatcherClient;
+use hatchet_proto::root::events_service_client::EventsServiceClient;
+use hatchet_proto::root::workflow_service_client::WorkflowServiceClient;
 use hatchet_proto::v1::admin_service_client::AdminServiceClient;
 use tonic::codec::CompressionEncoding;
 
@@ -96,6 +98,22 @@ impl Client {
 
     pub(crate) fn admin(&self) -> AdminServiceClient<GrpcService> {
         AdminServiceClient::new(self.inner.service.clone())
+            .send_compressed(CompressionEncoding::Gzip)
+            .accept_compressed(CompressionEncoding::Gzip)
+    }
+
+    /// The v0 `EventsService`: where a running task's logs and stream events
+    /// go.
+    pub(crate) fn events(&self) -> EventsServiceClient<GrpcService> {
+        EventsServiceClient::new(self.inner.service.clone())
+            .send_compressed(CompressionEncoding::Gzip)
+            .accept_compressed(CompressionEncoding::Gzip)
+    }
+
+    /// The v0 `WorkflowService`: where runs are triggered. Its
+    /// `TriggerWorkflow` takes the *v1* request message.
+    pub(crate) fn workflows(&self) -> WorkflowServiceClient<GrpcService> {
+        WorkflowServiceClient::new(self.inner.service.clone())
             .send_compressed(CompressionEncoding::Gzip)
             .accept_compressed(CompressionEncoding::Gzip)
     }

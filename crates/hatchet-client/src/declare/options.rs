@@ -1,5 +1,6 @@
 //! Options that refine how Hatchet schedules a task.
 
+use hatchet_proto::root::WorkerLabels;
 use hatchet_proto::v1;
 
 /// What happens to runs beyond a concurrency limit.
@@ -123,6 +124,23 @@ impl From<String> for LabelValue {
 impl From<i32> for LabelValue {
     fn from(value: i32) -> Self {
         Self::Int(value)
+    }
+}
+
+impl LabelValue {
+    /// The label as the engine takes it, whether it is being registered with
+    /// a worker or upserted from a running task.
+    pub(crate) fn to_proto(&self) -> WorkerLabels {
+        match self {
+            Self::Str(value) => WorkerLabels {
+                str_value: Some(value.clone()),
+                int_value: None,
+            },
+            Self::Int(value) => WorkerLabels {
+                str_value: None,
+                int_value: Some(*value),
+            },
+        }
     }
 }
 

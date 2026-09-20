@@ -4,22 +4,34 @@ mod wire;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+use std::time::{Duration, SystemTime};
 
-use hatchet_proto::root::AssignedAction;
+use hatchet_proto::prost_types::Timestamp;
+use hatchet_proto::root::{
+    AssignedAction, PutLogRequest, PutStreamEventRequest, RefreshTimeoutRequest,
+    ReleaseSlotRequest, UpsertWorkerLabelsRequest,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
+use tonic::{Request, Response, Status};
 
-use crate::{Client, Error, Task};
+use crate::trigger::{ParentRef, RunOpts};
+use crate::{Client, Error, LabelValue, Task, Workflow, retry, trigger};
+
+/// The level every [`Context::log`] line is filed under. The engine takes a
+/// free-form string; a handler that wants levels of its own can put them in
+/// the message.
+const LOG_LEVEL: &str = "INFO";
 
 /// What a running task knows about itself and can ask of the engine.
 ///
 /// A handler receives its own context; cloning one is cheap and every clone
-/// observes the same cancellation.
-///
-/// Pre-alpha: child spawning and RPCs to the engine (refreshing a timeout,
-/// logging, streaming, releasing a slot) arrive in later H6 work.
+/// observes the same cancellation — and shares the counters behind
+/// [`put_stream`](Context::put_stream) and [`spawn`](Context::spawn), so
+/// handing a clone to a helper does not restart either sequence.
 #[derive(Clone)]
 pub struct Context {
     inner: Arc<Inner>,
@@ -41,10 +53,6 @@ impl std::fmt::Debug for Context {
     }
 }
 
-/// The marker below is per field rather than on the whole struct: fields get
-/// their marker removed one by one as soon as something reads them outside
-/// `cfg(test)`, so a stray unused field never hides behind a blanket
-/// `allow`.
 struct Inner {
     action: AssignedAction,
     payload: ActionPayload,
@@ -53,12 +61,16 @@ struct Inner {
     /// reparsing (and re-failing) on every call.
     metadata: Map<String, Value>,
     worker_id: String,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Context's RPC methods, added later in H6")
-    )]
     client: Option<Client>,
     cancel: CancellationToken,
+    /// The `event_index` the next [`Context::put_stream`] claims. It lives
+    /// here, behind the `Arc`, so every clone of a context numbers one
+    /// sequence rather than one each.
+    next_event_index: AtomicI64,
+    /// The `child_index` the next [`Context::spawn`] claims, shared the same
+    /// way. The engine deduplicates a retried parent's children on it, so the
+    /// same handler code must produce the same indexes in the same order.
+    next_child_index: AtomicI32,
 }
 
 /// The engine's `action_payload`, as far as this SDK reads it today. Unknown
@@ -175,8 +187,269 @@ impl Context {
     }
 }
 
+/// What a running task can ask of the engine.
+///
+/// Every call here goes out under the SDK's unary retry policy, with a
+/// deadline on the wire, and every one of them needs a context that came from
+/// a running worker: a context built without one fails them with
+/// [`Error::Detached`] rather than panicking.
+impl Context {
+    /// Asks the engine for `increment` more time before this run is timed
+    /// out. The extension is relative to the deadline the run already has,
+    /// and it may be asked for as often as the work needs.
+    ///
+    /// The engine only accepts an increment in whole hours, minutes or
+    /// seconds, so `increment` is rounded up to the next whole second and
+    /// sent in the largest unit that divides it exactly: 90 minutes goes out
+    /// as `"90m"`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `increment` is zero,
+    /// [`Error::Detached`] when this context has no engine behind it, and
+    /// [`Error::Grpc`] when the call fails.
+    pub async fn refresh_timeout(&self, increment: Duration) -> crate::Result<()> {
+        let client = self.engine("refresh_timeout")?;
+        let request = RefreshTimeoutRequest {
+            task_run_external_id: self.task_run_id().to_string(),
+            increment_timeout_by: wire::timeout_increment(increment)?,
+        };
+        send(request, |request| {
+            let mut dispatcher = client.dispatcher();
+            async move { dispatcher.refresh_timeout(request).await }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Gives this run's slot back to the worker while the handler carries on,
+    /// so the worker can take on other work.
+    ///
+    /// For a handler that is mostly waiting on something outside this process
+    /// — a long-running job elsewhere, a human — and is not the reason the
+    /// worker's concurrency is bounded. The run itself is unaffected: it is
+    /// still reported, and still subject to its timeout.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Detached`] when this context has no engine behind it, and
+    /// [`Error::Grpc`] when the call fails.
+    pub async fn release_slot(&self) -> crate::Result<()> {
+        let client = self.engine("release_slot")?;
+        let request = ReleaseSlotRequest {
+            task_run_external_id: self.task_run_id().to_string(),
+        };
+        send(request, |request| {
+            let mut dispatcher = client.dispatcher();
+            async move { dispatcher.release_slot(request).await }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Records a log line against this run, for the engine's dashboard.
+    ///
+    /// Long messages are truncated to 10,000 *characters* (never split
+    /// mid-character), which is what the engine stores. The line is filed at
+    /// level `INFO` and carries this attempt's retry count, so retries are
+    /// told apart in the dashboard.
+    ///
+    /// Whether a log line that will not go through should fail the task is
+    /// the handler's call, which is why this returns a `Result` rather than
+    /// swallowing the error.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Detached`] when this context has no engine behind it, and
+    /// [`Error::Grpc`] when the call fails.
+    pub async fn log(&self, message: impl AsRef<str>) -> crate::Result<()> {
+        let client = self.engine("log")?;
+        let request = PutLogRequest {
+            task_run_external_id: self.task_run_id().to_string(),
+            created_at: Some(Timestamp::from(SystemTime::now())),
+            message: wire::truncate_log(message.as_ref()).to_string(),
+            level: Some(LOG_LEVEL.to_string()),
+            metadata: String::new(),
+            task_retry_count: Some(self.action().retry_count),
+        };
+        send(request, |request| {
+            let mut events = client.events();
+            async move { events.put_log(request).await }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Publishes a chunk on this run's result stream, for a caller that is
+    /// subscribed to it — token-by-token output, progress, anything the run
+    /// has before it has an answer.
+    ///
+    /// Chunks are numbered from zero, in call order, so a subscriber can put
+    /// them back in order. The numbering belongs to the run rather than to
+    /// one `Context` value: clones share it, so a helper handed a clone keeps
+    /// adding to the same stream.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Detached`] when this context has no engine behind it, and
+    /// [`Error::Grpc`] when the call fails.
+    pub async fn put_stream(&self, data: impl Into<Vec<u8>>) -> crate::Result<()> {
+        let client = self.engine("put_stream")?;
+        let request = PutStreamEventRequest {
+            task_run_external_id: self.task_run_id().to_string(),
+            created_at: Some(Timestamp::from(SystemTime::now())),
+            message: data.into(),
+            metadata: String::new(),
+            // Claimed once, outside the retries below, so every attempt at
+            // this chunk carries the same index — a retry that renumbered
+            // itself would reach a subscriber as a second chunk.
+            event_index: Some(self.inner.next_event_index.fetch_add(1, Ordering::Relaxed)),
+        };
+        send(request, |request| {
+            let mut events = client.events();
+            async move { events.put_stream_event(request).await }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Adds or replaces labels on the worker running this task, so later runs
+    /// can be routed by what this one learned — marking a worker busy while
+    /// it holds a scarce resource, for instance.
+    ///
+    /// Only the keys given are touched; the worker's other labels stay as
+    /// they were registered.
+    ///
+    /// ```no_run
+    /// # use hatchet_client::{Context, LabelValue};
+    /// # async fn example(ctx: Context) -> hatchet_client::Result<()> {
+    /// ctx.upsert_labels([("busy", LabelValue::from("true"))]).await
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Detached`] when this context has no engine behind it, and
+    /// [`Error::Grpc`] when the call fails.
+    pub async fn upsert_labels<K, V>(
+        &self,
+        labels: impl IntoIterator<Item = (K, V)>,
+    ) -> crate::Result<()>
+    where
+        K: Into<String>,
+        V: Into<LabelValue>,
+    {
+        let client = self.engine("upsert_labels")?;
+        let request = UpsertWorkerLabelsRequest {
+            worker_id: self.worker_id().to_string(),
+            labels: labels
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into().to_proto()))
+                .collect(),
+        };
+        send(request, |request| {
+            let mut dispatcher = client.dispatcher();
+            async move { dispatcher.upsert_worker_labels(request).await }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Triggers a run of `task` as a child of this one and returns its
+    /// workflow run id, without waiting for it to finish.
+    ///
+    /// The child is recorded against this task run, so the engine can show
+    /// the tree and, on a retry of *this* task, hand back the children it
+    /// already started rather than starting them again — which is why the
+    /// spawn order matters: children are deduplicated on their index within
+    /// this run, or on [`RunOpts::child_key`] when one is given.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Json`] when `input` cannot be serialized, [`Error::Detached`]
+    /// when this context has no engine behind it, and [`Error::Grpc`] when
+    /// the call fails.
+    pub async fn spawn<I, O>(
+        &self,
+        task: &Task<I, O>,
+        input: &I,
+        opts: RunOpts,
+    ) -> crate::Result<String>
+    where
+        I: serde::Serialize,
+    {
+        self.trigger_child("spawn", task.name(), input, &opts).await
+    }
+
+    /// [`spawn`](Context::spawn), for a whole [`Workflow`] rather than a
+    /// standalone task. The input is the workflow's, not any one task's.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`spawn`](Context::spawn).
+    pub async fn spawn_workflow<I>(
+        &self,
+        workflow: &Workflow,
+        input: &I,
+        opts: RunOpts,
+    ) -> crate::Result<String>
+    where
+        I: serde::Serialize,
+    {
+        self.trigger_child("spawn_workflow", workflow.name(), input, &opts)
+            .await
+    }
+
+    /// Triggers the workflow declared as `name` as a child of this run, on
+    /// behalf of the public `method` that asked for it.
+    async fn trigger_child<I: serde::Serialize>(
+        &self,
+        method: &str,
+        name: &str,
+        input: &I,
+        opts: &RunOpts,
+    ) -> crate::Result<String> {
+        let client = self.engine(method)?;
+        let request = trigger::request(
+            client.config().namespace(),
+            name,
+            input,
+            opts,
+            Some(ParentRef {
+                workflow_run_id: self.workflow_run_id(),
+                task_run_external_id: self.task_run_id(),
+                // As with a stream chunk's index, claimed once so the retries
+                // below all carry the index this child was first sent under.
+                child_index: self.inner.next_child_index.fetch_add(1, Ordering::Relaxed),
+            }),
+        )?;
+        let response = send(request, |request| {
+            let mut workflows = client.workflows();
+            async move { workflows.trigger_workflow(request).await }
+        })
+        .await?;
+        Ok(response.workflow_run_id)
+    }
+}
+
+/// Sends one unary RPC under the SDK's retry policy — up to five attempts,
+/// each carrying the per-attempt deadline as a `grpc-timeout` header — and
+/// hands back the response body.
+///
+/// `call` receives the whole request rather than just the message so that
+/// every attempt is a fresh one with its own deadline.
+async fn send<T, C, Fut, R>(request: T, mut call: C) -> crate::Result<R>
+where
+    T: Clone,
+    C: FnMut(Request<T>) -> Fut,
+    Fut: Future<Output = std::result::Result<Response<R>, Status>>,
+{
+    let response = retry::unary(|| call(retry::timed(request.clone()))).await?;
+    Ok(response.into_inner())
+}
+
 /// Construction and the private accessors the query methods above, and
-/// later H6 work, build on.
+/// the RPCs, build on.
 impl Context {
     /// Builds the context for one assigned action. Fails, with an explanation,
     /// when the action's payload is not the JSON object the engine promises;
@@ -197,6 +470,8 @@ impl Context {
                 worker_id,
                 client,
                 cancel,
+                next_event_index: AtomicI64::new(0),
+                next_child_index: AtomicI32::new(0),
             }),
         })
     }
@@ -217,12 +492,21 @@ impl Context {
     }
 
     /// The client the worker was built from, when it has one.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Context's RPC methods, added later in H6")
-    )]
     pub(crate) fn client(&self) -> Option<&Client> {
         self.inner.client.as_ref()
+    }
+
+    /// The connection every RPC below goes out on, or an explanation of why
+    /// there is none: a context built for a test has no worker behind it, and
+    /// calling the engine from one is a mistake worth an error rather than a
+    /// panic.
+    fn engine(&self, method: &str) -> crate::Result<&Client> {
+        self.client().ok_or_else(|| {
+            Error::Detached(format!(
+                "`{method}` talks to the engine, and this context was built without a connection \
+                 to one"
+            ))
+        })
     }
 
     /// A context with nothing behind it, for exercising handlers in tests
@@ -434,6 +718,33 @@ mod tests {
         let ctx = context_with(full_action(&payload, None));
         let output: FetchOutput = ctx.parent_output_by_name("fetch").unwrap();
         assert_eq!(output, FetchOutput { n: 5 });
+    }
+
+    /// A placeholder context has nothing to call: every RPC says so, by name,
+    /// instead of panicking somewhere inside the transport.
+    #[tokio::test]
+    async fn rpcs_on_a_context_without_an_engine_are_detached_errors() {
+        let ctx = Context::placeholder();
+        let child = fetch_task();
+
+        let calls: [(&str, crate::Result<()>); 3] = [
+            (
+                "refresh_timeout",
+                ctx.refresh_timeout(Duration::from_secs(60)).await,
+            ),
+            ("log", ctx.log("anything").await),
+            (
+                "spawn",
+                ctx.spawn(&child, &(), RunOpts::default()).await.map(drop),
+            ),
+        ];
+        for (method, result) in calls {
+            let error = result.expect_err("a placeholder context reaches no engine");
+            let Error::Detached(reason) = &error else {
+                panic!("{method}: {error:?}")
+            };
+            assert!(reason.contains(method), "{method}: {reason}");
+        }
     }
 
     #[test]

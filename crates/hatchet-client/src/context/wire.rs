@@ -9,10 +9,6 @@ use serde_json::{Map, Value};
 use crate::error::{Error, Result};
 
 /// `PutLog` truncates its message at this many *characters* (not bytes).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Context's RPC methods, added later in H6")
-)]
 pub(crate) const MAX_LOG_CHARS: usize = 10_000;
 
 /// The engine's `RefreshTimeout` only accepts an increment expressed in
@@ -20,10 +16,6 @@ pub(crate) const MAX_LOG_CHARS: usize = 10_000;
 /// mix, and never fractional. Sub-second durations round up to the next
 /// whole second so a caller's intent to extend the deadline is never
 /// silently dropped.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Context's RPC methods, added later in H6")
-)]
 pub(crate) fn timeout_increment(duration: Duration) -> Result<String> {
     if duration.is_zero() {
         return Err(Error::InvalidArgument(
@@ -45,10 +37,6 @@ pub(crate) fn timeout_increment(duration: Duration) -> Result<String> {
 
 /// Truncates a log message to [`MAX_LOG_CHARS`] *characters*, always at a
 /// character boundary so a multi-byte string is never split mid-character.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Context's RPC methods, added later in H6")
-)]
 pub(crate) fn truncate_log(message: &str) -> &str {
     match message.char_indices().nth(MAX_LOG_CHARS) {
         Some((byte_index, _)) => &message[..byte_index],

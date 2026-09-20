@@ -2,15 +2,13 @@
 
 각 단계의 최종 리뷰에서 나온, 이후 단계에서 처리할 항목. 해당 단계 계획을 쓸 때 반영하고 지운다.
 
-## H6에서
-- `Context`의 `action`·`worker_id`·`client` 필드와 `parents`/`action`/`worker_id`/`client` 접근자는 H5 워커가 아직 읽지 않아 `#[cfg_attr(not(test), expect(dead_code, …))]`로 표시해 두었다(`allow`가 아니라 `expect`이므로 H6에서 실제로 쓰기 시작하면 "불필요한 표시"로 빌드가 알려준다 — 그때 지운다).
-
 ## H7에서 (RPC 호출부)
 - `retry::unary`로 감싸는 호출은 `retry::timed`(= `tonic::Request::set_timeout(retry::UNARY_ATTEMPT_TIMEOUT)`)로 `grpc-timeout` 헤더도 보낸다 — 로컬 타임아웃만으로는 엔진이 버려진 호출을 계속 처리한다(Go의 `WithPerRetryTimeout`은 서버에도 기한을 전달).
 
 - `transport::connect`의 `Endpoint`에 `connect_timeout`이 없다. `connect_lazy`라 TCP/TLS 연결은 첫 호출 안에서 일어나고 `grpc-timeout`은 그 구간을 제한하지 못한다 — 블랙홀 엔진에서는 `retry::timed`만 쓴 호출(GetVersion·PutWorkflow·Register·SendStepActionEvent·Heartbeat)이 무한정 멈출 수 있다. `Endpoint::connect_timeout(10s)`를 넣고, heartbeat에는 `Unsubscribe`처럼 로컬 `tokio::time::timeout`도 건다.
 
 ## H7에서
+- `Task::run_no_wait`/`run`은 `trigger::request`와 `RunOpts`를 재사용한다(H6이 만든 것). 하위 실행의 결과 대기(`ctx.run`)도 H7에서 같은 결과 구독 스트림으로 추가한다.
 - 워커 없이 트리거만 하는 사용자는 버전 확인을 거치지 않는다. 첫 RPC 전에 한 번 확인할지(지연 1회) 문서로만 안내할지 결정한다.
 - 트리거하는 실행 이름은 `declare::wire_name(namespace, name)`으로 만든다(등록 때와 같은 소문자화·네임스페이스 규칙). 하위 실행 트리거(H6)도 같다.
 

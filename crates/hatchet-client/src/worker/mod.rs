@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime};
 
 use hatchet_proto::prost_types::Timestamp;
 use hatchet_proto::root::{
-    AssignedAction, HeartbeatRequest, RuntimeInfo, Sdks, StepActionEvent, WorkerLabels,
-    WorkerListenRequest, WorkerRegisterRequest, WorkerUnsubscribeRequest,
+    AssignedAction, HeartbeatRequest, RuntimeInfo, Sdks, StepActionEvent, WorkerListenRequest,
+    WorkerRegisterRequest, WorkerUnsubscribeRequest,
 };
 use hatchet_proto::v1;
 use tokio::sync::mpsc;
@@ -225,7 +225,7 @@ impl WorkerBuilder {
             labels: self
                 .labels
                 .iter()
-                .map(|(key, value)| (key.clone(), worker_label(value)))
+                .map(|(key, value)| (key.clone(), value.to_proto()))
                 .collect(),
             runtime_info: Some(RuntimeInfo {
                 sdk_version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -578,19 +578,6 @@ async fn register(client: &Client, request: &WorkerRegisterRequest) -> Result<St
     })
     .await?;
     Ok(response.into_inner().worker_id)
-}
-
-fn worker_label(value: &LabelValue) -> WorkerLabels {
-    match value {
-        LabelValue::Str(value) => WorkerLabels {
-            str_value: Some(value.clone()),
-            int_value: None,
-        },
-        LabelValue::Int(value) => WorkerLabels {
-            str_value: None,
-            int_value: Some(*value),
-        },
-    }
 }
 
 /// Forwards every `SIGINT` and `SIGTERM` to `signals`, one event each, for as

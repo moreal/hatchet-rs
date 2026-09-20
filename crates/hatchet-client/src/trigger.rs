@@ -68,10 +68,6 @@ impl RunOpts {
 
 /// Identifies the parent task run a triggered workflow is a child of, and
 /// where in that parent's spawn order this child sits.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Context::spawn in the next task")
-)]
 pub(crate) struct ParentRef<'a> {
     pub(crate) workflow_run_id: &'a str,
     pub(crate) task_run_external_id: &'a str,
@@ -85,10 +81,6 @@ pub(crate) struct ParentRef<'a> {
 /// `child_key` from `opts` is only meaningful for a child run; it is
 /// dropped when `parent` is `None`, since the engine's deduplication is
 /// keyed on `(parent_id, parent_task_run_external_id, child_key)`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Context::spawn in the next task")
-)]
 pub(crate) fn request<I: Serialize>(
     namespace: &str,
     name: &str,
