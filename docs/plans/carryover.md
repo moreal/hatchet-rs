@@ -12,6 +12,7 @@
 - 워커 없이 트리거만 하는 사용자는 버전 확인을 거치지 않는다. 첫 RPC 전에 한 번 확인할지(지연 1회) 문서로만 안내할지 결정한다.
 - 트리거하는 실행 이름은 `declare::wire_name(namespace, name)`으로 만든다(등록 때와 같은 소문자화·네임스페이스 규칙). 하위 실행 트리거(H6)도 같다.
 
+- `release_slot` 잔여(H6 재리뷰): (1) `ReleaseSlot` RPC가 실패하면 로컬 슬롯이 그대로 남는다는 약속을 테스트로 고정한다(`fail_next("ReleaseSlot", InvalidArgument)` → 슬롯 1개 워커가 다음 실행을 시작하지 않음), (2) rustdoc에 "해제 뒤에는 워커가 `slots`보다 많은 핸들러를 동시에 돌릴 수 있다"를 한 줄로 명시, (3) `Context::run`의 rustdoc에서 기다리기 전 `release_slot()`을 안내.
 - 목 엔진의 `send_run_event`는 실행 ID별 라우팅 없이 모든 구독자에게 방송하고(읽지 않는 구독자는 32개 초과분을 버림), 구독 요청을 읽는 태스크는 `disconnect_run_subscribers` 뒤에도 기록을 계속한다. 따라서 "재연결 시 구독 ID 재전송" 기준은 이벤트 도착이 아니라 **기록된 요청**(`requests_to::<SubscribeToWorkflowRunsRequest>("SubscribeToWorkflowRuns")`)으로 단언한다. 필요하면 H7에서 testkit에 ID별 라우팅과 "구독 스트림을 `Status`로 끝내기"를 추가한다.
 - `start_paused` + `MockEngine` 테스트는 `hatchet_testkit::pin_paused_clock()`을 잡는다(H4에서 실측한 가짜 시계 도약 플레이크 방지). 소켓 없는 순수 타이머 테스트는 잡지 않는다.
 
@@ -21,6 +22,8 @@
 
 - 정상 종료 순서를 실제 엔진으로 확인한다: 우리는 설계 §5.6대로 `Unsubscribe` → 드레인인데, 현재 Python SDK는 드레인 → `Unsubscribe`다. `Unsubscribe`만으로 엔진이 아직 끝나지 않은 실행을 재배정하지 않는지 본다(목 엔진은 답할 수 없다).
 - 치명적 스트림 오류 경로를 좁힐지 결정한다: 지금은 Fatal 분류 전체(`NotFound`·`Unimplemented`·`InvalidArgument`·`FailedPrecondition` 포함)에서 보고 없이 진행 중 작업을 중단한다. 인증 계열(`Unauthenticated`·`PermissionDenied`)만 즉시 중단하고 나머지는 제한된 드레인을 주는 편이 작업 손실이 적다.
+- 실제 엔진에서 하위 실행의 중복 제거를 확인한다: 같은 부모에서 같은 `child_key`(또는 같은 `child_index`)로 두 번 `spawn`하면 엔진이 첫 번째 실행의 ID를 돌려주는지(목 엔진은 중복 제거를 하지 않는다), 그리고 `release_slot` 뒤 엔진이 그 워커에 추가 action을 실제로 배정하는지.
+- `Error::Json`은 지금 직렬화 실패 전용이다(Display: "could not serialize to JSON"). H7에서 출력 역직렬화 실패는 `Error::RunOutput`을 쓰고 `Error::Json`을 재사용하지 않는다.
 - 실제 엔진에서 확인: (1) `timeout`을 빈 문자열로 등록한 작업의 실효 제한 시간(엔진 기본값; Python SDK는 항상 `60s`를 보낸다), (2) `cron_input` 없이 cron 트리거를 등록한 워크플로(Go는 `"{}"`를 채운다), (3) Rust가 등록한 `dev_agent-run`과 Go/Python이 등록한 `dev_Agent-Run`이 엔진에서 서로 다른 워크플로인지(대소문자 구분).
 
 ## H9에서
