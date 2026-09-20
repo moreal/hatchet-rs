@@ -1,12 +1,44 @@
 //! Rust SDK for [Hatchet](https://hatchet.run): run workers and trigger tasks.
 //!
-//! Pre-alpha: configuration, connection, and task/workflow declaration.
+//! Pre-alpha: configuration, connection, task/workflow declaration, and the
+//! worker that runs them. Triggering runs from the client side comes later.
+//!
+//! Declare a task, register it on a worker, and let the engine hand it work:
 //!
 //! ```no_run
+//! use hatchet_client::{Client, Context, TaskError, TaskBuilder};
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Deserialize)]
+//! struct Review {
+//!     repo: String,
+//! }
+//!
+//! #[derive(Serialize)]
+//! struct Verdict {
+//!     approved: bool,
+//! }
+//!
+//! async fn review(ctx: Context, input: Review) -> Result<Verdict, TaskError> {
+//!     if ctx.is_cancelled() {
+//!         return Err(TaskError::new("asked to stop"));
+//!     }
+//!     Ok(Verdict {
+//!         approved: input.repo == "hatchet-rs",
+//!     })
+//! }
+//!
 //! # async fn example() -> hatchet_client::Result<()> {
-//! let client = hatchet_client::Client::from_env()?;
-//! client.check_engine_version().await?;
-//! # Ok(())
+//! let client = Client::from_env()?;
+//! let worker = client
+//!     .worker("mac-studio-1")
+//!     .slots(8)
+//!     .register(&TaskBuilder::new("review").handler(review))
+//!     .build()
+//!     .await?;
+//!
+//! // Runs until SIGINT or SIGTERM, then waits for the runs in flight.
+//! worker.run_until_shutdown().await
 //! # }
 //! ```
 
@@ -39,3 +71,4 @@ pub use hatchet_proto;
 pub use hatchet_proto::tonic;
 pub use task_error::TaskError;
 pub use version::MIN_ENGINE_VERSION;
+pub use worker::{ShutdownHandle, Worker, WorkerBuilder};

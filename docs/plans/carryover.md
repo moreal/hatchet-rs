@@ -2,16 +2,11 @@
 
 각 단계의 최종 리뷰에서 나온, 이후 단계에서 처리할 항목. 해당 단계 계획을 쓸 때 반영하고 지운다.
 
-## H5에서
-- 수신 루프는 `retry::StreamErrorClass`의 네 분류를 모두 처리한다: `Transient`(무한 재연결), `Fatal`(오류 반환), `Other`(연속 10회 후 오류), `StopClean`(`Cancelled` — 오류 없이 종료). `retry`의 항목별 `#[allow(dead_code)]`를 제거한다.
-- 워커 시작 순서의 첫 단계로 `Client::check_engine_version`을 호출한다.
+## H6에서
+- `Context`의 `action`·`worker_id`·`client` 필드와 `parents`/`action`/`worker_id`/`client` 접근자는 H5 워커가 아직 읽지 않아 `#[cfg_attr(not(test), expect(dead_code, …))]`로 표시해 두었다(`allow`가 아니라 `expect`이므로 H6에서 실제로 쓰기 시작하면 "불필요한 표시"로 빌드가 알려준다 — 그때 지운다).
 
-- `Task<I, O>`·`TaskBuilder<I, O>`·`Workflow`에 핸들러를 생략하는 수동 `Debug` 구현을 추가한다(C-COMMON-TRAITS).
-- `WorkflowDef::actions`/`to_request`/`wire_name`과 `Context::placeholder`의 `#[allow(dead_code)]`를 제거한다. 워커는 `PutWorkflow`용 `to_request`와 핸들러 연결용 `actions`를 같은 `WorkflowDef`에서 얻는다(둘 다 같은 `validate()`를 거친다).
-
-## H5·H7에서 (RPC 호출부 공통)
-- `retry::unary`로 감싸는 호출은 `tonic::Request::set_timeout(retry::UNARY_ATTEMPT_TIMEOUT)`로 `grpc-timeout` 헤더도 보낸다 — 로컬 타임아웃만으로는 엔진이 버려진 호출을 계속 처리한다(Go의 `WithPerRetryTimeout`은 서버에도 기한을 전달).
-- `/v1.V1Dispatcher/…` 경로 테스트를 `crates/hatchet-proto/tests/grpc_paths.rs`에 추가 (처음 그 서비스를 쓰는 단계에서).
+## H7에서 (RPC 호출부)
+- `retry::unary`로 감싸는 호출은 `retry::timed`(= `tonic::Request::set_timeout(retry::UNARY_ATTEMPT_TIMEOUT)`)로 `grpc-timeout` 헤더도 보낸다 — 로컬 타임아웃만으로는 엔진이 버려진 호출을 계속 처리한다(Go의 `WithPerRetryTimeout`은 서버에도 기한을 전달).
 
 ## H7에서
 - 워커 없이 트리거만 하는 사용자는 버전 확인을 거치지 않는다. 첫 RPC 전에 한 번 확인할지(지연 1회) 문서로만 안내할지 결정한다.
@@ -38,6 +33,7 @@
 
 ## MVP 이후
 - 단독 작업에 워크플로 수준 동시성(`concurrency_arr`)을 지정하는 방법(Go의 `WithWorkflowConcurrency`에 해당). 지금은 `Task::concurrency`가 항상 작업 수준이다.
+- `/v1.V1Dispatcher/…` 경로 테스트를 `crates/hatchet-proto/tests/grpc_paths.rs`에 추가 — durable 작업에서 처음 그 서비스를 쓴다(MVP는 쓰지 않는다).
 
 ## 언제든 (유지보수자 전용 경로, 낮은 우선순위)
 - `xtask`의 `vendor::install`·`codegen::run`은 대상 디렉터리를 먼저 지운다. 중간 실패 시 부분 상태가 남는다(git으로 복구 가능). 고친다면 임시 디렉터리에 만든 뒤 교체.

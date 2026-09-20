@@ -1,6 +1,7 @@
 //! Workflows, and the mapping from a declaration to the registration request.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 
 use hatchet_proto::v1;
 use serde_json::Value;
@@ -32,6 +33,31 @@ pub struct Workflow {
     tasks: Vec<TaskDef>,
     /// Tasks that carried standalone-only options; reported at registration.
     tasks_with_standalone_options: Vec<String>,
+}
+
+/// Names the workflow and its tasks; the tasks' handlers are closures with
+/// nothing to print.
+impl fmt::Debug for Workflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Workflow")
+            .field("name", &self.name)
+            .field("tasks", &task_names(&self.tasks))
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for WorkflowDef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkflowDef")
+            .field("name", &self.name)
+            .field("tasks", &task_names(&self.tasks))
+            .field("is_standalone", &self.is_standalone)
+            .finish_non_exhaustive()
+    }
+}
+
+fn task_names(tasks: &[TaskDef]) -> Vec<&str> {
+    tasks.iter().map(|task| task.name.as_str()).collect()
 }
 
 impl Workflow {
@@ -159,8 +185,6 @@ impl WorkflowDef {
     /// Every action this declaration serves, with its handler.
     ///
     /// Fails exactly when [`to_request`](Self::to_request) fails.
-    // Called by the worker (H5).
-    #[allow(dead_code)]
     pub(crate) fn actions(&self, namespace: &str) -> Result<Vec<(String, ErasedHandler)>> {
         self.validate()?;
         let workflow = self.wire_name(namespace);
@@ -172,8 +196,6 @@ impl WorkflowDef {
     }
 
     /// Validates the declaration and maps it to the registration request.
-    // Called by the worker (H5).
-    #[allow(dead_code)]
     pub(crate) fn to_request(&self, namespace: &str) -> Result<v1::CreateWorkflowVersionRequest> {
         self.validate()?;
         let workflow = self.wire_name(namespace);
@@ -413,6 +435,26 @@ mod tests {
 
     fn default_slots() -> HashMap<String, i32> {
         HashMap::from([("default".to_string(), 1)])
+    }
+
+    #[test]
+    fn debug_names_the_workflow_and_its_tasks_and_says_it_is_not_all_of_it() {
+        let workflow = Workflow::new("pipeline")
+            .task(task("fetch"))
+            .task(task("build"));
+
+        let debug = format!("{workflow:?}");
+        assert!(debug.starts_with("Workflow"), "{debug}");
+        assert!(debug.contains("pipeline"), "{debug}");
+        assert!(
+            debug.contains("fetch") && debug.contains("build"),
+            "{debug}"
+        );
+        assert!(debug.contains(".."), "{debug}");
+
+        let debug = format!("{:?}", workflow.definition());
+        assert!(debug.starts_with("WorkflowDef"), "{debug}");
+        assert!(debug.contains("pipeline"), "{debug}");
     }
 
     #[test]

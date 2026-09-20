@@ -12,6 +12,7 @@ pub use options::{
 };
 pub(crate) use task::{ErasedHandler, TaskDef, WorkflowOptions};
 pub use task::{Task, TaskBuilder};
+pub(crate) use workflow::WorkflowDef;
 pub use workflow::{Register, Workflow};
 
 use crate::config::namespace;

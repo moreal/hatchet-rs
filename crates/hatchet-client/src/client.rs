@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use hatchet_proto::root::GetVersionRequest;
 use hatchet_proto::root::dispatcher_client::DispatcherClient;
+use hatchet_proto::v1::admin_service_client::AdminServiceClient;
 use tonic::codec::CompressionEncoding;
 
 use crate::transport::{self, GrpcService};
+use crate::worker::WorkerBuilder;
 use crate::{ClientBuilder, ClientConfig, Result, retry, version};
 
 /// A connection to a Hatchet engine. Cheap to clone; clones share the
@@ -70,7 +72,11 @@ impl Client {
     pub async fn engine_version(&self) -> Result<String> {
         let response = retry::unary(|| {
             let mut dispatcher = self.dispatcher();
-            async move { dispatcher.get_version(GetVersionRequest {}).await }
+            async move {
+                dispatcher
+                    .get_version(retry::timed(GetVersionRequest {}))
+                    .await
+            }
         })
         .await?;
         Ok(response.into_inner().version)
@@ -86,6 +92,18 @@ impl Client {
         DispatcherClient::new(self.inner.service.clone())
             .send_compressed(CompressionEncoding::Gzip)
             .accept_compressed(CompressionEncoding::Gzip)
+    }
+
+    pub(crate) fn admin(&self) -> AdminServiceClient<GrpcService> {
+        AdminServiceClient::new(self.inner.service.clone())
+            .send_compressed(CompressionEncoding::Gzip)
+            .accept_compressed(CompressionEncoding::Gzip)
+    }
+
+    /// Starts configuring a worker named `name`. The name is how the engine's
+    /// dashboard identifies it; it does not have to be unique.
+    pub fn worker(&self, name: impl Into<String>) -> WorkerBuilder {
+        WorkerBuilder::new(self.clone(), name)
     }
 
     /// Starts declaring a task with input `I` and output `O`. Shorthand for

@@ -1,6 +1,7 @@
 //! Declaring a task: options, a typed handler, and its type-erased form.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -81,6 +82,17 @@ pub struct TaskBuilder<I, O> {
     options: TaskOptions,
     standalone: WorkflowOptions,
     _types: PhantomData<fn(I) -> O>,
+}
+
+/// Shows what a declaration is, not what it does: the handler is a closure
+/// with nothing to print, and the options are the caller's own values.
+impl<I, O> fmt::Debug for TaskBuilder<I, O> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskBuilder")
+            .field("name", &self.name)
+            .field("retries", &self.options.retries)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<I, O> TaskBuilder<I, O> {
@@ -226,6 +238,15 @@ pub struct Task<I, O> {
     pub(crate) def: TaskDef,
     pub(crate) standalone: WorkflowOptions,
     _types: PhantomData<fn(I) -> O>,
+}
+
+impl<I, O> fmt::Debug for Task<I, O> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Task")
+            .field("name", &self.def.name)
+            .field("parents", &self.def.parents)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<I, O> Clone for Task<I, O> {
@@ -394,6 +415,22 @@ mod tests {
             .unwrap_err();
         assert!(!error.is_retryable());
         assert!(error.message().contains("output"), "{error}");
+    }
+
+    #[test]
+    fn debug_names_the_declaration_and_says_it_is_not_all_of_it() {
+        let builder = TaskBuilder::<In, Out>::new("agent-run").retries(3);
+        let debug = format!("{builder:?}");
+        assert!(debug.starts_with("TaskBuilder"), "{debug}");
+        assert!(debug.contains("agent-run"), "{debug}");
+        assert!(debug.contains(".."), "{debug}");
+
+        let task = echo_task("report").parent(&echo_task("fetch"));
+        let debug = format!("{task:?}");
+        assert!(debug.starts_with("Task"), "{debug}");
+        assert!(debug.contains("report"), "{debug}");
+        assert!(debug.contains("fetch"), "{debug}");
+        assert!(debug.contains(".."), "{debug}");
     }
 
     #[test]

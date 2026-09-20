@@ -21,6 +21,15 @@ pub struct Context {
     inner: Arc<Inner>,
 }
 
+// `action`, `worker_id` and `client` are what the context will answer from
+// once it can look things up (parent outputs, child runs, logging); nothing
+// in the worker reads them yet. `expect` rather than `allow`, so the marker
+// fails the build the moment it stops being true, and only outside `cfg(test)`
+// because the tests below read every one of them.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the context's own state, read from H6 on")
+)]
 #[derive(Debug)]
 struct Inner {
     action: AssignedAction,
@@ -57,8 +66,12 @@ impl Context {
     }
 }
 
-// Wired into Worker in the next task.
-#[allow(dead_code)]
+/// What the worker and, from H6 on, the context's own methods read; see the
+/// note on [`Inner`] for why the marker is here.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the context's own accessors, used from H6 on")
+)]
 impl Context {
     /// Builds the context for one assigned action. Fails, with an explanation,
     /// when the action's payload is not the JSON object the engine promises;

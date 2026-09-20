@@ -5,34 +5,30 @@
 
 use std::time::Duration;
 
-use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
-/// How often the worker tells the engine it is still alive. The engine marks a
-/// worker inactive well after this, so a few missed beats are survivable.
+/// How long the worker waits between telling the engine it is still alive. The
+/// engine marks a worker inactive well after this, so a few missed beats are
+/// survivable.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(4);
 
-/// Beats once immediately, then every [`INTERVAL`], until `stop` fires.
+/// Beats once immediately, then [`INTERVAL`] after each beat finishes, until
+/// `stop` fires.
 ///
 /// A failed beat is logged and forgotten: the engine will either see the next
 /// one or time the worker out, and tearing the worker down over a single
-/// failed heartbeat would be worse than missing it. Ticks that are missed
-/// because a beat took longer than [`INTERVAL`] are delayed, not bunched up
-/// ([`MissedTickBehavior::Delay`]), so a slow engine cannot make the worker
-/// beat in a tight loop.
+/// failed heartbeat would be worse than missing it.
+///
+/// The wait starts when a beat *finishes*, not when it was due, so beats are
+/// always at least [`INTERVAL`] apart as the engine sees them. A fixed cadence
+/// would instead follow a slow beat with one right behind it — of no use to
+/// the engine, and most load exactly when the engine is least able to take it.
 pub(crate) async fn run<F, Fut>(mut beat: F, stop: CancellationToken)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<(), tonic::Status>>,
 {
-    let mut ticker = tokio::time::interval(INTERVAL);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        // The first tick completes immediately, so this beats right away.
-        tokio::select! {
-            () = stop.cancelled() => return,
-            _ = ticker.tick() => {}
-        }
         tokio::select! {
             () = stop.cancelled() => return,
             result = beat() => {
@@ -44,6 +40,10 @@ where
                     );
                 }
             }
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(INTERVAL) => {}
         }
     }
 }

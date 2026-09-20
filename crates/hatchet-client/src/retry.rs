@@ -85,6 +85,18 @@ pub(crate) fn classify_stream_end(status: Option<&Status>) -> StreamErrorClass {
     }
 }
 
+/// Wraps a message in a request carrying the per-attempt deadline as a
+/// `grpc-timeout` header.
+///
+/// Every call [`unary`] retries goes out this way: the local timeout alone
+/// only stops *this* side waiting, and would leave the engine working on a
+/// call nobody will read the answer to.
+pub(crate) fn timed<T>(message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.set_timeout(UNARY_ATTEMPT_TIMEOUT);
+    request
+}
+
 /// Runs a unary call under the SDK's retry policy: up to
 /// [`UNARY_MAX_ATTEMPTS`] attempts, [`UNARY_ATTEMPT_TIMEOUT`] each, full-jitter
 /// backoff between them, retrying only [`is_unary_retryable`] codes.
