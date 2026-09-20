@@ -39,6 +39,15 @@ pub(crate) const CANCEL_SETTLE: Duration = Duration::from_secs(1);
 /// Cheap to clone-by-reference through [`Arc`] internally: every run holds a
 /// handle to the same state, so a run can unregister itself long after the
 /// action that started it was forgotten.
+///
+/// That independence cuts both ways. Dropping a `Runner` does not stop its
+/// runs: each one executes in a task that holds its own handle on the state,
+/// and only [`drain`](Self::drain) or [`abort_all`](Self::abort_all) ends
+/// them. Nor do those two end *reporting*: a STARTED report is sent from a
+/// task of its own so that a slow one does not delay the work, and one already
+/// in flight can outlive the call that dropped its run — how long is the
+/// [`Reporter`]'s business, bounded by whatever retry and timeout policy the
+/// worker plugged in.
 pub(crate) struct Runner {
     inner: Arc<Inner>,
 }
@@ -161,17 +170,22 @@ impl Runner {
         let cancel = CancellationToken::new();
         let kill = CancellationToken::new();
         let seq = self.inner.register(&id, cancel.clone(), kill.clone());
+        // Built here rather than inside the task: a task that is dropped
+        // before its first poll never runs its body, and the registration
+        // would leak. Built out here it is owned by the future itself, so
+        // dropping the future gives it up either way.
+        let registration = Registration {
+            inner: Arc::clone(&self.inner),
+            id,
+            seq,
+        };
 
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             // The registration is given up on the way out however this task
             // ends — including a panic somewhere in the reporting — so a
             // worker can never be left waiting on a run that is over.
-            let _registration = Registration {
-                inner: Arc::clone(&inner),
-                id,
-                seq,
-            };
+            let _registration = registration;
             tokio::select! {
                 // Dropping `run` here releases the slot permit and aborts the
                 // handler's task, which is why a killed run needs no cleanup
@@ -316,17 +330,34 @@ impl Inner {
 
 /// One run, from its slot to its report.
 async fn run(inner: &Inner, action: AssignedAction, cancel: CancellationToken) {
-    let Ok(_permit) = Arc::clone(&inner.slots).acquire_owned().await else {
+    // A run cancelled while it waits for a slot never happened: no STARTED, no
+    // handler, and no terminal event. Waiting on the cancellation *alongside*
+    // the slot is what lets it go at once rather than when its turn finally
+    // comes — a queued run that sat out a full drain would hold the worker
+    // open for nothing. `biased` so an already-cancelled run cannot take a
+    // free slot on a coin toss.
+    let acquired = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            tracing::debug!(
+                task_run_external_id = %action.task_run_external_id,
+                "a run was cancelled while it waited for a slot; not starting it",
+            );
+            return;
+        }
+        permit = Arc::clone(&inner.slots).acquire_owned() => permit,
+    };
+    let Ok(_permit) = acquired else {
         tracing::error!("the worker's slots were closed; dropping the run");
         return;
     };
 
-    // A run cancelled while it waited for a slot never happened: no STARTED,
-    // no handler, and no terminal event.
+    // The same check again, for a cancellation that lands in the moment
+    // between winning the slot and reporting STARTED.
     if cancel.is_cancelled() {
         tracing::debug!(
             task_run_external_id = %action.task_run_external_id,
-            "a run was cancelled before it got a slot; not starting it",
+            "a run was cancelled before it started; not starting it",
         );
         return;
     }
@@ -557,15 +588,28 @@ mod tests {
             .expect("the channel is still open")
     }
 
-    /// Waits for the runner to let go of every run, without sleeping.
-    async fn wait_until_idle(runner: &Runner) {
+    /// Awaits something that is meant to finish, or fails the test. The bound
+    /// is never reached when the code under test behaves.
+    async fn within<F: Future>(future: F) -> F::Output {
+        tokio::time::timeout(NEVER, future)
+            .await
+            .expect("timed out waiting for the worker to let go")
+    }
+
+    /// Waits for the runner to hold `count` runs, without sleeping.
+    async fn wait_for_in_flight(runner: &Runner, count: usize) {
         for _ in 0..1000 {
-            if runner.in_flight() == 0 {
+            if runner.in_flight() == count {
                 return;
             }
             tokio::task::yield_now().await;
         }
-        panic!("{} runs stayed in flight", runner.in_flight());
+        panic!("{} runs stayed in flight, not {count}", runner.in_flight());
+    }
+
+    /// Waits for the runner to let go of every run, without sleeping.
+    async fn wait_until_idle(runner: &Runner) {
+        wait_for_in_flight(runner, 0).await;
     }
 
     /// A task that always succeeds, plus a channel that reports every entry
@@ -1004,8 +1048,14 @@ mod tests {
 
         // The second run has nowhere to go until the first finishes.
         runner.dispatch(start_action(&action_id, "run-2", json!("second")));
-        runner.dispatch(cancel_action("run-2"));
         assert_eq!(runner.in_flight(), 2);
+
+        // Cancelling it must let it go at once — while the gate is still shut,
+        // so the slot it was queued for has not come free. A queued run that
+        // waited for its turn before noticing would hold a shutting-down
+        // worker open for the whole drain.
+        runner.dispatch(cancel_action("run-2"));
+        wait_for_in_flight(&runner, 1).await;
 
         gate.add_permits(1);
         let completed = next(&mut events).await;
@@ -1043,7 +1093,7 @@ mod tests {
             StepActionEventType::StepEventTypeStarted
         );
 
-        runner.drain(Duration::from_secs(30)).await;
+        within(runner.drain(Duration::from_secs(30))).await;
 
         let elapsed = started_at.elapsed();
         assert!(
@@ -1082,7 +1132,7 @@ mod tests {
             StepActionEventType::StepEventTypeStarted
         );
 
-        runner.drain(Duration::from_secs(5)).await;
+        within(runner.drain(Duration::from_secs(5))).await;
 
         let elapsed = started_at.elapsed();
         assert!(
@@ -1116,7 +1166,7 @@ mod tests {
             StepActionEventType::StepEventTypeStarted
         );
 
-        runner.drain(Duration::from_secs(5)).await;
+        within(runner.drain(Duration::from_secs(5))).await;
 
         let elapsed = started_at.elapsed();
         assert!(
@@ -1159,7 +1209,7 @@ mod tests {
         );
         next(&mut entered).await;
 
-        runner.abort_all().await;
+        within(runner.abort_all()).await;
         assert_eq!(runner.in_flight(), 0);
 
         runner.dispatch(start_action(&fine_id, "run-2", json!("ok")));

@@ -79,6 +79,19 @@ async fn running(
     handle
 }
 
+/// What the worker returned, or a failed test rather than a hung suite: a
+/// worker that will not stop must not take CI down with it. The bound is far
+/// past anything these tests wait for, and under a paused clock it is virtual
+/// time, so a passing run never reaches it.
+async fn stopped(
+    running: tokio::task::JoinHandle<hatchet_client::Result<()>>,
+) -> hatchet_client::Result<()> {
+    tokio::time::timeout(Duration::from_secs(60), running)
+        .await
+        .expect("the worker never stopped")
+        .expect("the worker's task panicked")
+}
+
 #[tokio::test]
 async fn startup_checks_the_version_then_puts_workflows_then_registers() {
     let engine = MockEngine::start().await;
@@ -134,21 +147,52 @@ async fn startup_checks_the_version_then_puts_workflows_then_registers() {
 }
 
 #[tokio::test]
-async fn every_startup_call_carries_a_grpc_timeout() {
+async fn every_call_but_the_action_stream_carries_a_grpc_timeout() {
     let engine = MockEngine::start().await;
-    client_for(&engine)
+    let worker = client_for(&engine)
         .worker("w")
-        .register(&echo("a"))
+        .register(&echo("agent-run"))
         .build()
         .await
         .unwrap();
-    for rpc in ["PutWorkflow", "Register"] {
+    let shutdown = worker.shutdown_handle();
+    let running = running(&engine, worker).await;
+
+    // One call of every kind the worker makes while it is up.
+    engine.wait_for_calls("Heartbeat", 1).await;
+    engine.push_action(start("run-1", "dev_agent-run:agent-run", json!({})));
+    wait_for_event(
+        &engine,
+        "run-1",
+        StepActionEventType::StepEventTypeCompleted,
+    )
+    .await;
+    shutdown.shutdown();
+    stopped(running).await.unwrap();
+
+    for rpc in [
+        "GetVersion",
+        "PutWorkflow",
+        "Register",
+        "Heartbeat",
+        "SendStepActionEvent",
+        "Unsubscribe",
+    ] {
         let call = &engine.calls_to(rpc)[0];
         assert!(
             call.metadata.get("grpc-timeout").is_some(),
             "{rpc} has no grpc-timeout"
         );
     }
+    // The one exception, and it matters: a deadline on the long-lived action
+    // stream would end it — and every run assigned on it — on the dot.
+    assert!(
+        engine
+            .calls_to("ListenV2")
+            .iter()
+            .all(|call| call.metadata.get("grpc-timeout").is_none()),
+        "the action stream must not carry a deadline",
+    );
 }
 
 #[tokio::test]
@@ -381,7 +425,7 @@ async fn an_unauthenticated_stream_ends_the_worker_with_that_error() {
 
     engine.disconnect_listeners_with(Status::unauthenticated("token revoked"));
 
-    let error = running.await.unwrap().unwrap_err();
+    let error = stopped(running).await.unwrap_err();
     assert!(
         matches!(&error, Error::Grpc(status) if status.code() == Code::Unauthenticated),
         "{error:?}"
@@ -562,7 +606,7 @@ async fn graceful_shutdown_unsubscribes_then_waits_for_in_flight_runs() {
         "the worker must wait for the in-flight run"
     );
     gate.add_permits(1);
-    running.await.unwrap().unwrap();
+    stopped(running).await.unwrap();
 
     assert_eq!(
         engine.requests::<WorkerUnsubscribeRequest>()[0].worker_id,
@@ -594,6 +638,60 @@ async fn graceful_shutdown_unsubscribes_then_waits_for_in_flight_runs() {
     assert!(
         position("Unsubscribe", 0) < completed_at,
         "unsubscribe comes before the drain finishes"
+    );
+}
+
+/// The farewell `Unsubscribe` runs before the drain, so it is sent once and
+/// bounded: an engine that cannot be reached must not eat the grace period —
+/// a `SIGTERM`ed worker would be `SIGKILL`ed mid-retry, losing the very runs
+/// the drain exists to finish.
+#[tokio::test(start_paused = true)]
+async fn an_unsubscribe_that_fails_is_not_retried_and_the_drain_still_runs() {
+    let _pin = hatchet_testkit::pin_paused_clock();
+    let engine = MockEngine::start().await;
+    let gate = Arc::new(Semaphore::new(0));
+    let g = gate.clone();
+    let gated = TaskBuilder::<Value, Value>::new("gated").handler(move |_ctx, _input| {
+        let g = g.clone();
+        async move {
+            g.acquire().await.unwrap().forget();
+            Ok(json!("done"))
+        }
+    });
+    let worker = client_for(&engine)
+        .worker("w")
+        .register(&gated)
+        .build()
+        .await
+        .unwrap();
+    let shutdown = worker.shutdown_handle();
+    let running = running(&engine, worker).await;
+    engine.push_action(start("in-flight", "dev_gated:gated", json!({})));
+    wait_for_event(
+        &engine,
+        "in-flight",
+        StepActionEventType::StepEventTypeStarted,
+    )
+    .await;
+
+    engine.fail_next("Unsubscribe", Status::unavailable("engine restarting"));
+    shutdown.shutdown();
+    engine.wait_for_calls("Unsubscribe", 1).await;
+    gate.add_permits(1);
+    stopped(running).await.unwrap();
+
+    assert_eq!(
+        engine.calls_to("Unsubscribe").len(),
+        1,
+        "a failed unsubscribe must not be retried",
+    );
+    assert!(
+        has(
+            &engine,
+            "in-flight",
+            StepActionEventType::StepEventTypeCompleted
+        ),
+        "the run in flight was still drained and reported",
     );
 }
 
@@ -630,7 +728,7 @@ async fn runs_that_outlive_the_grace_period_are_cancelled() {
 
     let began = tokio::time::Instant::now();
     shutdown.shutdown();
-    running.await.unwrap().unwrap();
+    stopped(running).await.unwrap();
 
     assert!(
         began.elapsed() >= Duration::from_secs(5),

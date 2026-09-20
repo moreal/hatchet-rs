@@ -100,6 +100,14 @@ enum Outcome {
     },
 }
 
+/// Hands every action on `stream` to `on_action` until it ends or `stop` fires.
+///
+/// The `select!` races the two, so an action already buffered in the stream at
+/// the instant `stop` fires may be dropped unread. That is deliberate and
+/// harmless: an action this worker never acknowledges is one the engine times
+/// out and reassigns, whereas taking it on at the moment the worker stops
+/// listening would only add a run to the drain. The official SDKs race the
+/// same way.
 async fn receive<S, A>(mut stream: S, on_action: &mut A, stop: &CancellationToken) -> Outcome
 where
     S: Stream<Item = Result<AssignedAction, Status>> + Unpin,

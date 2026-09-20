@@ -77,6 +77,7 @@ pub(crate) struct TaskDef {
 ///
 /// `I` is the input the handler receives and `O` the output it returns; both
 /// cross the wire as JSON.
+#[must_use = "a task builder declares nothing until `handler` is called"]
 pub struct TaskBuilder<I, O> {
     name: String,
     options: TaskOptions,
@@ -234,6 +235,7 @@ impl<I, O> TaskBuilder<I, O> {
 
 /// A declared task: register it on a worker by itself, or add it to a
 /// [`Workflow`](crate::Workflow).
+#[must_use = "a declared task runs nothing until it is registered on a worker"]
 pub struct Task<I, O> {
     pub(crate) def: TaskDef,
     pub(crate) standalone: WorkflowOptions,

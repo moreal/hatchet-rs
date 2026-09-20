@@ -151,6 +151,7 @@ impl ClientConfig {
 /// Builds a [`ClientConfig`]. Anything not set here falls back to the
 /// `HATCHET_CLIENT_*` environment variable, then to the token's claims.
 #[derive(Clone, Default)]
+#[must_use = "a client builder configures nothing until `build` is called"]
 pub struct ClientBuilder {
     token: Option<String>,
     host_port: Option<String>,

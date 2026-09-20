@@ -21,20 +21,31 @@ pub struct Context {
     inner: Arc<Inner>,
 }
 
-// `action`, `worker_id` and `client` are what the context will answer from
-// once it can look things up (parent outputs, child runs, logging); nothing
-// in the worker reads them yet. `expect` rather than `allow`, so the marker
-// fails the build the moment it stops being true, and only outside `cfg(test)`
-// because the tests below read every one of them.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the context's own state, read from H6 on")
-)]
+/// The marker below is per field rather than on the whole struct: `payload`
+/// and `cancel` are read today, and a blanket one would go on hiding a field
+/// that stops being read later.
 #[derive(Debug)]
 struct Inner {
+    // `action`, `worker_id` and `client` are what the context will answer from
+    // once it can look things up (parent outputs, child runs, logging);
+    // nothing in the worker reads them yet. `expect` rather than `allow`, so
+    // the marker fails the build the moment it stops being true, and only
+    // outside `cfg(test)` because the tests below read every one of them.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the context's own state, read from H6 on")
+    )]
     action: AssignedAction,
     payload: ActionPayload,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the context's own state, read from H6 on")
+    )]
     worker_id: String,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the context's own state, read from H6 on")
+    )]
     client: Option<Client>,
     cancel: CancellationToken,
 }
@@ -66,12 +77,9 @@ impl Context {
     }
 }
 
-/// What the worker and, from H6 on, the context's own methods read; see the
-/// note on [`Inner`] for why the marker is here.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the context's own accessors, used from H6 on")
-)]
+/// What the worker and, from H6 on, the context's own methods read. The
+/// accessors nothing calls yet are marked one by one, for the reason given on
+/// [`Inner`]: `new` and `input` are called today.
 impl Context {
     /// Builds the context for one assigned action. Fails, with an explanation,
     /// when the action's payload is not the JSON object the engine promises;
@@ -100,21 +108,37 @@ impl Context {
     }
 
     /// Outputs of the parent tasks, by task name.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the context's own accessors, used from H6 on")
+    )]
     pub(crate) fn parents(&self) -> &HashMap<String, Value> {
         &self.inner.payload.parents
     }
 
     /// The action this task is running.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the context's own accessors, used from H6 on")
+    )]
     pub(crate) fn action(&self) -> &AssignedAction {
         &self.inner.action
     }
 
     /// The id of the worker running this task.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the context's own accessors, used from H6 on")
+    )]
     pub(crate) fn worker_id(&self) -> &str {
         &self.inner.worker_id
     }
 
     /// The client the worker was built from, when it has one.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the context's own accessors, used from H6 on")
+    )]
     pub(crate) fn client(&self) -> Option<&Client> {
         self.inner.client.as_ref()
     }

@@ -27,6 +27,7 @@ pub trait Register: sealed::Sealed {
 
 /// A named set of tasks, ordered into a DAG by their parents.
 #[derive(Clone)]
+#[must_use = "a declared workflow runs nothing until it is registered on a worker"]
 pub struct Workflow {
     name: String,
     options: WorkflowOptions,

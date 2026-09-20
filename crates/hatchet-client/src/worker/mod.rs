@@ -21,9 +21,10 @@ use hatchet_proto::root::{
     WorkerListenRequest, WorkerRegisterRequest, WorkerUnsubscribeRequest,
 };
 use hatchet_proto::v1;
+use tokio::sync::mpsc;
 use tokio_stream::Stream;
 use tokio_util::sync::CancellationToken;
-use tonic::Status;
+use tonic::{Request, Status};
 
 use crate::declare::{ErasedHandler, Register, WorkflowDef};
 use crate::worker::runner::{Reporter, Runner};
@@ -35,6 +36,16 @@ const DEFAULT_SLOTS: u32 = 100;
 
 /// How long a shutting-down worker waits for the runs in flight by default.
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+/// How long the farewell `Unsubscribe` is given, in total.
+///
+/// It is sent once and never retried: it runs *before* the drain, so every
+/// second spent on it is a second taken from the runs in flight — and a worker
+/// that is being shut down by a supervisor may be `SIGKILL`ed while it waits.
+/// The engine times a worker out on its own, so a lost `Unsubscribe` costs
+/// nothing but a little tidiness. The official Python SDK bounds it the same
+/// way, at the same five seconds.
+const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The action stream, boxed so the listener loop has one type to work with
 /// whatever the transport hands back.
@@ -60,6 +71,7 @@ type ActionStream = Pin<Box<dyn Stream<Item = std::result::Result<AssignedAction
 /// worker.run_until_shutdown().await
 /// # }
 /// ```
+#[must_use = "a worker builder configures nothing until `build` is awaited"]
 pub struct WorkerBuilder {
     client: Client,
     name: String,
@@ -96,6 +108,7 @@ impl WorkerBuilder {
 
     /// How many runs this worker executes at once. Defaults to 100; zero is
     /// rejected by [`build`](Self::build).
+    #[must_use = "this returns the builder to carry on from"]
     pub fn slots(mut self, slots: u32) -> Self {
         self.slots = slots;
         self
@@ -103,6 +116,7 @@ impl WorkerBuilder {
 
     /// Describes the worker to the engine, so tasks can ask for a worker with
     /// this label. Setting the same key twice keeps the last value.
+    #[must_use = "this returns the builder to carry on from"]
     pub fn label(mut self, key: impl Into<String>, value: impl Into<LabelValue>) -> Self {
         self.labels.insert(key.into(), value.into());
         self
@@ -110,6 +124,7 @@ impl WorkerBuilder {
 
     /// Adds a [`Task`](crate::Task) or [`Workflow`](crate::Workflow) this
     /// worker declares and runs.
+    #[must_use = "this returns the builder to carry on from"]
     pub fn register(mut self, declaration: &impl Register) -> Self {
         self.declarations.push(declaration.definition());
         self
@@ -117,6 +132,7 @@ impl WorkerBuilder {
 
     /// How long [`Worker::run`] waits for the runs in flight before it asks
     /// them to stop. Defaults to 30 seconds.
+    #[must_use = "this returns the builder to carry on from"]
     pub fn shutdown_grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
         self
@@ -238,6 +254,7 @@ impl WorkerBuilder {
 /// asked to stop.
 ///
 /// Build one with [`Client::worker`].
+#[must_use = "a worker does nothing until `run` is awaited"]
 pub struct Worker {
     client: Client,
     id: String,
@@ -282,6 +299,15 @@ impl Worker {
     /// does not give the worker up for dead — before it asks the stragglers to
     /// stop. A fatal stream error drops the runs in flight instead: with the
     /// connection in that state, nothing could be reported about them anyway.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future is *not* a shutdown. It stops the heartbeat and
+    /// the action stream, but every run already dispatched executes and
+    /// reports in a task of its own, and those tasks outlive it — the engine
+    /// is never told the worker is going, and no run is waited for. To stop a
+    /// worker, take a [`ShutdownHandle`] before `run`, call
+    /// [`shutdown`](ShutdownHandle::shutdown), and let this future return.
     ///
     /// # Errors
     ///
@@ -336,46 +362,108 @@ impl Worker {
     /// [`run`](Self::run), and also stops on `SIGINT` or `SIGTERM` (on unix)
     /// or `Ctrl-C` (elsewhere).
     ///
+    /// The first signal starts the graceful shutdown [`run`](Self::run)
+    /// describes. The handlers stay installed for the whole of it, so a
+    /// *second* signal is heard too, and it does not wait: the runs still in
+    /// flight are dropped where they stand and this returns `Ok(())`. An
+    /// operator who will not sit out the grace period therefore never has to
+    /// reach for `SIGKILL`, which would take the drain's reports with it.
+    ///
     /// # Errors
     ///
-    /// Whatever [`run`](Self::run) returns, or [`Error::Config`] when the
-    /// signal handlers cannot be installed.
+    /// Whatever [`run`](Self::run) returns. On unix, also [`Error::Config`]
+    /// when the `SIGINT` or `SIGTERM` handler cannot be installed. Elsewhere
+    /// the `Ctrl-C` handler is installed on first use, so a failure to install
+    /// it cannot be returned from here: it is logged, and the worker runs on
+    /// until it is stopped another way.
     pub async fn run_until_shutdown(self) -> Result<()> {
-        let signal = shutdown_signal()?;
-        let handle = self.shutdown_handle();
-        let watcher = tokio::spawn(async move {
-            signal.await;
-            tracing::info!("received a shutdown signal");
-            handle.shutdown();
-        });
+        // One in hand is enough: what matters is that a repeat signal is not
+        // lost while the first one is being acted on.
+        let (sender, receiver) = mpsc::channel(1);
+        let forward = shutdown_signals(sender)?;
+        // The signal receivers live in this task, so they go on taking signals
+        // for as long as the worker is coming down. Dropping them after the
+        // first one — as an `await`-once watcher would — is what used to leave
+        // `SIGKILL` as the only way to interrupt a long drain.
+        let watcher = tokio::spawn(forward);
 
-        let result = self.run().await;
-        // Nothing left to stop; the task would otherwise sit on the signal
+        let result = self.run_until(receiver).await;
+        // Nothing left to stop; the task would otherwise sit on the signals
         // for as long as the process lives.
         watcher.abort();
         result
     }
 
-    /// Tells the engine this worker is not listening any more. A failure is
-    /// worth a warning and nothing more: the shutdown is under way either way,
-    /// and the engine times the worker out on its own.
+    /// [`run`](Self::run), with `signals` standing in for the process's
+    /// shutdown signals: the first event asks for a graceful shutdown, a
+    /// second one gives up on the runs in flight and returns.
+    ///
+    /// Split out from [`run_until_shutdown`](Self::run_until_shutdown) so the
+    /// decision can be tested without sending a process real signals.
+    async fn run_until(self, mut signals: mpsc::Receiver<()>) -> Result<()> {
+        let handle = self.shutdown_handle();
+        let runner = Arc::clone(&self.runner);
+        let worker_id = self.id.clone();
+        let running = self.run();
+        tokio::pin!(running);
+
+        let mut asked_to_stop = false;
+        loop {
+            let signal = tokio::select! {
+                result = &mut running => return result,
+                signal = signals.recv() => signal,
+            };
+            if signal.is_none() {
+                // Nobody is left to ask again, so there is nothing to watch
+                // for; see the worker out.
+                return running.await;
+            }
+            if asked_to_stop {
+                tracing::warn!(
+                    worker_id = %worker_id,
+                    runs = runner.in_flight(),
+                    "a second shutdown signal arrived; dropping the runs still in flight",
+                );
+                // The runs are dropped rather than left to the dying process,
+                // so their slots and handlers are released here and now.
+                runner.abort_all().await;
+                return Ok(());
+            }
+            asked_to_stop = true;
+            tracing::info!(worker_id = %worker_id, "received a shutdown signal");
+            handle.shutdown();
+        }
+    }
+
+    /// Tells the engine this worker is not listening any more.
+    ///
+    /// One attempt under a short deadline, never retried: this runs before the
+    /// drain, so anything it waits for is taken from the runs in flight. A
+    /// failure is worth a warning and nothing more — the shutdown is under way
+    /// either way, and the engine times the worker out on its own.
     async fn unsubscribe(&self) {
-        let request = WorkerUnsubscribeRequest {
+        let mut request = Request::new(WorkerUnsubscribeRequest {
             worker_id: self.id.clone(),
-        };
-        let sent = retry::unary(|| {
-            let mut dispatcher = self.client.dispatcher();
-            let request = retry::timed(request.clone());
-            async move { dispatcher.unsubscribe(request).await }
-        })
-        .await;
-        if let Err(status) = sent {
-            tracing::warn!(
+        });
+        // `grpc-timeout` bounds the call once it is on the wire; the timeout
+        // around it also bounds getting there — connecting, or waiting behind
+        // a stalled connection, is not covered by a deadline header.
+        request.set_timeout(UNSUBSCRIBE_TIMEOUT);
+        let mut dispatcher = self.client.dispatcher();
+        let sent = tokio::time::timeout(UNSUBSCRIBE_TIMEOUT, dispatcher.unsubscribe(request)).await;
+        match sent {
+            Ok(Ok(_)) => {}
+            Ok(Err(status)) => tracing::warn!(
                 worker_id = %self.id,
                 code = ?status.code(),
                 message = status.message(),
                 "could not unsubscribe from the engine",
-            );
+            ),
+            Err(_) => tracing::warn!(
+                worker_id = %self.id,
+                timeout = ?UNSUBSCRIBE_TIMEOUT,
+                "unsubscribing from the engine timed out",
+            ),
         }
     }
 }
@@ -424,7 +512,8 @@ fn connecting(
 ///
 /// One attempt, not [`retry::unary`]: a retried beat could outlast the
 /// interval and delay the next one, and a missed beat matters far less than a
-/// late one — the engine allows for several.
+/// late one — the engine allows for several. For the same reason the deadline
+/// is [`heartbeat::TIMEOUT`] rather than the unary one.
 fn beating(
     client: Client,
     worker_id: String,
@@ -433,13 +522,12 @@ fn beating(
         let mut dispatcher = client.dispatcher();
         let worker_id = worker_id.clone();
         Box::pin(async move {
-            dispatcher
-                .heartbeat(retry::timed(HeartbeatRequest {
-                    worker_id,
-                    heartbeat_at: Some(Timestamp::from(SystemTime::now())),
-                }))
-                .await
-                .map(|_| ())
+            let mut request = Request::new(HeartbeatRequest {
+                worker_id,
+                heartbeat_at: Some(Timestamp::from(SystemTime::now())),
+            });
+            request.set_timeout(heartbeat::TIMEOUT);
+            dispatcher.heartbeat(request).await.map(|_| ())
         })
     }
 }
@@ -505,9 +593,16 @@ fn worker_label(value: &LabelValue) -> WorkerLabels {
     }
 }
 
-/// Completes on the first signal that means "stop".
+/// Forwards every `SIGINT` and `SIGTERM` to `signals`, one event each, for as
+/// long as the returned future is polled.
+///
+/// The receivers live inside that future rather than being awaited once and
+/// dropped, so repeats keep arriving: the second signal during a long drain is
+/// the one that matters.
 #[cfg(unix)]
-fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
+fn shutdown_signals(
+    signals: mpsc::Sender<()>,
+) -> Result<impl Future<Output = ()> + Send + 'static> {
     use tokio::signal::unix::{SignalKind, signal};
 
     let install = |kind: SignalKind, name: &str| {
@@ -516,22 +611,39 @@ fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
     let mut interrupt = install(SignalKind::interrupt(), "SIGINT")?;
     let mut terminate = install(SignalKind::terminate(), "SIGTERM")?;
     Ok(async move {
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
+        loop {
+            tokio::select! {
+                // Only the future of the losing `recv` is dropped, never the
+                // receiver itself, so nothing that arrives is missed.
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            if signals.send(()).await.is_err() {
+                return;
+            }
         }
     })
 }
 
-/// Completes on `Ctrl-C`.
+/// [`shutdown_signals`], with `Ctrl-C` as the only signal there is.
 #[cfg(not(unix))]
-fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
+fn shutdown_signals(
+    signals: mpsc::Sender<()>,
+) -> Result<impl Future<Output = ()> + Send + 'static> {
     // Unlike the unix handlers, this one is only installed when it is awaited,
     // so a failure cannot be reported from here.
-    Ok(async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::error!(%error, "could not listen for Ctrl-C; the worker will not stop on it");
-            std::future::pending::<()>().await;
+    Ok(async move {
+        loop {
+            if let Err(error) = tokio::signal::ctrl_c().await {
+                tracing::error!(
+                    %error,
+                    "could not listen for Ctrl-C; the worker will not stop on it",
+                );
+                return;
+            }
+            if signals.send(()).await.is_err() {
+                return;
+            }
         }
     })
 }
@@ -540,9 +652,16 @@ fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
 mod tests {
     use super::*;
     use crate::{TaskBuilder, TlsStrategy, Workflow};
-    use serde_json::Value;
+    use hatchet_proto::root::{ActionType, StepActionEventType};
+    use hatchet_testkit::MockEngine;
+    use serde_json::{Value, json};
+    use tokio::sync::Semaphore;
 
     const TOKEN: &str = "e30.eyJzdWIiOiJ0Iiwic2VydmVyX3VybCI6Imh0dHA6Ly9sb2NhbGhvc3Q6ODg4OCIsImdycGNfYnJvYWRjYXN0X2FkZHJlc3MiOiJsb2NhbGhvc3Q6NzA3NyJ9.sig";
+
+    /// Nothing here may block forever: a regression should fail the test
+    /// rather than hang the suite.
+    const NEVER: Duration = Duration::from_secs(30);
 
     fn client() -> Client {
         Client::builder()
@@ -553,8 +672,159 @@ mod tests {
             .expect("the test token is well formed")
     }
 
+    fn client_for(engine: &MockEngine) -> Client {
+        Client::builder()
+            .token(engine.token())
+            .namespace("dev")
+            .tls(TlsStrategy::None)
+            .build()
+            .expect("the mock engine's token is well formed")
+    }
+
     fn echo(name: &str) -> crate::Task<Value, Value> {
         TaskBuilder::new(name).handler(|_ctx, input| async move { Ok(input) })
+    }
+
+    fn start_action(run_id: &str, action_id: &str) -> AssignedAction {
+        AssignedAction {
+            task_run_external_id: run_id.to_string(),
+            action_id: action_id.to_string(),
+            action_type: ActionType::StartStepRun as i32,
+            action_payload: json!({ "input": null }).to_string(),
+            ..AssignedAction::default()
+        }
+    }
+
+    fn reported(engine: &MockEngine, run_id: &str, kind: StepActionEventType) -> bool {
+        engine
+            .requests::<StepActionEvent>()
+            .iter()
+            .any(|event| event.task_run_external_id == run_id && event.event_type == kind as i32)
+    }
+
+    async fn wait_for_event(engine: &MockEngine, run_id: &str, kind: StepActionEventType) {
+        let what = format!("{kind:?} for {run_id}");
+        engine
+            .wait_until(&what, |engine| reported(engine, run_id, kind))
+            .await;
+    }
+
+    /// What the worker returned, or a failed test rather than a hung suite.
+    async fn stopped(running: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+        tokio::time::timeout(NEVER, running)
+            .await
+            .expect("the worker never stopped")
+            .expect("the worker's task panicked")
+    }
+
+    /// One shutdown signal is the graceful path: the run in flight finishes
+    /// and is reported before `run_until` returns.
+    #[tokio::test]
+    async fn one_shutdown_signal_waits_for_the_runs_in_flight() {
+        let engine = MockEngine::start().await;
+        let gate = Arc::new(Semaphore::new(0));
+        let gated = TaskBuilder::<Value, Value>::new("gated").handler({
+            let gate = Arc::clone(&gate);
+            move |_ctx, _input| {
+                let gate = Arc::clone(&gate);
+                async move {
+                    gate.acquire().await.expect("the gate stays open").forget();
+                    Ok(json!("done"))
+                }
+            }
+        });
+        let worker = client_for(&engine)
+            .worker("w")
+            .register(&gated)
+            .build()
+            .await
+            .expect("the mock engine registers the worker");
+        let (signals, receiver) = mpsc::channel(4);
+        let running = tokio::spawn(worker.run_until(receiver));
+        engine.wait_for_listeners(1).await;
+        engine.push_action(start_action("in-flight", "dev_gated:gated"));
+        wait_for_event(
+            &engine,
+            "in-flight",
+            StepActionEventType::StepEventTypeStarted,
+        )
+        .await;
+
+        signals.send(()).await.expect("the loop is listening");
+        engine.wait_for_calls("Unsubscribe", 1).await;
+        assert!(
+            !running.is_finished(),
+            "the first signal must not abandon the run in flight",
+        );
+
+        gate.add_permits(1);
+        stopped(running)
+            .await
+            .expect("a graceful stop is not an error");
+        assert!(reported(
+            &engine,
+            "in-flight",
+            StepActionEventType::StepEventTypeCompleted
+        ));
+    }
+
+    /// A second signal does not wait: it drops the runs in flight — even one
+    /// whose handler ignores cancellation — and returns.
+    #[tokio::test]
+    async fn a_second_shutdown_signal_stops_without_waiting() {
+        let engine = MockEngine::start().await;
+        let (entered, mut has_entered) = mpsc::unbounded_channel();
+        let (finished, mut has_finished) = mpsc::unbounded_channel();
+        let stubborn = TaskBuilder::<Value, Value>::new("stubborn").handler(move |_ctx, _input| {
+            let (entered, finished) = (entered.clone(), finished.clone());
+            async move {
+                let _ = entered.send(());
+                // Never looks at `ctx.cancelled()`: only the kill can end it.
+                std::future::pending::<()>().await;
+                let _ = finished.send(());
+                Ok(json!("never"))
+            }
+        });
+        let worker = client_for(&engine)
+            .worker("w")
+            // Far longer than this test will wait, so the only way out is the
+            // second signal: sitting the drain out is a failure.
+            .shutdown_grace(Duration::from_secs(300))
+            .register(&stubborn)
+            .build()
+            .await
+            .expect("the mock engine registers the worker");
+        let (signals, receiver) = mpsc::channel(4);
+        let running = tokio::spawn(worker.run_until(receiver));
+        engine.wait_for_listeners(1).await;
+        engine.push_action(start_action("stuck", "dev_stubborn:stubborn"));
+        wait_for_event(&engine, "stuck", StepActionEventType::StepEventTypeStarted).await;
+        has_entered.recv().await.expect("the handler ran");
+
+        signals.send(()).await.expect("the loop is listening");
+        engine.wait_for_calls("Unsubscribe", 1).await;
+        // The drain is under way, and the handler would sit out its whole
+        // grace period.
+        assert!(!running.is_finished());
+
+        signals.send(()).await.expect("the loop is still listening");
+        stopped(running)
+            .await
+            .expect("a forced stop is not an error");
+
+        assert!(
+            has_finished.try_recv().is_err(),
+            "the handler was not still blocked, so nothing was proven",
+        );
+        for kind in [
+            StepActionEventType::StepEventTypeCompleted,
+            StepActionEventType::StepEventTypeFailed,
+        ] {
+            assert!(
+                !reported(&engine, "stuck", kind),
+                "a dropped run reported {kind:?}",
+            );
+        }
     }
 
     #[tokio::test]
