@@ -8,6 +8,8 @@
 ## H7에서 (RPC 호출부)
 - `retry::unary`로 감싸는 호출은 `retry::timed`(= `tonic::Request::set_timeout(retry::UNARY_ATTEMPT_TIMEOUT)`)로 `grpc-timeout` 헤더도 보낸다 — 로컬 타임아웃만으로는 엔진이 버려진 호출을 계속 처리한다(Go의 `WithPerRetryTimeout`은 서버에도 기한을 전달).
 
+- `transport::connect`의 `Endpoint`에 `connect_timeout`이 없다. `connect_lazy`라 TCP/TLS 연결은 첫 호출 안에서 일어나고 `grpc-timeout`은 그 구간을 제한하지 못한다 — 블랙홀 엔진에서는 `retry::timed`만 쓴 호출(GetVersion·PutWorkflow·Register·SendStepActionEvent·Heartbeat)이 무한정 멈출 수 있다. `Endpoint::connect_timeout(10s)`를 넣고, heartbeat에는 `Unsubscribe`처럼 로컬 `tokio::time::timeout`도 건다.
+
 ## H7에서
 - 워커 없이 트리거만 하는 사용자는 버전 확인을 거치지 않는다. 첫 RPC 전에 한 번 확인할지(지연 1회) 문서로만 안내할지 결정한다.
 - 트리거하는 실행 이름은 `declare::wire_name(namespace, name)`으로 만든다(등록 때와 같은 소문자화·네임스페이스 규칙). 하위 실행 트리거(H6)도 같다.
@@ -19,6 +21,8 @@
 - 통합 테스트는 feature 또는 `#[ignore]`로 분리해 `check` 잡의 `cargo test --workspace`가 Docker를 요구하지 않게 한다.
 - hatchet-lite가 돌려주는 실제 버전 문자열이 `version::ensure_supported`의 파서를 통과하는지 확인한다(Go SDK는 파싱 실패를 "지원함"으로 취급하지만 우리는 오류다 — `+build` 접미사 등).
 
+- 정상 종료 순서를 실제 엔진으로 확인한다: 우리는 설계 §5.6대로 `Unsubscribe` → 드레인인데, 현재 Python SDK는 드레인 → `Unsubscribe`다. `Unsubscribe`만으로 엔진이 아직 끝나지 않은 실행을 재배정하지 않는지 본다(목 엔진은 답할 수 없다).
+- 치명적 스트림 오류 경로를 좁힐지 결정한다: 지금은 Fatal 분류 전체(`NotFound`·`Unimplemented`·`InvalidArgument`·`FailedPrecondition` 포함)에서 보고 없이 진행 중 작업을 중단한다. 인증 계열(`Unauthenticated`·`PermissionDenied`)만 즉시 중단하고 나머지는 제한된 드레인을 주는 편이 작업 손실이 적다.
 - 실제 엔진에서 확인: (1) `timeout`을 빈 문자열로 등록한 작업의 실효 제한 시간(엔진 기본값; Python SDK는 항상 `60s`를 보낸다), (2) `cron_input` 없이 cron 트리거를 등록한 워크플로(Go는 `"{}"`를 채운다), (3) Rust가 등록한 `dev_agent-run`과 Go/Python이 등록한 `dev_Agent-Run`이 엔진에서 서로 다른 워크플로인지(대소문자 구분).
 
 ## H9에서
