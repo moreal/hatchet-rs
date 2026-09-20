@@ -11,7 +11,31 @@
 //!
 //! Waiting is always for a condition, never for a duration: the
 //! `wait_for_*`/[`wait_until`](MockEngine::wait_until) methods return as soon
-//! as the engine sees what they wait for, and panic after five seconds.
+//! as the engine sees what they wait for, and panic after five seconds of
+//! *real* time. A test that also pauses tokio's clock
+//! (`#[tokio::test(start_paused = true)]`) should hold a
+//! [`pin_paused_clock`] guard, or the fake clock will jump over the engine's
+//! real socket round trips.
+//!
+//! # What the mock does not model
+//!
+//! It is a wire double, not an engine: it answers the RPCs the SDK makes and
+//! records what it was sent, and almost nothing else follows from that.
+//!
+//! - **No worker registry.** `Register` hands out an id and forgets it;
+//!   `ListenV2` ignores `worker_id` and feeds every stream from the one action
+//!   queue; `Heartbeat` and `Unsubscribe` are stateless acknowledgements, and
+//!   `Unsubscribe` in particular does *not* end that worker's listen stream
+//!   (only [`disconnect_listeners`](MockEngine::disconnect_listeners) does).
+//! - **No routing of run events.** [`send_run_event`](MockEngine::send_run_event)
+//!   goes to every open `SubscribeToWorkflowRuns` stream, whatever run ids
+//!   those subscribers asked about.
+//! - **No validation.** Nothing checks tokens, tenants, workflow names or
+//!   whether a task run exists; an id in a request is only ever recorded.
+//!
+//! So a test cannot conclude "the SDK addressed the right worker/run" from the
+//! fact that it got an answer: assert on the recorded requests
+//! ([`requests_to`](MockEngine::requests_to), [`Call::message`]) instead.
 //!
 //! ```
 //! # use hatchet_proto::root::dispatcher_client::DispatcherClient;
@@ -75,6 +99,63 @@ const DEFAULT_VERSION: &str = "v0.107.0";
 
 /// How long a `wait_for_*` call waits before it panics.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How far a paused clock can jump in one park while a [`ClockPin`] is held.
+///
+/// A millisecond is the compromise: fine enough that the timers a test cares
+/// about (a 30 s RPC deadline, a 5 s wait, a reconnect backoff) need thousands
+/// of parks to reach, and coarse enough that virtual time still runs fast —
+/// four seconds of it costs about four thousand cheap park cycles.
+const CLOCK_PIN_GRANULARITY: Duration = Duration::from_millis(1);
+
+/// Keeps tokio's paused clock from jumping over a real socket round trip.
+///
+/// Under `#[tokio::test(start_paused = true)]` the runtime advances the fake
+/// clock to the next pending timer whenever it parks with nothing ready —
+/// including while it is parked waiting for bytes from the mock engine. A
+/// round trip that takes microseconds of real time can therefore consume
+/// minutes of virtual time and fire timers that were never meant to fire, such
+/// as the SDK's 30-second per-attempt deadline, which turns one RPC into a
+/// retried one.
+///
+/// This spawns a task that sleeps in a loop, so a timer is always one
+/// millisecond away and a single park can skip no more than that — while
+/// virtual time still runs thousands of times faster than real time, since
+/// four seconds of it is only about four thousand cheap park cycles. Hold the
+/// guard for as long as the test uses the engine; dropping it stops the task.
+///
+/// ```
+/// # use hatchet_testkit::{MockEngine, pin_paused_clock};
+/// # async fn example() {
+/// let _pin = pin_paused_clock();
+/// let engine = MockEngine::start().await;
+/// // … the fake clock now moves in 1 ms steps, not in 30 s leaps.
+/// # let _ = engine;
+/// # }
+/// ```
+///
+/// # Panics
+///
+/// If it is called outside a tokio runtime.
+#[must_use = "the clock is only pinned while the guard is alive"]
+pub fn pin_paused_clock() -> ClockPin {
+    ClockPin(tokio::spawn(async {
+        loop {
+            tokio::time::sleep(CLOCK_PIN_GRANULARITY).await;
+        }
+    }))
+}
+
+/// Pins the paused clock for as long as it is alive; see
+/// [`pin_paused_clock`].
+#[derive(Debug)]
+pub struct ClockPin(tokio::task::JoinHandle<()>);
+
+impl Drop for ClockPin {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// The status an RPC the mock does not answer replies with.
 pub(crate) fn unsupported<T>(rpc: &str) -> Result<T, Status> {
@@ -246,11 +327,21 @@ impl MockEngine {
     }
 
     /// Ends every `ListenV2` stream open right now with end-of-stream.
+    ///
+    /// Disconnect first, then [`push_action`](MockEngine::push_action).
+    /// Pushing first is racy on a multi-thread runtime: the task feeding a
+    /// still-open stream may already have moved that action into the stream's
+    /// buffer, where it dies with the stream instead of waiting in the queue
+    /// for the next listener. In the other order the stream is already ending
+    /// and takes nothing more out of the queue.
     pub fn disconnect_listeners(&self) {
         self.state.disconnect_listeners(None);
     }
 
     /// Ends every `ListenV2` stream open right now with `status`.
+    ///
+    /// Disconnect before pushing, for the reason given on
+    /// [`disconnect_listeners`](MockEngine::disconnect_listeners).
     pub fn disconnect_listeners_with(&self, status: Status) {
         self.state.disconnect_listeners(Some(status));
     }
@@ -290,6 +381,12 @@ impl MockEngine {
     /// `WorkflowService/PutWorkflow` is recorded as
     /// `"WorkflowService.PutWorkflow"` so that `"PutWorkflow"` means the
     /// `v1.AdminService` call the SDK actually makes.
+    ///
+    /// A client-streaming RPC is recorded under that one name twice over:
+    /// `calls_to("SubscribeToWorkflowRuns")` counts one call for opening the
+    /// stream — which carries the metadata but no body — plus one for every
+    /// message sent on it. For the run ids alone, ask for the bodies:
+    /// `requests_to::<SubscribeToWorkflowRunsRequest>("SubscribeToWorkflowRuns")`.
     pub fn calls_to(&self, rpc: &str) -> Vec<Call> {
         self.state
             .calls()
@@ -349,6 +446,15 @@ impl MockEngine {
 
     /// Waits until exactly `count` `ListenV2` streams are open.
     ///
+    /// The count is exact and the wait is edge-triggered: it looks at the
+    /// engine only when something about it changes, so a client that drops a
+    /// stream and opens the next one in between two of those looks — an
+    /// instant reconnect, which is what a paused clock produces — takes the
+    /// count 1 → 0 → 1 without this ever seeing the 0, and
+    /// `wait_for_listeners(0)` then waits until it panics. To wait for a
+    /// reconnect, count the calls instead: `wait_for_calls("ListenV2", 2)`
+    /// only ever grows, so it cannot be stepped over.
+    ///
     /// # Panics
     ///
     /// If that has not happened within five seconds.
@@ -375,27 +481,51 @@ impl MockEngine {
     /// Waits until `condition` holds, re-checking it whenever anything
     /// observable about the engine changes.
     ///
+    /// Only the engine wakes the check. A condition over state that lives
+    /// outside it — an `AtomicBool` a task handler sets, a channel a test
+    /// drains — can become true without anything telling this wait to look
+    /// again, and the wait then stalls until it panics; wait on your own
+    /// [`Notify`](tokio::sync::Notify) or channel for that.
+    ///
+    /// The five-second budget is *real* time: the tokio timer is only a
+    /// wake-up, so a paused clock that jumps (see [`pin_paused_clock`]) makes
+    /// this wait look again rather than give up.
+    ///
     /// # Panics
     ///
-    /// If `condition` does not hold within five seconds; `what` names what was
-    /// waited for in the panic message.
+    /// If `condition` does not hold within five seconds of real time; `what`
+    /// names what was waited for in the panic message.
     pub async fn wait_until(&self, what: &str, condition: impl Fn(&MockEngine) -> bool) {
-        let wait = async {
-            loop {
-                // Enabled before the condition is checked, so a change that
-                // lands in between still wakes this wait.
-                let changed = self.state.changed();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                if condition(self) {
-                    return;
+        let started = std::time::Instant::now();
+        loop {
+            let wait = async {
+                loop {
+                    // Enabled before the condition is checked, so a change that
+                    // lands in between still wakes this wait. That also holds
+                    // across turns of the outer loop: a change that arrives
+                    // while no `Notified` is registered is one this fresh
+                    // `condition` call sees for itself.
+                    let changed = self.state.changed();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    if condition(self) {
+                        return;
+                    }
+                    changed.await;
                 }
-                changed.await;
+            };
+            if tokio::time::timeout(WAIT_TIMEOUT, wait).await.is_ok() {
+                return;
             }
-        };
-        if tokio::time::timeout(WAIT_TIMEOUT, wait).await.is_err() {
-            let seen: Vec<&str> = self.calls().iter().map(|call| call.rpc).collect();
-            panic!("timed out waiting for {what}; calls so far: {seen:?}");
+            if started.elapsed() >= WAIT_TIMEOUT {
+                let seen: Vec<&str> = self.calls().iter().map(|call| call.rpc).collect();
+                panic!("timed out waiting for {what}; calls so far: {seen:?}");
+            }
+            // The timer fired but no real time passed: a paused clock jumped
+            // over the wait. Give the runtime back to the tasks that could
+            // still make the condition true before looking again, so this
+            // cannot starve them by spinning on the check alone.
+            tokio::task::yield_now().await;
         }
     }
 }

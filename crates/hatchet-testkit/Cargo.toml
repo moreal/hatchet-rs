@@ -17,4 +17,4 @@ tokio-stream.workspace = true
 tonic = { workspace = true, features = ["channel", "codegen", "gzip", "router", "server"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

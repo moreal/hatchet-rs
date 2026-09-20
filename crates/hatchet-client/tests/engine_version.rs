@@ -77,6 +77,11 @@ async fn calls_negotiate_gzip() {
 
 #[tokio::test(start_paused = true)]
 async fn a_transient_failure_is_retried_transparently() {
+    // The clock is paused so the backoff between the two attempts costs no
+    // real time; the pin is what keeps it from also jumping over the round
+    // trips and firing the 30-second per-attempt deadline, which would show up
+    // here as a third call.
+    let _pin = hatchet_testkit::pin_paused_clock();
     let engine = MockEngine::start().await;
     engine.fail_next(
         "GetVersion",

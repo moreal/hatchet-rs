@@ -423,30 +423,43 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::Instant;
 
     use tonic::Code;
 
     use super::*;
 
+    fn action(id: &str) -> AssignedAction {
+        AssignedAction {
+            task_run_external_id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// How many actions are waiting for a listener.
+    fn queued(state: &State) -> usize {
+        lock(&state.actions).len()
+    }
+
     /// Waits for `condition` by handing the runtime back to the tasks that
     /// could make it true. The conditions below are ones the engine does not
     /// notify on, so this yields rather than waiting to be told.
     ///
+    /// The budget is real time and no tokio timer is involved, so a paused
+    /// clock — which would otherwise jump straight to the deadline the moment
+    /// the runtime idles — cannot cut the wait short.
+    ///
     /// # Panics
     ///
-    /// If `condition` does not hold within five seconds.
+    /// If `condition` does not hold within five seconds of real time.
     async fn until(what: &str, condition: impl Fn() -> bool) {
-        let wait = async {
-            while !condition() {
-                tokio::task::yield_now().await;
-            }
-        };
-        if tokio::time::timeout(Duration::from_secs(5), wait)
-            .await
-            .is_err()
-        {
-            panic!("timed out waiting for {what}");
+        let started = Instant::now();
+        while !condition() {
+            assert!(
+                started.elapsed() < crate::WAIT_TIMEOUT,
+                "timed out waiting for {what}"
+            );
+            tokio::task::yield_now().await;
         }
     }
 
@@ -477,5 +490,44 @@ mod tests {
             .expect_err("a disconnect with a status is an error");
         assert_eq!(status.code(), Code::Unauthenticated);
         assert!(stream.recv().await.is_none(), "and then the stream ends");
+    }
+
+    /// An action the feeding task took out of the queue but could not hand
+    /// over goes back to the *front*, ahead of anything pushed later, so a
+    /// client that reconnects still sees its actions in the order the engine
+    /// produced them.
+    ///
+    /// The one action tonic had already buffered for the departed client is
+    /// gone with it; keeping [`LISTEN_BUFFER`] at one slot is what keeps that
+    /// loss to a single action.
+    #[tokio::test]
+    async fn an_action_that_could_not_be_delivered_is_put_back_at_the_front() {
+        let state = Arc::new(State::new("v0.107.0"));
+        state.push_action(action("buffered"));
+        state.push_action(action("undelivered"));
+        let stream = state.open_listener();
+        // "buffered" is in the stream's buffer, and "undelivered" has left the
+        // queue for a send that cannot finish until the client reads one.
+        until("the queue to drain into the stream", || {
+            stream.len() == LISTEN_BUFFER && queued(&state) == 0
+        })
+        .await;
+
+        drop(stream);
+
+        until("the undelivered action to come back", || {
+            queued(&state) == 1
+        })
+        .await;
+        // Pushed after the put-back, so arriving second is what proves "front".
+        state.push_action(action("pushed-later"));
+
+        let mut stream = state.open_listener();
+        let delivered = [
+            stream.recv().await.expect("an action").unwrap(),
+            stream.recv().await.expect("an action").unwrap(),
+        ]
+        .map(|action| action.task_run_external_id);
+        assert_eq!(delivered, ["undelivered", "pushed-later"]);
     }
 }
