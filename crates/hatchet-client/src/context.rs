@@ -3,8 +3,8 @@
 mod wire;
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use hatchet_proto::prost_types::Timestamp;
@@ -15,6 +15,7 @@ use hatchet_proto::root::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
@@ -32,6 +33,11 @@ const LOG_LEVEL: &str = "INFO";
 /// observes the same cancellation — and shares the counters behind
 /// [`put_stream`](Context::put_stream) and [`spawn`](Context::spawn), so
 /// handing a clone to a helper does not restart either sequence.
+///
+/// The calls a context makes to the engine do *not* observe the run's
+/// cancellation: a cancelled run can still log, stream, and spawn, exactly as
+/// it can in the official SDKs — it is up to the handler to check
+/// [`is_cancelled`](Context::is_cancelled) and stop.
 #[derive(Clone)]
 pub struct Context {
     inner: Arc<Inner>,
@@ -63,6 +69,9 @@ struct Inner {
     worker_id: String,
     client: Option<Client>,
     cancel: CancellationToken,
+    /// The worker slot this run occupies, so [`Context::release_slot`] can
+    /// give it back while the handler carries on.
+    slot: Slot,
     /// The `event_index` the next [`Context::put_stream`] claims. It lives
     /// here, behind the `Arc`, so every clone of a context numbers one
     /// sequence rather than one each.
@@ -82,6 +91,49 @@ pub(crate) struct ActionPayload {
     pub(crate) input: Value,
     /// Outputs of the parent tasks, by task name.
     pub(crate) parents: HashMap<String, Value>,
+}
+
+/// The worker slot one run occupies, shared between the run itself and every
+/// clone of its [`Context`].
+///
+/// The permit lives behind a mutex rather than in the run's own frame so that
+/// either side can give it back: the handler early, through
+/// [`Context::release_slot`], or the runner when the run ends. Whoever gets
+/// there first takes the permit out; the other finds an empty slot and has
+/// nothing to do, so the worker's semaphore can never be credited twice for
+/// one run.
+///
+/// Cloning shares the same slot. A clone that outlives its run — one a
+/// handler leaked into a detached task — therefore holds nothing, because the
+/// runner empties the slot as the run ends rather than waiting for the last
+/// clone to be dropped.
+///
+/// [`Slot::default`] is an empty one, for a context with no worker behind it.
+#[derive(Clone, Default)]
+pub(crate) struct Slot {
+    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+}
+
+impl Slot {
+    /// A slot holding `permit` until someone releases it.
+    pub(crate) fn holding(permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            permit: Arc::new(Mutex::new(Some(permit))),
+        }
+    }
+
+    /// Hands the permit back to the worker, if this slot still holds one.
+    /// Calling it again is a no-op rather than a second release.
+    pub(crate) fn release(&self) {
+        // Taken out under the lock and dropped after it, so nothing else can
+        // observe the slot as held while the permit is being given back.
+        let permit = self
+            .permit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(permit);
+    }
 }
 
 impl Context {
@@ -155,8 +207,12 @@ impl Context {
 
     /// How many times this task has already been retried; `0` on the first
     /// attempt.
+    ///
+    /// The engine sends this as a signed integer. A negative count is not
+    /// something it should ever send, and it is read as `0` rather than
+    /// surfaced — the same value [`log`](Context::log) files its lines under.
     pub fn retry_count(&self) -> u32 {
-        u32::try_from(self.action().retry_count).unwrap_or(0)
+        u32::try_from(self.retry_count_wire()).unwrap_or(0)
     }
 
     /// The id of the workflow run this task belongs to.
@@ -222,18 +278,30 @@ impl Context {
         Ok(())
     }
 
-    /// Gives this run's slot back to the worker while the handler carries on,
-    /// so the worker can take on other work.
+    /// Gives this run's slot back while the handler carries on: it tells the
+    /// engine that the run no longer occupies a slot on this worker, and then
+    /// frees the worker's own slot, so the worker can start another run at
+    /// once rather than when this handler returns.
     ///
     /// For a handler that is mostly waiting on something outside this process
-    /// — a long-running job elsewhere, a human — and is not the reason the
-    /// worker's concurrency is bounded. The run itself is unaffected: it is
-    /// still reported, and still subject to its timeout.
+    /// — a long-running job elsewhere, a child run, a human — and is not the
+    /// reason the worker's concurrency is bounded. The handler keeps running;
+    /// the run itself is unaffected, still reported and still subject to its
+    /// timeout. Waiting for a child run on a fully booked worker is the
+    /// typical case: without this, the child could never be assigned a slot
+    /// here.
+    ///
+    /// Calling it more than once is harmless: the engine is told again, and
+    /// the local slot — already given back — is left alone. Every other way a
+    /// run can end frees the slot too, so a handler that never calls this
+    /// loses nothing.
     ///
     /// # Errors
     ///
     /// [`Error::Detached`] when this context has no engine behind it, and
-    /// [`Error::Grpc`] when the call fails.
+    /// [`Error::Grpc`] when the call fails. A failed call leaves the local
+    /// slot held, so the worker's concurrency still matches what the engine
+    /// believes.
     pub async fn release_slot(&self) -> crate::Result<()> {
         let client = self.engine("release_slot")?;
         let request = ReleaseSlotRequest {
@@ -244,6 +312,10 @@ impl Context {
             async move { dispatcher.release_slot(request).await }
         })
         .await?;
+        // Only once the engine has agreed: a worker that freed its slot while
+        // the engine still counted the run would take on more work than the
+        // engine thinks it is holding.
+        self.release_local_slot();
         Ok(())
     }
 
@@ -256,7 +328,10 @@ impl Context {
     ///
     /// Whether a log line that will not go through should fail the task is
     /// the handler's call, which is why this returns a `Result` rather than
-    /// swallowing the error.
+    /// swallowing the error. Weigh that before writing `?`: the official SDKs
+    /// send logs fire-and-forget, and propagating this error out of a handler
+    /// turns a moment of log trouble into a failed — and retried — task.
+    /// Tracing the error and carrying on is usually what a handler wants.
     ///
     /// # Errors
     ///
@@ -264,13 +339,25 @@ impl Context {
     /// [`Error::Grpc`] when the call fails.
     pub async fn log(&self, message: impl AsRef<str>) -> crate::Result<()> {
         let client = self.engine("log")?;
+        let message = message.as_ref();
+        let kept = wire::truncate_log(message);
+        if kept.len() < message.len() {
+            // Never the message itself: it is the handler's data, and this
+            // line goes wherever the worker's logs go.
+            tracing::warn!(
+                task_run_external_id = %self.task_run_id(),
+                original_chars = message.chars().count(),
+                kept_chars = kept.chars().count(),
+                "a log message was longer than the engine accepts and was truncated",
+            );
+        }
         let request = PutLogRequest {
             task_run_external_id: self.task_run_id().to_string(),
             created_at: Some(Timestamp::from(SystemTime::now())),
-            message: wire::truncate_log(message.as_ref()).to_string(),
+            message: kept.to_string(),
             level: Some(LOG_LEVEL.to_string()),
             metadata: String::new(),
-            task_retry_count: Some(self.action().retry_count),
+            task_retry_count: Some(self.retry_count_wire()),
         };
         send(request, |request| {
             let mut events = client.events();
@@ -363,6 +450,13 @@ impl Context {
     /// already started rather than starting them again — which is why the
     /// spawn order matters: children are deduplicated on their index within
     /// this run, or on [`RunOpts::child_key`] when one is given.
+    ///
+    /// What is triggered is the workflow named after `task`, which is the
+    /// right thing for a standalone task — a task declared on its own *is* a
+    /// one-task workflow of the same name. A task declared inside a
+    /// multi-task [`Workflow`] is not addressable on its own, so triggering
+    /// one that way would name a workflow the engine does not know: trigger
+    /// its workflow with [`spawn_workflow`](Context::spawn_workflow) instead.
     ///
     /// # Errors
     ///
@@ -459,6 +553,7 @@ impl Context {
         worker_id: String,
         client: Option<Client>,
         cancel: CancellationToken,
+        slot: Slot,
     ) -> Result<Self, String> {
         let payload = parse_payload(&action.action_payload)?;
         let metadata = wire::parse_metadata(action.additional_metadata.as_deref());
@@ -470,10 +565,26 @@ impl Context {
                 worker_id,
                 client,
                 cancel,
+                slot,
                 next_event_index: AtomicI64::new(0),
                 next_child_index: AtomicI32::new(0),
             }),
         })
+    }
+
+    /// Frees the worker's local slot for this run, without telling the engine
+    /// anything. [`release_slot`](Context::release_slot) does this once the
+    /// engine has agreed; the runner does it again when the run ends, which
+    /// is a no-op if the handler got there first.
+    pub(crate) fn release_local_slot(&self) {
+        self.inner.slot.release();
+    }
+
+    /// This attempt's retry count as the engine's own signed integer, clamped
+    /// exactly as [`retry_count`](Context::retry_count) clamps it so the two
+    /// can never disagree.
+    fn retry_count_wire(&self) -> i32 {
+        self.action().retry_count.max(0)
     }
 
     /// The task's input, as the engine sent it.
@@ -510,7 +621,7 @@ impl Context {
     }
 
     /// A context with nothing behind it, for exercising handlers in tests
-    /// without a worker.
+    /// without a worker: no engine, and no slot to give back.
     #[cfg(test)]
     pub(crate) fn placeholder() -> Self {
         Self::new(
@@ -518,6 +629,7 @@ impl Context {
             String::new(),
             None,
             CancellationToken::new(),
+            Slot::default(),
         )
         .expect("an empty payload parses")
     }
@@ -553,6 +665,7 @@ mod tests {
             "worker-1".to_string(),
             None,
             cancel,
+            Slot::default(),
         )
     }
 
@@ -635,6 +748,7 @@ mod tests {
             "worker-1".to_string(),
             None,
             CancellationToken::new(),
+            Slot::default(),
         )
         .expect("a valid payload parses")
     }
@@ -726,16 +840,24 @@ mod tests {
     async fn rpcs_on_a_context_without_an_engine_are_detached_errors() {
         let ctx = Context::placeholder();
         let child = fetch_task();
+        let pipeline = Workflow::new("pipeline");
 
-        let calls: [(&str, crate::Result<()>); 3] = [
+        let calls: [(&str, crate::Result<()>); 5] = [
             (
                 "refresh_timeout",
                 ctx.refresh_timeout(Duration::from_secs(60)).await,
             ),
+            ("release_slot", ctx.release_slot().await),
             ("log", ctx.log("anything").await),
             (
                 "spawn",
                 ctx.spawn(&child, &(), RunOpts::default()).await.map(drop),
+            ),
+            (
+                "spawn_workflow",
+                ctx.spawn_workflow(&pipeline, &(), RunOpts::default())
+                    .await
+                    .map(drop),
             ),
         ];
         for (method, result) in calls {
@@ -745,6 +867,42 @@ mod tests {
             };
             assert!(reason.contains(method), "{method}: {reason}");
         }
+    }
+
+    /// The slot is the one place a worker's concurrency can be miscounted:
+    /// giving one permit back twice would let the worker run one more task
+    /// than it has slots, for ever after.
+    #[test]
+    fn a_slot_gives_its_permit_back_once_however_often_it_is_released() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
+            .try_acquire_owned()
+            .expect("the semaphore has a permit");
+        let slot = Slot::holding(permit);
+        assert_eq!(semaphore.available_permits(), 0);
+
+        let clone = slot.clone();
+        slot.release();
+        assert_eq!(semaphore.available_permits(), 1);
+
+        // The handler released it; the runner releases it again when the run
+        // ends, through a clone. The permit is already gone.
+        clone.release();
+        slot.release();
+        assert_eq!(semaphore.available_permits(), 1);
+
+        // And a context with no worker behind it has nothing to release.
+        Slot::default().release();
+    }
+
+    #[test]
+    fn a_negative_retry_count_reads_as_zero_everywhere() {
+        let ctx = context_with(AssignedAction {
+            retry_count: -1,
+            ..AssignedAction::default()
+        });
+        assert_eq!(ctx.retry_count(), 0);
+        assert_eq!(ctx.retry_count_wire(), 0);
     }
 
     #[test]

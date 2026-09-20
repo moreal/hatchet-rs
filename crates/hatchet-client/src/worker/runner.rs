@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::events;
+use crate::context::Slot;
 use crate::declare::ErasedHandler;
 use crate::{Client, Context, TaskError};
 
@@ -347,10 +348,19 @@ async fn run(inner: &Inner, action: AssignedAction, cancel: CancellationToken) {
         }
         permit = Arc::clone(&inner.slots).acquire_owned() => permit,
     };
-    let Ok(_permit) = acquired else {
+    let Ok(permit) = acquired else {
         tracing::error!("the worker's slots were closed; dropping the run");
         return;
     };
+    // The permit does not simply live in this frame: it goes into a slot the
+    // run's `Context` shares, so a handler that asks for its slot back — to
+    // wait on a child run, say — really frees this worker to start another
+    // run, not just the engine's count of it. The guard empties that slot
+    // however this run ends (a return below, a panic, or the `kill` that
+    // drops this future), so a handler that leaked a `Context` clone into a
+    // detached task cannot keep the slot after the run is over.
+    let slot = Slot::holding(permit);
+    let _slot_guard = SlotGuard(slot.clone());
 
     // The same check again, for a cancellation that lands in the moment
     // between winning the slot and reporting STARTED.
@@ -370,7 +380,7 @@ async fn run(inner: &Inner, action: AssignedAction, cancel: CancellationToken) {
         async move { report(event).await }
     });
 
-    let outcome = execute(inner, &action, cancel.clone()).await;
+    let outcome = execute(inner, &action, cancel.clone(), slot).await;
 
     // ...but the run's terminal event must never overtake its STARTED.
     if let Err(error) = started.await {
@@ -410,7 +420,12 @@ async fn run(inner: &Inner, action: AssignedAction, cancel: CancellationToken) {
 
 /// Runs the handler for one action, turning everything that can go wrong into
 /// an outcome the worker can report.
-async fn execute(inner: &Inner, action: &AssignedAction, cancel: CancellationToken) -> Outcome {
+async fn execute(
+    inner: &Inner,
+    action: &AssignedAction,
+    cancel: CancellationToken,
+    slot: Slot,
+) -> Outcome {
     let Some(handler) = inner.handlers.get(&action.action_id).cloned() else {
         return Outcome::Failed(TaskError::non_retryable(format!(
             "this worker has no task registered for the action `{}`",
@@ -422,6 +437,7 @@ async fn execute(inner: &Inner, action: &AssignedAction, cancel: CancellationTok
         inner.worker_id.clone(),
         inner.client.clone(),
         cancel,
+        slot,
     ) {
         Ok(context) => context,
         Err(reason) => return Outcome::Failed(TaskError::non_retryable(reason)),
@@ -471,6 +487,21 @@ struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         self.inner.finish(&self.id, self.seq);
+    }
+}
+
+/// Gives a run's slot back to the worker when the run's future is dropped —
+/// which is every way a run can end, since the future owns this guard.
+///
+/// Releasing here rather than letting the last [`Slot`] clone do it is what
+/// keeps a `Context` a handler leaked into a detached task from holding the
+/// worker's slot after the run is over. Releasing a slot the handler already
+/// released is a no-op, so the two paths cannot both credit the semaphore.
+struct SlotGuard(Slot);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 
@@ -1032,6 +1063,161 @@ mod tests {
             "more than two handlers ran at once"
         );
         wait_until_idle(&runner).await;
+    }
+
+    /// Waits for one run's event, reading past everything else on the wire,
+    /// and hands back what was read on the way.
+    async fn drain_until(
+        events: &mut mpsc::UnboundedReceiver<StepActionEvent>,
+        run_id: &str,
+        kind: StepActionEventType,
+    ) -> Vec<StepActionEvent> {
+        let mut seen = Vec::new();
+        loop {
+            let event = next(events).await;
+            let found = event.task_run_external_id == run_id && event_type(&event) == kind;
+            seen.push(event);
+            if found {
+                return seen;
+            }
+        }
+    }
+
+    /// The local half of `Context::release_slot`: a handler that gives its
+    /// slot back must free this worker to start another run at once, not
+    /// merely the engine's count of it. And exactly once — a slot given back
+    /// twice would leave the worker running one more task than it has slots,
+    /// for the rest of its life.
+    #[tokio::test]
+    async fn release_slot_frees_the_local_slot_for_the_next_run() {
+        let waiting_gate = Arc::new(Semaphore::new(0));
+        let (releasing_tx, mut released) = mpsc::unbounded_channel();
+        let releasing = TaskBuilder::<Value, Value>::new("releasing").handler({
+            let gate = Arc::clone(&waiting_gate);
+            move |ctx: crate::Context, input: Value| {
+                let gate = Arc::clone(&gate);
+                let entered = releasing_tx.clone();
+                async move {
+                    // What `Context::release_slot` does once the engine has
+                    // agreed — this context has no engine to ask.
+                    ctx.release_local_slot();
+                    let _ = entered.send(());
+                    gate.acquire().await.expect("the gate stays open").forget();
+                    Ok(input)
+                }
+            }
+        });
+        let fine = TaskBuilder::<Value, Value>::new("fine")
+            .handler(|_ctx, input: Value| async move { Ok(input) });
+        let second_gate = Arc::new(Semaphore::new(0));
+        let (gated, mut gated_entered) = gated_task("gated", Arc::clone(&second_gate));
+
+        let (releasing_id, releasing_handler) = handler_of(&releasing);
+        let (fine_id, fine_handler) = handler_of(&fine);
+        let (gated_id, gated_handler) = handler_of(&gated);
+        // One slot: nothing else runs here until the first run gives it back.
+        let (runner, mut events) = runner_with(
+            vec![
+                (releasing_id.clone(), releasing_handler),
+                (fine_id.clone(), fine_handler),
+                (gated_id.clone(), gated_handler),
+            ],
+            1,
+        );
+
+        runner.dispatch(start_action(&releasing_id, "run-1", json!(null)));
+        next(&mut released).await;
+
+        // The first handler is still blocked on its gate, but its slot is
+        // free: the second run must start and finish regardless.
+        runner.dispatch(start_action(&fine_id, "run-2", json!("second")));
+        let seen = drain_until(
+            &mut events,
+            "run-2",
+            StepActionEventType::StepEventTypeCompleted,
+        )
+        .await;
+        assert!(
+            !seen.iter().any(|event| {
+                event.task_run_external_id == "run-1"
+                    && event_type(event) == StepActionEventType::StepEventTypeCompleted
+            }),
+            "the first run finished before its gate opened: {seen:?}",
+        );
+
+        waiting_gate.add_permits(1);
+        drain_until(
+            &mut events,
+            "run-1",
+            StepActionEventType::StepEventTypeCompleted,
+        )
+        .await;
+        wait_until_idle(&runner).await;
+
+        // The worker is back to exactly one slot, not two: of the next two
+        // runs, one starts and the other waits.
+        runner.dispatch(start_action(&gated_id, "run-3", json!(null)));
+        runner.dispatch(start_action(&gated_id, "run-4", json!(null)));
+        next(&mut gated_entered).await;
+        wait_for_in_flight(&runner, 2).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            matches!(gated_entered.try_recv(), Err(TryRecvError::Empty)),
+            "two runs held the worker's single slot: the permit was released twice",
+        );
+
+        second_gate.add_permits(2);
+        wait_until_idle(&runner).await;
+    }
+
+    /// A handler may hand a `Context` clone to something that outlives the
+    /// run. The slot belongs to the run, not to the clone.
+    #[tokio::test]
+    async fn a_leaked_context_clone_does_not_pin_the_slot() {
+        let leaky = TaskBuilder::<Value, Value>::new("leaky").handler(
+            |ctx: crate::Context, input: Value| async move {
+                tokio::spawn(async move {
+                    let _leaked = ctx;
+                    std::future::pending::<()>().await;
+                });
+                Ok(input)
+            },
+        );
+        let fine = TaskBuilder::<Value, Value>::new("fine")
+            .handler(|_ctx, input: Value| async move { Ok(input) });
+        let (leaky_id, leaky_handler) = handler_of(&leaky);
+        let (fine_id, fine_handler) = handler_of(&fine);
+        // One slot, so the second run can only start if the first let go.
+        let (runner, mut events) = runner_with(
+            vec![
+                (leaky_id.clone(), leaky_handler),
+                (fine_id.clone(), fine_handler),
+            ],
+            1,
+        );
+
+        runner.dispatch(start_action(&leaky_id, "run-1", json!(null)));
+        drain_until(
+            &mut events,
+            "run-1",
+            StepActionEventType::StepEventTypeCompleted,
+        )
+        .await;
+        wait_until_idle(&runner).await;
+
+        runner.dispatch(start_action(&fine_id, "run-2", json!("ok")));
+        let completed = drain_until(
+            &mut events,
+            "run-2",
+            StepActionEventType::StepEventTypeCompleted,
+        )
+        .await;
+        assert_eq!(
+            completed.last().expect("the run completed").event_payload,
+            "\"ok\""
+        );
     }
 
     #[tokio::test]

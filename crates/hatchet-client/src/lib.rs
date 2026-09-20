@@ -25,7 +25,11 @@
 //! }
 //!
 //! async fn review(ctx: Context, input: Review) -> Result<Verdict, TaskError> {
-//!     ctx.log(format!("reviewing {}", input.repo)).await?;
+//!     // A log line that does not reach the engine is not worth failing —
+//!     // and retrying — the whole task over.
+//!     if let Err(error) = ctx.log(format!("reviewing {}", input.repo)).await {
+//!         tracing::warn!(%error, "the log line was not delivered");
+//!     }
 //!     // Cloning a repository may take longer than the task's timeout allows.
 //!     ctx.refresh_timeout(Duration::from_secs(5 * 60)).await?;
 //!     if ctx.is_cancelled() {

@@ -10,6 +10,7 @@
 //! the *engine* changes). And every await is bounded, so a regression fails
 //! the test instead of hanging the suite.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use hatchet_client::hatchet_proto::root::{
@@ -24,7 +25,7 @@ use hatchet_client::{
 };
 use hatchet_testkit::MockEngine;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 /// Nothing here may block forever: a regression should fail the test rather
 /// than hang the suite. Far past anything a passing run waits for.
@@ -69,8 +70,18 @@ async fn worker_running(
     engine: &MockEngine,
     declaration: &impl Register,
 ) -> (String, tokio::task::JoinHandle<hatchet_client::Result<()>>) {
+    worker_running_with_slots(engine, declaration, 100).await
+}
+
+/// [`worker_running`], for a worker whose concurrency the test cares about.
+async fn worker_running_with_slots(
+    engine: &MockEngine,
+    declaration: &impl Register,
+    slots: u32,
+) -> (String, tokio::task::JoinHandle<hatchet_client::Result<()>>) {
     let worker = client_for(engine)
         .worker("w")
+        .slots(slots)
         .register(declaration)
         .build()
         .await
@@ -198,6 +209,68 @@ async fn release_slot_names_the_run() {
     );
 }
 
+/// Releasing a slot is not only a message to the engine: the worker that sent
+/// it must really be free to take the next run, while the handler that asked
+/// carries on waiting.
+#[tokio::test]
+async fn release_slot_lets_the_worker_take_another_run() {
+    let engine = MockEngine::start().await;
+    let gate = Arc::new(Semaphore::new(0));
+    let (tx, mut released) = mpsc::unbounded_channel();
+    // One task, two behaviours: the run given `"hold"` releases its slot and
+    // then waits, so the worker's only slot is free for the other one.
+    let task = TaskBuilder::<Value, Value>::new("agent-run").handler({
+        let gate = Arc::clone(&gate);
+        move |ctx: Context, input: Value| {
+            let gate = Arc::clone(&gate);
+            let tx = tx.clone();
+            async move {
+                if input == json!("hold") {
+                    let outcome = ctx.release_slot().await;
+                    let _ = tx.send(outcome.map_err(|error| error.to_string()));
+                    gate.acquire().await.expect("the gate stays open").forget();
+                }
+                Ok(json!(null))
+            }
+        }
+    });
+    let (_worker_id, _running) = worker_running_with_slots(&engine, &task, 1).await;
+
+    engine.push_action(start("run-a", "dev_agent-run:agent-run", json!("hold")));
+    recv(&mut released).await.expect("the call succeeded");
+
+    engine.push_action(start("run-b", "dev_agent-run:agent-run", json!("go")));
+    wait_for_event(
+        &engine,
+        "run-b",
+        StepActionEventType::StepEventTypeCompleted,
+    )
+    .await;
+    assert!(
+        !events_for(&engine, "run-a")
+            .iter()
+            .any(|event| event.event_type == StepActionEventType::StepEventTypeCompleted as i32),
+        "the second run finished only because the first one did",
+    );
+
+    gate.add_permits(1);
+    wait_for_event(
+        &engine,
+        "run-a",
+        StepActionEventType::StepEventTypeCompleted,
+    )
+    .await;
+
+    let requests = engine.requests::<ReleaseSlotRequest>();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0],
+        ReleaseSlotRequest {
+            task_run_external_id: "run-a".to_string(),
+        }
+    );
+}
+
 #[tokio::test]
 async fn log_is_truncated_and_carries_level_and_retry_count() {
     let engine = MockEngine::start().await;
@@ -308,10 +381,17 @@ async fn spawn_triggers_a_child_run_with_parent_references() {
             let (tx, child) = (tx.clone(), child.clone());
             async move {
                 let mut spawned = Vec::new();
-                for _ in 0..2 {
+                // A child key of its own per spawn: two spawns sharing one
+                // key are one child run to the engine, which is what
+                // `RunOpts::child_key` is for.
+                for n in 0..2 {
                     spawned.push(
-                        ctx.spawn(&child, &json!({"n": 1}), RunOpts::default().child_key("k"))
-                            .await?,
+                        ctx.spawn(
+                            &child,
+                            &json!({"n": 1}),
+                            RunOpts::default().child_key(format!("k{n}")),
+                        )
+                        .await?,
                     );
                 }
                 let _ = tx.send(spawned);
@@ -338,15 +418,69 @@ async fn spawn_triggers_a_child_run_with_parent_references() {
             trigger.parent_task_run_external_id.as_deref(),
             Some("run-1")
         );
-        assert_eq!(trigger.child_key.as_deref(), Some("k"));
         assert_eq!(trigger.input, r#"{"n":1}"#);
     }
     let indexes: Vec<Option<i32>> = triggers.iter().map(|trigger| trigger.child_index).collect();
     assert_eq!(indexes, [Some(0), Some(1)]);
+    let keys: Vec<Option<&str>> = triggers
+        .iter()
+        .map(|trigger| trigger.child_key.as_deref())
+        .collect();
+    assert_eq!(keys, [Some("k0"), Some("k1")]);
 
     assert_eq!(spawned.len(), 2);
     assert!(spawned.iter().all(|id| !id.is_empty()), "{spawned:?}");
+    // Two keys, two children. (The ids themselves come from the mock, which
+    // deduplicates nothing; what is asserted here is only that the SDK
+    // returns the id each `TriggerWorkflow` answered with.)
     assert_ne!(spawned[0], spawned[1], "each spawn is its own run");
+}
+
+/// `spawn_workflow` addresses the *workflow*, under the same wire name the
+/// worker registered it as, and hangs it off this run like any other child.
+#[tokio::test]
+async fn spawn_workflow_triggers_the_workflow_by_its_wire_name() {
+    let engine = MockEngine::start().await;
+    // Declared here only to be spawned: its tasks run on some other worker.
+    let step =
+        TaskBuilder::<Value, Value>::new("step").handler(|_ctx, input| async move { Ok(input) });
+    let nightly = Workflow::new("Nightly-Pipeline").task(step);
+    let (tx, mut run_ids) = mpsc::unbounded_channel();
+    let parent =
+        TaskBuilder::<Value, Value>::new("agent-run").handler(move |ctx: Context, _input| {
+            let (tx, nightly) = (tx.clone(), nightly.clone());
+            async move {
+                let id = ctx
+                    .spawn_workflow(&nightly, &json!({"n": 2}), RunOpts::default())
+                    .await?;
+                let _ = tx.send(id);
+                Ok(json!(null))
+            }
+        });
+    let (_worker_id, _running) = worker_running(&engine, &parent).await;
+
+    engine.push_action(start("run-1", "dev_agent-run:agent-run", json!({})));
+    let spawned = recv(&mut run_ids).await;
+    wait_for_event(
+        &engine,
+        "run-1",
+        StepActionEventType::StepEventTypeCompleted,
+    )
+    .await;
+
+    let triggers = engine.requests_to::<v1::TriggerWorkflowRequest>("TriggerWorkflow");
+    assert_eq!(triggers.len(), 1);
+    let trigger = &triggers[0];
+    assert_eq!(trigger.name, "dev_nightly-pipeline");
+    assert_eq!(trigger.parent_id.as_deref(), Some("wf-run-1"));
+    assert_eq!(
+        trigger.parent_task_run_external_id.as_deref(),
+        Some("run-1")
+    );
+    assert_eq!(trigger.child_index, Some(0));
+    assert_eq!(trigger.child_key, None);
+    assert_eq!(trigger.input, r#"{"n":2}"#);
+    assert!(!spawned.is_empty(), "the child run's id came back");
 }
 
 /// A workflow's later task reads what the earlier one produced, through the

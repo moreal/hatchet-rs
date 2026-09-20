@@ -27,6 +27,7 @@ use crate::error::{Error, Result};
 ///     .worker_label("os", DesiredLabel::eq("linux").required());
 /// ```
 #[derive(Clone, Debug, Default)]
+#[must_use = "run options change nothing until they are passed to a call that triggers a run"]
 pub struct RunOpts {
     metadata: Map<String, Value>,
     priority: Option<Priority>,

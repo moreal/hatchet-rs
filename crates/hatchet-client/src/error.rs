@@ -67,8 +67,9 @@ pub enum Error {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
-    /// A value could not be serialized to, or deserialized from, JSON.
-    #[error("{0}")]
+    /// A value the SDK was asked to send could not be serialized to JSON: a
+    /// run's input, or a metadata map.
+    #[error("could not serialize to JSON: {0}")]
     Json(String),
 }
 
@@ -115,6 +116,17 @@ mod tests {
             message.len()
                 > "could not set up the connection to example.com:7077: transport error".len(),
             "{message}: expected more than just the generic transport error message"
+        );
+    }
+
+    /// serde's own message ("key must be a string") says nothing about where
+    /// it came from, so the variant says it.
+    #[test]
+    fn a_json_error_names_what_failed_before_the_serde_message() {
+        let error = Error::Json("key must be a string".to_string());
+        assert_eq!(
+            error.to_string(),
+            "could not serialize to JSON: key must be a string"
         );
     }
 
