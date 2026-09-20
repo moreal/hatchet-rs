@@ -53,6 +53,20 @@
 //! worker.run_until_shutdown().await
 //! # }
 //! ```
+//!
+//! From the other side, a client can push events that trigger workflows
+//! registered with a matching `on_events`:
+//!
+//! ```no_run
+//! # use hatchet_client::{Client, PushOpts};
+//! # async fn example(client: Client) -> hatchet_client::Result<()> {
+//! client
+//!     .events()
+//!     .push("approval.granted", &serde_json::json!({"issue": "BLOG-12"}), PushOpts::default())
+//!     .await?;
+//! # Ok(())
+//! # }
+//! ```
 
 #![warn(missing_docs)]
 
@@ -61,6 +75,7 @@ mod config;
 mod context;
 mod declare;
 mod error;
+mod events;
 mod retry;
 mod task_error;
 mod transport;
@@ -76,6 +91,7 @@ pub use declare::{
     Task, TaskBuilder, Workflow,
 };
 pub use error::{Error, Result};
+pub use events::{EventInput, EventsClient, PushOpts, PushedEvent};
 /// Re-exported so users can name the generated gRPC types that appear in
 /// [`Error`].
 pub use hatchet_proto;

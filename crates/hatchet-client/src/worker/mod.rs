@@ -449,7 +449,7 @@ impl Worker {
         // around it also bounds getting there — connecting, or waiting behind
         // a stalled connection, is not covered by a deadline header.
         request.set_timeout(UNSUBSCRIBE_TIMEOUT);
-        let mut dispatcher = self.client.dispatcher();
+        let mut dispatcher = self.client.dispatcher_grpc();
         let sent = tokio::time::timeout(UNSUBSCRIBE_TIMEOUT, dispatcher.unsubscribe(request)).await;
         match sent {
             Ok(Ok(_)) => {}
@@ -494,7 +494,7 @@ fn connecting(
 ) -> impl FnMut() -> Pin<Box<dyn Future<Output = std::result::Result<ActionStream, Status>> + Send>>
 {
     move || {
-        let mut dispatcher = client.dispatcher();
+        let mut dispatcher = client.dispatcher_grpc();
         let worker_id = worker_id.clone();
         // No `set_timeout` here, and no `retry::unary`: a deadline would cut
         // the stream off mid-flight, and reconnecting is the listener's job.
@@ -519,7 +519,7 @@ fn beating(
     worker_id: String,
 ) -> impl FnMut() -> Pin<Box<dyn Future<Output = std::result::Result<(), Status>> + Send>> {
     move || {
-        let mut dispatcher = client.dispatcher();
+        let mut dispatcher = client.dispatcher_grpc();
         let worker_id = worker_id.clone();
         Box::pin(async move {
             let mut request = Request::new(HeartbeatRequest {
@@ -527,7 +527,14 @@ fn beating(
                 heartbeat_at: Some(Timestamp::from(SystemTime::now())),
             });
             request.set_timeout(heartbeat::TIMEOUT);
-            dispatcher.heartbeat(request).await.map(|_| ())
+            // `grpc-timeout` alone only bounds the call once it is on the
+            // wire; this local timeout also bounds getting there — connecting,
+            // or waiting behind a stalled connection — which `grpc-timeout`
+            // does not cover.
+            match tokio::time::timeout(heartbeat::TIMEOUT, dispatcher.heartbeat(request)).await {
+                Ok(result) => result.map(|_| ()),
+                Err(_) => Err(Status::deadline_exceeded("the heartbeat attempt timed out")),
+            }
         })
     }
 }
@@ -541,7 +548,7 @@ fn reporter(client: Client) -> Reporter {
         let client = client.clone();
         Box::pin(async move {
             let sent = retry::unary(|| {
-                let mut dispatcher = client.dispatcher();
+                let mut dispatcher = client.dispatcher_grpc();
                 let request = retry::timed(event.clone());
                 async move { dispatcher.send_step_action_event(request).await }
             })
@@ -561,7 +568,7 @@ fn reporter(client: Client) -> Reporter {
 
 async fn put_workflow(client: &Client, request: &v1::CreateWorkflowVersionRequest) -> Result<()> {
     retry::unary(|| {
-        let mut admin = client.admin();
+        let mut admin = client.admin_grpc();
         let request = retry::timed(request.clone());
         async move { admin.put_workflow(request).await }
     })
@@ -572,7 +579,7 @@ async fn put_workflow(client: &Client, request: &v1::CreateWorkflowVersionReques
 /// Registers the worker and returns the id the engine gave it.
 async fn register(client: &Client, request: &WorkerRegisterRequest) -> Result<String> {
     let response = retry::unary(|| {
-        let mut dispatcher = client.dispatcher();
+        let mut dispatcher = client.dispatcher_grpc();
         let request = retry::timed(request.clone());
         async move { dispatcher.register(request).await }
     })

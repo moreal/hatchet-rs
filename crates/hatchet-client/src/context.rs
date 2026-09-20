@@ -271,7 +271,7 @@ impl Context {
             increment_timeout_by: wire::timeout_increment(increment)?,
         };
         send(request, |request| {
-            let mut dispatcher = client.dispatcher();
+            let mut dispatcher = client.dispatcher_grpc();
             async move { dispatcher.refresh_timeout(request).await }
         })
         .await?;
@@ -308,7 +308,7 @@ impl Context {
             task_run_external_id: self.task_run_id().to_string(),
         };
         send(request, |request| {
-            let mut dispatcher = client.dispatcher();
+            let mut dispatcher = client.dispatcher_grpc();
             async move { dispatcher.release_slot(request).await }
         })
         .await?;
@@ -360,7 +360,7 @@ impl Context {
             task_retry_count: Some(self.retry_count_wire()),
         };
         send(request, |request| {
-            let mut events = client.events();
+            let mut events = client.events_grpc();
             async move { events.put_log(request).await }
         })
         .await?;
@@ -393,7 +393,7 @@ impl Context {
             event_index: Some(self.inner.next_event_index.fetch_add(1, Ordering::Relaxed)),
         };
         send(request, |request| {
-            let mut events = client.events();
+            let mut events = client.events_grpc();
             async move { events.put_stream_event(request).await }
         })
         .await?;
@@ -435,7 +435,7 @@ impl Context {
                 .collect(),
         };
         send(request, |request| {
-            let mut dispatcher = client.dispatcher();
+            let mut dispatcher = client.dispatcher_grpc();
             async move { dispatcher.upsert_worker_labels(request).await }
         })
         .await?;
@@ -518,7 +518,7 @@ impl Context {
             }),
         )?;
         let response = send(request, |request| {
-            let mut workflows = client.workflows();
+            let mut workflows = client.workflows_grpc();
             async move { workflows.trigger_workflow(request).await }
         })
         .await?;

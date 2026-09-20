@@ -12,6 +12,10 @@ use crate::{ClientConfig, Error, Result, TlsStrategy};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long [`connect`] waits for the initial TCP/TLS handshake before giving
+/// up. Without this, connecting to an address that never answers (a stalled
+/// network, a routable-but-silent host) could hang indefinitely.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Every generated client is built over this service.
 pub(crate) type GrpcService = InterceptedService<Channel, AuthInterceptor>;
@@ -62,7 +66,8 @@ pub(crate) fn connect(config: &ClientConfig) -> Result<GrpcService> {
         .map_err(transport_error)?
         .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
         .keep_alive_timeout(KEEPALIVE_TIMEOUT)
-        .keep_alive_while_idle(true);
+        .keep_alive_while_idle(true)
+        .connect_timeout(CONNECT_TIMEOUT);
     if let Some(tls) = tls_config(config)? {
         endpoint = endpoint.tls_config(tls).map_err(transport_error)?;
     }

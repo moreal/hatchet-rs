@@ -10,6 +10,7 @@ use hatchet_proto::root::workflow_service_client::WorkflowServiceClient;
 use hatchet_proto::v1::admin_service_client::AdminServiceClient;
 use tonic::codec::CompressionEncoding;
 
+use crate::events::EventsClient;
 use crate::transport::{self, GrpcService};
 use crate::worker::WorkerBuilder;
 use crate::{ClientBuilder, ClientConfig, Result, retry, version};
@@ -73,7 +74,7 @@ impl Client {
     /// The engine's version string, e.g. `"v0.107.0"`.
     pub async fn engine_version(&self) -> Result<String> {
         let response = retry::unary(|| {
-            let mut dispatcher = self.dispatcher();
+            let mut dispatcher = self.dispatcher_grpc();
             async move {
                 dispatcher
                     .get_version(retry::timed(GetVersionRequest {}))
@@ -90,13 +91,13 @@ impl Client {
         version::ensure_supported(&self.engine_version().await?)
     }
 
-    pub(crate) fn dispatcher(&self) -> DispatcherClient<GrpcService> {
+    pub(crate) fn dispatcher_grpc(&self) -> DispatcherClient<GrpcService> {
         DispatcherClient::new(self.inner.service.clone())
             .send_compressed(CompressionEncoding::Gzip)
             .accept_compressed(CompressionEncoding::Gzip)
     }
 
-    pub(crate) fn admin(&self) -> AdminServiceClient<GrpcService> {
+    pub(crate) fn admin_grpc(&self) -> AdminServiceClient<GrpcService> {
         AdminServiceClient::new(self.inner.service.clone())
             .send_compressed(CompressionEncoding::Gzip)
             .accept_compressed(CompressionEncoding::Gzip)
@@ -104,7 +105,7 @@ impl Client {
 
     /// The v0 `EventsService`: where a running task's logs and stream events
     /// go.
-    pub(crate) fn events(&self) -> EventsServiceClient<GrpcService> {
+    pub(crate) fn events_grpc(&self) -> EventsServiceClient<GrpcService> {
         EventsServiceClient::new(self.inner.service.clone())
             .send_compressed(CompressionEncoding::Gzip)
             .accept_compressed(CompressionEncoding::Gzip)
@@ -112,10 +113,15 @@ impl Client {
 
     /// The v0 `WorkflowService`: where runs are triggered. Its
     /// `TriggerWorkflow` takes the *v1* request message.
-    pub(crate) fn workflows(&self) -> WorkflowServiceClient<GrpcService> {
+    pub(crate) fn workflows_grpc(&self) -> WorkflowServiceClient<GrpcService> {
         WorkflowServiceClient::new(self.inner.service.clone())
             .send_compressed(CompressionEncoding::Gzip)
             .accept_compressed(CompressionEncoding::Gzip)
+    }
+
+    /// Pushes events to the engine, one at a time or in bulk.
+    pub fn events(&self) -> EventsClient {
+        EventsClient::new(self.clone())
     }
 
     /// Starts configuring a worker named `name`. The name is how the engine's
