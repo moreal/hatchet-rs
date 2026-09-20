@@ -341,6 +341,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatchet-testkit"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hatchet-proto",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

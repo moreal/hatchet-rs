@@ -1,0 +1,297 @@
+//! A scriptable fake Hatchet engine, for testing the SDK over a real gRPC
+//! connection.
+//!
+//! [`MockEngine::start`] binds a tonic server to `127.0.0.1:0` and answers the
+//! Hatchet services from one shared state. A test scripts what the engine does
+//! ([`push_action`](MockEngine::push_action),
+//! [`fail_next`](MockEngine::fail_next),
+//! [`disconnect_listeners`](MockEngine::disconnect_listeners)) and then asserts
+//! on what the SDK sent ([`calls_to`](MockEngine::calls_to),
+//! [`requests`](MockEngine::requests)).
+//!
+//! Waiting is always for a condition, never for a duration: the
+//! `wait_for_*`/[`wait_until`](MockEngine::wait_until) methods return as soon
+//! as the engine sees what they wait for, and panic after five seconds.
+//!
+//! ```
+//! # use hatchet_proto::root::dispatcher_client::DispatcherClient;
+//! # use hatchet_proto::root::GetVersionRequest;
+//! # use hatchet_testkit::MockEngine;
+//! # async fn example() {
+//! let engine = MockEngine::start().await;
+//! let mut client = DispatcherClient::connect(format!("http://{}", engine.host_port()))
+//!     .await
+//!     .unwrap();
+//!
+//! client.get_version(GetVersionRequest {}).await.unwrap();
+//!
+//! assert_eq!(engine.calls_to("GetVersion").len(), 1);
+//! # }
+//! ```
+//!
+//! The crate is a test tool and is never published; it deliberately does not
+//! depend on `hatchet-client`, so the SDK can depend on it in tests.
+
+#![warn(missing_docs)]
+
+mod dispatcher;
+mod state;
+
+use std::any::Any;
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hatchet_proto::root::AssignedAction;
+use hatchet_proto::root::dispatcher_server::DispatcherServer;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tonic::Status;
+use tonic::codec::CompressionEncoding;
+use tonic::metadata::MetadataMap;
+use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
+
+use crate::dispatcher::MockDispatcher;
+use crate::state::State;
+
+/// The version a fresh engine reports from `GetVersion`.
+const DEFAULT_VERSION: &str = "v0.107.0";
+
+/// How long a `wait_for_*` call waits before it panics.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One call the engine received.
+#[derive(Clone)]
+pub struct Call {
+    /// The RPC's method name, for example `"Register"`, `"ListenV2"`,
+    /// `"SendStepActionEvent"` or `"PutWorkflow"`.
+    pub rpc: &'static str,
+    /// The gRPC metadata (HTTP headers) the request arrived with.
+    pub metadata: MetadataMap,
+    /// The request message, type-erased. Read it with
+    /// [`MockEngine::requests`].
+    pub(crate) message: Arc<dyn Any + Send + Sync>,
+}
+
+impl fmt::Debug for Call {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Call")
+            .field("rpc", &self.rpc)
+            .field("metadata", &self.metadata)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A fake Hatchet engine listening on a loopback port.
+///
+/// Dropping it shuts the server down.
+pub struct MockEngine {
+    state: Arc<State>,
+    addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+}
+
+impl fmt::Debug for MockEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MockEngine")
+            .field("addr", &self.addr)
+            .field("listeners", &self.listener_count())
+            .field("calls", &self.state.calls().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MockEngine {
+    /// The tenant every response claims to belong to.
+    pub const TENANT_ID: &'static str = "707d0855-80ab-4e1f-a156-f1c4546cbf52";
+
+    /// Binds a server to `127.0.0.1:0` and serves it in the background.
+    ///
+    /// The port is open by the time this returns, so a client can connect
+    /// straight away.
+    ///
+    /// # Panics
+    ///
+    /// If the loopback port cannot be bound.
+    pub async fn start() -> MockEngine {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a mock engine to 127.0.0.1:0");
+        let addr = listener.local_addr().expect("read the bound address");
+        let state = Arc::new(State::new(DEFAULT_VERSION));
+        let (shutdown, shutdown_rx) = oneshot::channel();
+
+        let dispatcher = DispatcherServer::new(MockDispatcher::new(Arc::clone(&state)))
+            .accept_compressed(CompressionEncoding::Gzip)
+            .send_compressed(CompressionEncoding::Gzip);
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(dispatcher)
+                .serve_with_incoming_shutdown(TcpIncoming::from(listener), async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        MockEngine {
+            state,
+            addr,
+            shutdown: Some(shutdown),
+        }
+    }
+
+    /// The address the engine listens on.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// The engine's address as `"127.0.0.1:<port>"`.
+    pub fn host_port(&self) -> String {
+        self.addr.to_string()
+    }
+
+    /// A JWT-shaped, unsigned token whose claims point at this engine.
+    ///
+    /// The SDK reads `sub`, `server_url` and `grpc_broadcast_address` out of
+    /// the token to learn where the engine lives; nothing verifies the
+    /// signature.
+    pub fn token(&self) -> String {
+        let host_port = self.host_port();
+        let claims = serde_json::json!({
+            "sub": Self::TENANT_ID,
+            "server_url": format!("http://{host_port}"),
+            "grpc_broadcast_address": host_port,
+        });
+        let header = URL_SAFE_NO_PAD.encode("{}");
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        format!("{header}.{payload}.signature")
+    }
+
+    /// Sets the version `GetVersion` reports from now on.
+    pub fn set_version(&self, version: impl Into<String>) {
+        self.state.set_version(version.into());
+    }
+
+    /// Queues an action for whichever `ListenV2` stream asks for one next.
+    ///
+    /// Actions pushed while nobody is listening wait in the queue for the next
+    /// listener, so a test can disconnect, push, and reconnect without losing
+    /// them.
+    pub fn push_action(&self, action: AssignedAction) {
+        self.state.push_action(action);
+    }
+
+    /// Ends every `ListenV2` stream open right now with end-of-stream.
+    pub fn disconnect_listeners(&self) {
+        self.state.disconnect_listeners(None);
+    }
+
+    /// Ends every `ListenV2` stream open right now with `status`.
+    pub fn disconnect_listeners_with(&self, status: Status) {
+        self.state.disconnect_listeners(Some(status));
+    }
+
+    /// Fails the next call to `rpc` with `status`, and only that one call.
+    ///
+    /// Calling it several times for the same RPC fails that many calls, in the
+    /// order the failures were queued. A failed call is still recorded.
+    pub fn fail_next(&self, rpc: &'static str, status: Status) {
+        self.state.fail_next(rpc, status);
+    }
+
+    /// Every call the engine received, in arrival order.
+    pub fn calls(&self) -> Vec<Call> {
+        self.state.calls()
+    }
+
+    /// The calls to one RPC, in arrival order.
+    pub fn calls_to(&self, rpc: &str) -> Vec<Call> {
+        self.state
+            .calls()
+            .into_iter()
+            .filter(|call| call.rpc == rpc)
+            .collect()
+    }
+
+    /// Every request message of type `T` the engine received, in arrival
+    /// order.
+    pub fn requests<T: Clone + Send + Sync + 'static>(&self) -> Vec<T> {
+        self.state
+            .calls()
+            .iter()
+            .filter_map(|call| call.message.downcast_ref::<T>().cloned())
+            .collect()
+    }
+
+    /// How many `ListenV2` streams are open right now.
+    pub fn listener_count(&self) -> usize {
+        self.state.listener_count()
+    }
+
+    /// Waits until `rpc` has been called `count` times, then returns those
+    /// calls.
+    ///
+    /// # Panics
+    ///
+    /// If that has not happened within five seconds.
+    pub async fn wait_for_calls(&self, rpc: &str, count: usize) -> Vec<Call> {
+        self.wait_until(&format!("{count} call(s) to {rpc}"), |engine| {
+            engine.calls_to(rpc).len() >= count
+        })
+        .await;
+        self.calls_to(rpc)
+    }
+
+    /// Waits until exactly `count` `ListenV2` streams are open.
+    ///
+    /// # Panics
+    ///
+    /// If that has not happened within five seconds.
+    pub async fn wait_for_listeners(&self, count: usize) {
+        self.wait_until(&format!("{count} open ListenV2 stream(s)"), |engine| {
+            engine.listener_count() == count
+        })
+        .await;
+    }
+
+    /// Waits until `condition` holds, re-checking it whenever anything
+    /// observable about the engine changes.
+    ///
+    /// # Panics
+    ///
+    /// If `condition` does not hold within five seconds; `what` names what was
+    /// waited for in the panic message.
+    pub async fn wait_until(&self, what: &str, condition: impl Fn(&MockEngine) -> bool) {
+        let wait = async {
+            loop {
+                // Enabled before the condition is checked, so a change that
+                // lands in between still wakes this wait.
+                let changed = self.state.changed();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if condition(self) {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        if tokio::time::timeout(WAIT_TIMEOUT, wait).await.is_err() {
+            let seen: Vec<&str> = self.calls().iter().map(|call| call.rpc).collect();
+            panic!("timed out waiting for {what}; calls so far: {seen:?}");
+        }
+    }
+}
+
+impl Drop for MockEngine {
+    fn drop(&mut self) {
+        // Open streams would hold up the graceful shutdown below.
+        self.disconnect_listeners();
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+    }
+}
