@@ -14,8 +14,10 @@ Per-milestone code-level plans live in `docs/plans/`.
   committed; users must not need `protoc`.
 - Minimum supported engine is v0.80.0; older engines get a clear error at connect time.
 - Wire behaviour follows design doc §5. Intentional differences from the Go SDK:
-  graceful shutdown waits for in-flight tasks (Python behaviour), and per-task
-  desired worker labels are supported.
+  graceful shutdown waits for in-flight tasks (Python behaviour); per-task
+  desired worker labels are supported; and registered workflow names are
+  lowercased (Go and Python lowercase only the action id), so triggers must go
+  through the same name function.
 - License: MIT OR Apache-2.0.
 - Do not publish to crates.io, change GitHub visibility, or push tags without the
   owner's approval.

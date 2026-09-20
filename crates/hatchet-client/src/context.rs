@@ -11,7 +11,8 @@ pub struct Context {
 impl Context {
     /// A context with nothing behind it, for exercising handlers in tests
     /// until the worker runtime provides the real one.
-    #[allow(dead_code)] // Used by declare's tests now and by the worker in H5.
+    // Called by the worker (H5).
+    #[allow(dead_code)]
     pub(crate) fn placeholder() -> Self {
         Self { _private: () }
     }

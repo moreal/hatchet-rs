@@ -10,28 +10,32 @@ use std::time::Duration;
 pub use options::{
     Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit,
 };
-#[allow(unused_imports)] // Used by the worker (H5).
-pub(crate) use task::{ErasedHandler, TaskDef, TaskOptions, WorkflowOptions};
+pub(crate) use task::{ErasedHandler, TaskDef, WorkflowOptions};
 pub use task::{Task, TaskBuilder};
 pub use workflow::{Register, Workflow};
 
 use crate::config::namespace;
 
 /// The engine takes timeouts as whole seconds with an `s` suffix.
-#[allow(dead_code)] // Used by the worker (H5).
 pub(crate) fn timeout_string(timeout: Duration) -> String {
     format!("{}s", timeout.as_secs())
 }
 
 /// The workflow name as the engine knows it: lowercased, then prefixed with
 /// the namespace unless it already carries it.
-#[allow(dead_code)] // Used by the worker (H5).
+///
+/// Lowercasing the whole *registered workflow name* here is an intentional
+/// difference from the official Go and Python SDKs, which lowercase only the
+/// action id (`workflow:task`) and leave the workflow name's case as
+/// declared. This project's MVP acceptance criteria require it. Because of
+/// that, triggering a workflow must always go through this same function
+/// (or `WorkflowDef::wire_name`, which calls it) rather than the name as
+/// declared, or the trigger will not match what was registered.
 pub(crate) fn wire_name(namespace: &str, name: &str) -> String {
     namespace::apply(namespace, &name.to_lowercase())
 }
 
 /// `lower(<workflow>:<task>)`.
-#[allow(dead_code)] // Used by the worker (H5).
 pub(crate) fn action_id(workflow_wire_name: &str, task_name: &str) -> String {
     format!("{workflow_wire_name}:{task_name}").to_lowercase()
 }

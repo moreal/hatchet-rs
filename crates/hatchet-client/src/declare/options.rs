@@ -43,7 +43,14 @@ impl Concurrency {
         self
     }
 
-    #[allow(dead_code)] // Used by the worker (H5).
+    /// Checks that this concurrency limit can be sent to the engine.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.max_runs == Some(0) {
+            return Err("concurrency max_runs must be at least 1".to_string());
+        }
+        Ok(())
+    }
+
     pub(crate) fn to_proto(&self) -> v1::Concurrency {
         v1::Concurrency {
             expression: self.expression.clone(),
@@ -83,7 +90,6 @@ impl RateLimit {
         }
     }
 
-    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) fn to_proto(&self) -> v1::CreateTaskRateLimit {
         v1::CreateTaskRateLimit {
             key: self.key.clone(),
@@ -183,7 +189,6 @@ impl DesiredLabel {
         self
     }
 
-    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) fn to_proto(&self) -> v1::DesiredWorkerLabels {
         let (str_value, int_value) = match &self.value {
             LabelValue::Str(value) => (Some(value.clone()), None),
@@ -211,7 +216,6 @@ pub enum Priority {
 }
 
 impl Priority {
-    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) fn to_proto(self) -> i32 {
         match self {
             Self::Low => 1,
@@ -221,7 +225,6 @@ impl Priority {
     }
 }
 
-#[allow(dead_code)] // Used by the worker (H5).
 pub(crate) fn saturating_i32(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
 }
@@ -244,6 +247,26 @@ mod tests {
                 limit_strategy: Some(v1::ConcurrencyLimitStrategy::GroupRoundRobin as i32),
                 ..Default::default()
             }
+        );
+    }
+
+    #[test]
+    fn concurrency_max_runs_zero_is_invalid() {
+        let err = Concurrency::expr("input.user")
+            .max_runs(0)
+            .validate()
+            .unwrap_err();
+        assert!(err.contains("max_runs"), "{err}");
+    }
+
+    #[test]
+    fn concurrency_without_max_runs_or_with_a_positive_one_is_valid() {
+        assert!(Concurrency::expr("input.user").validate().is_ok());
+        assert!(
+            Concurrency::expr("input.user")
+                .max_runs(1)
+                .validate()
+                .is_ok()
         );
     }
 

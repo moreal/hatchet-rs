@@ -4,9 +4,14 @@ use std::fmt;
 
 /// Why a task run failed, and whether Hatchet should retry it.
 ///
-/// Any `std::error::Error` converts into a retryable `TaskError`, so `?`
-/// works inside handlers. Use [`TaskError::non_retryable`] when retrying
-/// cannot help.
+/// Every automatic conversion into `TaskError` (the blanket
+/// `From<E: std::error::Error>` below) produces a **retryable** error, so a
+/// bare `?` inside a handler is always a bet that retrying might help. Use
+/// [`TaskError::non_retryable`] explicitly when it can't.
+///
+/// `anyhow::Error` does not implement `std::error::Error`, so it does not convert
+/// automatically; convert it explicitly with `TaskError::new(e.to_string())` (or
+/// `TaskError::new(format!("{e:#}"))` to include its context chain).
 ///
 /// `TaskError` deliberately does not implement `std::error::Error`: that
 /// would conflict with the blanket `From` conversion.
@@ -56,6 +61,23 @@ impl<E: std::error::Error> From<E> for TaskError {
     }
 }
 
+// `impl From<String> for TaskError`, `impl From<&str> for TaskError`, and
+// `impl From<Box<dyn std::error::Error + Send + Sync>> for TaskError` were
+// all attempted here, as requested, but each one fails to compile with
+// "conflicting implementations of trait `From<...>` for type `TaskError`"
+// against the blanket `impl<E: std::error::Error> From<E> for TaskError`
+// above. None of `String`, `str`, or `Box<dyn std::error::Error + Send +
+// Sync>` implements `std::error::Error` *today*, but Rust's coherence
+// checker rejects a dedicated impl for any of them anyway: since the
+// blanket impl is generic over any `E: std::error::Error` (a foreign
+// trait) for the local type `TaskError`, and `String`/`str`/`Box` are all
+// std types the compiler must treat as potentially gaining an
+// `std::error::Error` impl in a future std version, it conservatively
+// assumes future overlap and refuses to compile either impl. So none of
+// the three are added; use `TaskError::new(message)` for a `String`/`&str`
+// message, and `TaskError::new(error.to_string())` for a
+// `Box<dyn std::error::Error + Send + Sync>`.
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +103,26 @@ mod tests {
             Ok("not a number".parse::<i32>()?)
         }
         let error = parse().unwrap_err();
+        assert!(error.is_retryable());
+        assert!(error.message().contains("invalid digit"), "{error}");
+    }
+
+    #[test]
+    fn a_boxed_error_converts_via_new_and_is_retryable() {
+        // `Box<dyn std::error::Error + Send + Sync>` does not itself implement
+        // `std::error::Error` (it is unsized, and std's `Error for Box<E>`
+        // impl requires `E: Sized`), and a dedicated `From` impl for it would
+        // conflict with the blanket impl (see the comment above), so this is
+        // the documented manual conversion instead of a `?`.
+        fn boxed_failure() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            "not a number".parse::<i32>()?;
+            Ok(())
+        }
+        fn fails() -> Result<(), TaskError> {
+            boxed_failure().map_err(|e| TaskError::new(e.to_string()))?;
+            Ok(())
+        }
+        let error = fails().unwrap_err();
         assert!(error.is_retryable());
         assert!(error.message().contains("invalid digit"), "{error}");
     }

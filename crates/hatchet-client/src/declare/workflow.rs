@@ -1,6 +1,6 @@
 //! Workflows, and the mapping from a declaration to the registration request.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use hatchet_proto::v1;
 use serde_json::Value;
@@ -31,7 +31,7 @@ pub struct Workflow {
     options: WorkflowOptions,
     tasks: Vec<TaskDef>,
     /// Tasks that carried standalone-only options; reported at registration.
-    misplaced_trigger_options: Vec<String>,
+    tasks_with_standalone_options: Vec<String>,
 }
 
 impl Workflow {
@@ -41,7 +41,7 @@ impl Workflow {
             name: name.into(),
             options: WorkflowOptions::default(),
             tasks: Vec::new(),
-            misplaced_trigger_options: Vec::new(),
+            tasks_with_standalone_options: Vec::new(),
         }
     }
 
@@ -62,7 +62,8 @@ impl Workflow {
         self
     }
 
-    /// Runs the workflow whenever one of these event keys is pushed.
+    /// Runs the workflow whenever one of these event keys is pushed. May be
+    /// called repeatedly; event keys accumulate.
     pub fn on_events(mut self, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.options
             .on_events
@@ -70,7 +71,8 @@ impl Workflow {
         self
     }
 
-    /// Runs the workflow on a cron schedule. May be called repeatedly.
+    /// Runs the workflow on a cron schedule. May be called repeatedly; cron
+    /// expressions accumulate.
     pub fn cron(mut self, expression: impl Into<String>) -> Self {
         self.options.on_crons.push(expression.into());
         self
@@ -101,7 +103,8 @@ impl Workflow {
     /// [`Error::InvalidDeclaration`] when the workflow is registered.
     pub fn task<I, O>(mut self, task: Task<I, O>) -> Self {
         if !task.standalone.is_empty() {
-            self.misplaced_trigger_options.push(task.def.name.clone());
+            self.tasks_with_standalone_options
+                .push(task.def.name.clone());
         }
         self.tasks.push(task.def);
         self
@@ -116,7 +119,8 @@ impl Register for Workflow {
             name: self.name.clone(),
             options: self.options.clone(),
             tasks: self.tasks.clone(),
-            misplaced_trigger_options: self.misplaced_trigger_options.clone(),
+            tasks_with_standalone_options: self.tasks_with_standalone_options.clone(),
+            is_standalone: false,
         }
     }
 }
@@ -129,7 +133,8 @@ impl<I, O> Register for Task<I, O> {
             name: self.def.name.clone(),
             options: self.standalone.clone(),
             tasks: vec![self.def.clone()],
-            misplaced_trigger_options: Vec::new(),
+            tasks_with_standalone_options: Vec::new(),
+            is_standalone: true,
         }
     }
 }
@@ -137,18 +142,16 @@ impl<I, O> Register for Task<I, O> {
 /// A declaration with its types erased. Not nameable outside this crate.
 #[derive(Clone)]
 pub struct WorkflowDef {
-    #[allow(dead_code)] // Used by the worker (H5).
     name: String,
-    #[allow(dead_code)] // Used by the worker (H5).
     options: WorkflowOptions,
-    #[allow(dead_code)] // Used by the worker (H5).
     tasks: Vec<TaskDef>,
-    #[allow(dead_code)] // Used by the worker (H5).
-    misplaced_trigger_options: Vec<String>,
+    tasks_with_standalone_options: Vec<String>,
+    /// Whether this declaration came from a standalone [`Task`] rather than
+    /// a [`Workflow`]; standalone tasks may not have parents.
+    is_standalone: bool,
 }
 
 impl WorkflowDef {
-    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) fn wire_name(&self, namespace: &str) -> String {
         wire_name(namespace, &self.name)
     }
@@ -156,7 +159,8 @@ impl WorkflowDef {
     /// Every action this declaration serves, with its handler.
     ///
     /// Fails exactly when [`to_request`](Self::to_request) fails.
-    #[allow(dead_code)] // Used by the worker (H5).
+    // Called by the worker (H5).
+    #[allow(dead_code)]
     pub(crate) fn actions(&self, namespace: &str) -> Result<Vec<(String, ErasedHandler)>> {
         self.validate()?;
         let workflow = self.wire_name(namespace);
@@ -168,7 +172,8 @@ impl WorkflowDef {
     }
 
     /// Validates the declaration and maps it to the registration request.
-    #[allow(dead_code)] // Used by the worker (H5).
+    // Called by the worker (H5).
+    #[allow(dead_code)]
     pub(crate) fn to_request(&self, namespace: &str) -> Result<v1::CreateWorkflowVersionRequest> {
         self.validate()?;
         let workflow = self.wire_name(namespace);
@@ -200,31 +205,33 @@ impl WorkflowDef {
         })
     }
 
-    #[allow(dead_code)] // Used by the worker (H5).
     fn validate(&self) -> Result<()> {
         let name = &self.name;
 
-        if name.is_empty() {
-            return Err(Error::InvalidDeclaration(
-                "a workflow or standalone task needs a non-empty name".to_string(),
-            ));
+        if let Some(reason) = invalid_name_reason(name) {
+            return Err(Error::InvalidDeclaration(format!(
+                "a workflow or standalone task name `{name}` is invalid: {reason}"
+            )));
         }
         if self.tasks.is_empty() {
             return Err(Error::InvalidDeclaration(format!(
                 "workflow `{name}` has no tasks"
             )));
         }
-        if let Some(task) = self.misplaced_trigger_options.first() {
+        if let Some(task) = self.tasks_with_standalone_options.first() {
             return Err(Error::InvalidDeclaration(format!(
-                "task `{task}` in workflow `{name}` sets trigger or description options; set them on the workflow instead"
+                "task `{task}` in workflow `{name}` sets standalone-only options \
+                 (description, version, event or cron triggers, cron input, default \
+                 priority); set them on the workflow instead"
             )));
         }
 
         let mut seen = HashSet::new();
         for task in &self.tasks {
-            if task.name.is_empty() {
+            if let Some(reason) = invalid_name_reason(&task.name) {
                 return Err(Error::InvalidDeclaration(format!(
-                    "workflow `{name}` has a task with an empty name"
+                    "task `{}` in workflow `{name}` has an invalid name: {reason}",
+                    task.name
                 )));
             }
             if !seen.insert(task.name.to_lowercase()) {
@@ -233,6 +240,12 @@ impl WorkflowDef {
                     task.name
                 )));
             }
+        }
+
+        if self.is_standalone && self.tasks.iter().any(|task| !task.parents.is_empty()) {
+            return Err(Error::InvalidDeclaration(
+                "a standalone task cannot have parents".to_string(),
+            ));
         }
 
         let known: HashSet<&str> = self.tasks.iter().map(|task| task.name.as_str()).collect();
@@ -248,11 +261,102 @@ impl WorkflowDef {
                 )));
             }
         }
+
+        for task in &self.tasks {
+            if task.parents.iter().any(|parent| parent == &task.name) {
+                return Err(Error::InvalidDeclaration(format!(
+                    "task `{}` in workflow `{name}` lists itself as a parent",
+                    task.name
+                )));
+            }
+        }
+
+        self.check_no_cycles(name)?;
+
+        for concurrency in &self.options.concurrency {
+            concurrency.validate().map_err(|reason| {
+                Error::InvalidDeclaration(format!("workflow `{name}`: {reason}"))
+            })?;
+        }
+        for task in &self.tasks {
+            for concurrency in &task.options.concurrency {
+                concurrency.validate().map_err(|reason| {
+                    Error::InvalidDeclaration(format!(
+                        "task `{}` in workflow `{name}`: {reason}",
+                        task.name
+                    ))
+                })?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Kahn-style topological pass over task parents; errors naming a task
+    /// on the cycle when the parent graph is not a DAG.
+    fn check_no_cycles(&self, name: &str) -> Result<()> {
+        let mut in_degree: HashMap<&str, usize> = self
+            .tasks
+            .iter()
+            .map(|task| (task.name.as_str(), task.parents.len()))
+            .collect();
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for task in &self.tasks {
+            for parent in &task.parents {
+                children
+                    .entry(parent.as_str())
+                    .or_default()
+                    .push(task.name.as_str());
+            }
+        }
+
+        let mut queue: VecDeque<&str> = in_degree
+            .iter()
+            .filter(|&(_, &degree)| degree == 0)
+            .map(|(&task, _)| task)
+            .collect();
+        let mut processed = 0usize;
+        while let Some(task) = queue.pop_front() {
+            processed += 1;
+            if let Some(kids) = children.get(task) {
+                for &kid in kids {
+                    if let Some(degree) = in_degree.get_mut(kid) {
+                        *degree -= 1;
+                        if *degree == 0 {
+                            queue.push_back(kid);
+                        }
+                    }
+                }
+            }
+        }
+
+        if processed < self.tasks.len() {
+            let cyclic = in_degree
+                .iter()
+                .find(|&(_, &degree)| degree > 0)
+                .map(|(&task, _)| task)
+                .unwrap_or_default();
+            return Err(Error::InvalidDeclaration(format!(
+                "workflow `{name}` has a cycle among task parents, involving task `{cyclic}`"
+            )));
+        }
         Ok(())
     }
 }
 
-#[allow(dead_code)] // Used by the worker (H5).
+/// Why a workflow or task name cannot be sent to the engine, if any: names
+/// must be non-empty, not just whitespace, and must not contain `:` (which
+/// would corrupt the `workflow:task` action id).
+fn invalid_name_reason(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        Some("names must not be empty or whitespace-only")
+    } else if name.contains(':') {
+        Some("names must not contain `:`")
+    } else {
+        None
+    }
+}
+
 fn task_opts(workflow_wire_name: &str, task: &TaskDef) -> v1::CreateTaskOpts {
     let options = &task.options;
     v1::CreateTaskOpts {
@@ -300,6 +404,7 @@ mod tests {
     use hatchet_proto::v1;
     use serde_json::json;
     use std::collections::HashMap;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn task(name: &str) -> crate::Task<serde_json::Value, serde_json::Value> {
@@ -582,20 +687,41 @@ mod tests {
     fn actions_pair_each_action_id_with_its_handler() {
         let fetch = task("Fetch");
         let build = task("build").parent(&fetch);
+        // Keep handles to the source tasks' handlers before the tasks are
+        // moved into the workflow, so we can prove the *pairing* below, not
+        // just that the right ids come out.
+        let fetch_handler = fetch.def.handler.clone();
+        let build_handler = build.def.handler.clone();
         let definition = Workflow::new("Pipeline")
             .task(fetch)
             .task(build)
             .definition();
 
-        let ids: Vec<String> = definition
-            .actions("dev_")
-            .unwrap()
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-
+        let actions = definition.actions("dev_").unwrap();
+        let ids: Vec<&str> = actions.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["dev_pipeline:fetch", "dev_pipeline:build"]);
         assert_eq!(definition.wire_name("dev_"), "dev_pipeline");
+
+        let fetch_action = actions
+            .iter()
+            .find(|(id, _)| id == "dev_pipeline:fetch")
+            .unwrap();
+        let build_action = actions
+            .iter()
+            .find(|(id, _)| id == "dev_pipeline:build")
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&fetch_action.1, &fetch_handler),
+            "dev_pipeline:fetch should be paired with fetch's own handler"
+        );
+        assert!(
+            Arc::ptr_eq(&build_action.1, &build_handler),
+            "dev_pipeline:build should be paired with build's own handler"
+        );
+        assert!(
+            !Arc::ptr_eq(&fetch_action.1, &build_handler),
+            "fetch's action must not be paired with build's handler"
+        );
     }
 
     #[test]
@@ -613,5 +739,141 @@ mod tests {
             definition.to_request(""),
             Err(Error::InvalidDeclaration(_))
         ));
+    }
+
+    #[test]
+    fn whitespace_only_names_are_invalid() {
+        let err = task("   ").definition().to_request("").unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+
+        let err = Workflow::new("pipeline")
+            .task(task("   "))
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("pipeline"), "{err}");
+    }
+
+    #[test]
+    fn a_colon_in_a_name_is_invalid() {
+        let err = Workflow::new("dev:pipeline")
+            .task(task("build"))
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("dev:pipeline"), "{err}");
+
+        let err = Workflow::new("pipeline")
+            .task(task("build:step"))
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("build:step"), "{err}");
+    }
+
+    #[test]
+    fn a_task_that_lists_itself_as_a_parent_is_invalid_inside_a_workflow() {
+        let a = task("s");
+        let err = Workflow::new("w")
+            .task(a.clone().parent(&a))
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains('s'), "{err}");
+    }
+
+    #[test]
+    fn a_standalone_task_that_lists_itself_as_a_parent_says_standalone_tasks_cannot_have_parents() {
+        let a = task("s");
+        let err = a
+            .clone()
+            .parent(&a)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("standalone task cannot have parents"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_cycle_among_task_parents_is_invalid_and_names_a_task_on_it() {
+        let a0 = task("a");
+        let b = task("b").parent(&a0);
+        let a = task("a").parent(&b);
+        let err = Workflow::new("w")
+            .task(a)
+            .task(b)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains('a') || message.contains('b'), "{message}");
+    }
+
+    #[test]
+    fn concurrency_max_runs_zero_is_invalid_at_workflow_level() {
+        let err = Workflow::new("pipeline")
+            .concurrency(Concurrency::expr("input.repo").max_runs(0))
+            .task(task("build"))
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("max_runs"), "{err}");
+    }
+
+    #[test]
+    fn concurrency_max_runs_zero_is_invalid_at_task_level() {
+        let bad_task = TaskBuilder::<serde_json::Value, serde_json::Value>::new("build")
+            .concurrency(Concurrency::expr("input.repo").max_runs(0))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let err = Workflow::new("pipeline")
+            .task(bad_task)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("max_runs"), "{err}");
+    }
+
+    #[test]
+    fn a_task_without_timeouts_maps_to_the_engine_defaults() {
+        let request = task("build").definition().to_request("").unwrap();
+        assert_eq!(request.tasks[0].timeout, "");
+        assert_eq!(request.tasks[0].schedule_timeout, None);
+    }
+
+    #[test]
+    fn task_level_concurrency_inside_a_workflow_stays_on_the_task() {
+        let concurrent_task = TaskBuilder::<serde_json::Value, serde_json::Value>::new("build")
+            .concurrency(Concurrency::expr("input.repo").max_runs(1))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let request = Workflow::new("pipeline")
+            .task(concurrent_task)
+            .definition()
+            .to_request("")
+            .unwrap();
+
+        assert_eq!(
+            request.tasks[0].concurrency,
+            [v1::Concurrency {
+                expression: "input.repo".to_string(),
+                max_runs: Some(1),
+                ..Default::default()
+            }]
+        );
+        assert!(
+            request.concurrency_arr.is_empty(),
+            "task-level concurrency must not leak into the workflow-level field"
+        );
     }
 }

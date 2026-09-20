@@ -67,10 +67,8 @@ impl WorkflowOptions {
 #[derive(Clone)]
 pub(crate) struct TaskDef {
     pub(crate) name: String,
-    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) options: TaskOptions,
     pub(crate) parents: Vec<String>,
-    #[allow(dead_code)] // Used by the worker (H5).
     pub(crate) handler: ErasedHandler,
 }
 
@@ -152,8 +150,9 @@ impl<I, O> TaskBuilder<I, O> {
         self
     }
 
-    /// Runs the task whenever one of these event keys is pushed. Standalone
-    /// registration only; inside a workflow, set triggers on the workflow.
+    /// Runs the task whenever one of these event keys is pushed. May be
+    /// called repeatedly; event keys accumulate. Standalone registration
+    /// only; inside a workflow, set triggers on the workflow.
     pub fn on_events(mut self, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.standalone
             .on_events
@@ -161,8 +160,8 @@ impl<I, O> TaskBuilder<I, O> {
         self
     }
 
-    /// Runs the task on a cron schedule. May be called repeatedly.
-    /// Standalone registration only.
+    /// Runs the task on a cron schedule. May be called repeatedly; cron
+    /// expressions accumulate. Standalone registration only.
     pub fn cron(mut self, expression: impl Into<String>) -> Self {
         self.standalone.on_crons.push(expression.into());
         self
@@ -247,6 +246,18 @@ impl<I, O> Task<I, O> {
 
     /// Makes this task run after `parent` within a workflow. Call once per
     /// parent. The parent must be added to the same workflow.
+    ///
+    /// `parent` is taken by reference, so parents must be attached *before*
+    /// the parent task is moved into the workflow (or cloned first):
+    ///
+    /// ```
+    /// # use hatchet_client::{TaskBuilder, Workflow};
+    /// let fetch = TaskBuilder::<(), u32>::new("fetch").handler(|_ctx, _input| async { Ok(1) });
+    /// let report = TaskBuilder::<(), ()>::new("report")
+    ///     .handler(|_ctx, _input| async { Ok(()) })
+    ///     .parent(&fetch);
+    /// let workflow = Workflow::new("pipeline").task(fetch).task(report);
+    /// ```
     pub fn parent<PI, PO>(mut self, parent: &Task<PI, PO>) -> Self {
         self.def.parents.push(parent.def.name.clone());
         self
