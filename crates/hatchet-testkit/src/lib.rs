@@ -35,6 +35,7 @@
 #![warn(missing_docs)]
 
 mod dispatcher;
+mod services;
 mod state;
 
 use std::any::Any;
@@ -45,8 +46,11 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hatchet_proto::root::AssignedAction;
 use hatchet_proto::root::dispatcher_server::DispatcherServer;
+use hatchet_proto::root::events_service_server::EventsServiceServer;
+use hatchet_proto::root::workflow_service_server::WorkflowServiceServer;
+use hatchet_proto::root::{AssignedAction, WorkflowRunEvent};
+use hatchet_proto::v1::admin_service_server::AdminServiceServer;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tonic::Status;
@@ -56,13 +60,28 @@ use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 
 use crate::dispatcher::MockDispatcher;
+use crate::services::{MockAdmin, MockEvents, MockWorkflows};
 use crate::state::State;
+
+/// The generated protos, so a test that scripts the engine needs no
+/// `hatchet-proto` dependency of its own.
+pub use hatchet_proto;
+/// tonic, for the [`Status`] and metadata types the engine takes and hands
+/// back.
+pub use hatchet_proto::tonic;
 
 /// The version a fresh engine reports from `GetVersion`.
 const DEFAULT_VERSION: &str = "v0.107.0";
 
 /// How long a `wait_for_*` call waits before it panics.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The status an RPC the mock does not answer replies with.
+pub(crate) fn unsupported<T>(rpc: &str) -> Result<T, Status> {
+    Err(Status::unimplemented(format!(
+        "{rpc} is not supported by MockEngine"
+    )))
+}
 
 /// One call the engine received.
 #[derive(Clone)]
@@ -72,9 +91,32 @@ pub struct Call {
     pub rpc: &'static str,
     /// The gRPC metadata (HTTP headers) the request arrived with.
     pub metadata: MetadataMap,
-    /// The request message, type-erased. Read it with
-    /// [`MockEngine::requests`].
+    /// The request message, type-erased. Read it with [`Call::message`].
     pub(crate) message: Arc<dyn Any + Send + Sync>,
+}
+
+impl Call {
+    /// This call's request message, if it is a `T`, and `None` otherwise.
+    ///
+    /// Use it to read a body and its metadata together, which
+    /// [`MockEngine::requests`] cannot do:
+    ///
+    /// ```
+    /// # use hatchet_proto::root::WorkerRegisterRequest;
+    /// # use hatchet_testkit::MockEngine;
+    /// # fn example(engine: &MockEngine) {
+    /// let call = &engine.calls_to("Register")[0];
+    /// let worker = call.message::<WorkerRegisterRequest>().unwrap().worker_name;
+    /// let token = call.metadata.get("authorization").unwrap();
+    /// # let _ = (worker, token);
+    /// # }
+    /// ```
+    ///
+    /// A call that opened a client-streaming RPC has no body of its own; the
+    /// messages that arrived on it are recorded as calls in their own right.
+    pub fn message<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
+        self.message.downcast_ref::<T>().cloned()
+    }
 }
 
 impl fmt::Debug for Call {
@@ -100,6 +142,7 @@ impl fmt::Debug for MockEngine {
         f.debug_struct("MockEngine")
             .field("addr", &self.addr)
             .field("listeners", &self.listener_count())
+            .field("run_subscribers", &self.run_subscriber_count())
             .field("calls", &self.state.calls().len())
             .finish_non_exhaustive()
     }
@@ -128,13 +171,30 @@ impl MockEngine {
         let dispatcher = DispatcherServer::new(MockDispatcher::new(Arc::clone(&state)))
             .accept_compressed(CompressionEncoding::Gzip)
             .send_compressed(CompressionEncoding::Gzip);
+        let admin = AdminServiceServer::new(MockAdmin::new(Arc::clone(&state)))
+            .accept_compressed(CompressionEncoding::Gzip)
+            .send_compressed(CompressionEncoding::Gzip);
+        let workflows = WorkflowServiceServer::new(MockWorkflows::new(Arc::clone(&state)))
+            .accept_compressed(CompressionEncoding::Gzip)
+            .send_compressed(CompressionEncoding::Gzip);
+        let events = EventsServiceServer::new(MockEvents::new(Arc::clone(&state)))
+            .accept_compressed(CompressionEncoding::Gzip)
+            .send_compressed(CompressionEncoding::Gzip);
         tokio::spawn(async move {
-            let _ = Server::builder()
+            let served = Server::builder()
                 .add_service(dispatcher)
+                .add_service(admin)
+                .add_service(workflows)
+                .add_service(events)
                 .serve_with_incoming_shutdown(TcpIncoming::from(listener), async {
                     let _ = shutdown_rx.await;
                 })
                 .await;
+            // A test whose engine died would otherwise only see its calls
+            // failing, with no hint as to why.
+            if let Err(error) = served {
+                eprintln!("the mock engine on {addr} stopped serving: {error}");
+            }
         });
 
         MockEngine {
@@ -203,12 +263,33 @@ impl MockEngine {
         self.state.fail_next(rpc, status);
     }
 
+    /// Sends `event` to every `SubscribeToWorkflowRuns` stream open right now.
+    ///
+    /// Nobody listening means nobody hears it: unlike
+    /// [`push_action`](MockEngine::push_action), a run event is not queued for
+    /// a later subscriber. A subscriber that is not reading, and whose buffer
+    /// has filled, loses the event rather than holding up the caller.
+    pub fn send_run_event(&self, event: WorkflowRunEvent) {
+        self.state.send_run_event(event);
+    }
+
+    /// Ends every `SubscribeToWorkflowRuns` stream open right now with
+    /// end-of-stream.
+    pub fn disconnect_run_subscribers(&self) {
+        self.state.disconnect_run_subscribers();
+    }
+
     /// Every call the engine received, in arrival order.
     pub fn calls(&self) -> Vec<Call> {
         self.state.calls()
     }
 
     /// The calls to one RPC, in arrival order.
+    ///
+    /// An RPC goes by its method name, which two services can share: the v0
+    /// `WorkflowService/PutWorkflow` is recorded as
+    /// `"WorkflowService.PutWorkflow"` so that `"PutWorkflow"` means the
+    /// `v1.AdminService` call the SDK actually makes.
     pub fn calls_to(&self, rpc: &str) -> Vec<Call> {
         self.state
             .calls()
@@ -219,17 +300,37 @@ impl MockEngine {
 
     /// Every request message of type `T` the engine received, in arrival
     /// order.
+    ///
+    /// Two RPCs can take the same message type — `Listen` and `ListenV2` both
+    /// take a `WorkerListenRequest` — and this cannot tell them apart;
+    /// [`requests_to`](MockEngine::requests_to) can.
     pub fn requests<T: Clone + Send + Sync + 'static>(&self) -> Vec<T> {
         self.state
             .calls()
             .iter()
-            .filter_map(|call| call.message.downcast_ref::<T>().cloned())
+            .filter_map(Call::message)
+            .collect()
+    }
+
+    /// Every request message of type `T` that arrived on `rpc`, in arrival
+    /// order.
+    pub fn requests_to<T: Clone + Send + Sync + 'static>(&self, rpc: &str) -> Vec<T> {
+        self.state
+            .calls()
+            .iter()
+            .filter(|call| call.rpc == rpc)
+            .filter_map(Call::message)
             .collect()
     }
 
     /// How many `ListenV2` streams are open right now.
     pub fn listener_count(&self) -> usize {
         self.state.listener_count()
+    }
+
+    /// How many `SubscribeToWorkflowRuns` streams are open right now.
+    pub fn run_subscriber_count(&self) -> usize {
+        self.state.run_subscriber_count()
     }
 
     /// Waits until `rpc` has been called `count` times, then returns those
@@ -255,6 +356,19 @@ impl MockEngine {
         self.wait_until(&format!("{count} open ListenV2 stream(s)"), |engine| {
             engine.listener_count() == count
         })
+        .await;
+    }
+
+    /// Waits until exactly `count` `SubscribeToWorkflowRuns` streams are open.
+    ///
+    /// # Panics
+    ///
+    /// If that has not happened within five seconds.
+    pub async fn wait_for_run_subscribers(&self, count: usize) {
+        self.wait_until(
+            &format!("{count} open SubscribeToWorkflowRuns stream(s)"),
+            |engine| engine.run_subscriber_count() == count,
+        )
         .await;
     }
 
@@ -290,6 +404,7 @@ impl Drop for MockEngine {
     fn drop(&mut self) {
         // Open streams would hold up the graceful shutdown below.
         self.disconnect_listeners();
+        self.disconnect_run_subscribers();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }

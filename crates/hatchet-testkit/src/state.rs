@@ -1,16 +1,21 @@
 //! The state every mock service shares: the call log, injected failures, the
-//! action queue that feeds `ListenV2`, and the disconnect signal.
+//! action queue that feeds `ListenV2`, the disconnect signal, and the open
+//! run-event subscriptions.
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
 
-use hatchet_proto::root::AssignedAction;
+use hatchet_proto::root::{AssignedAction, SubscribeToWorkflowRunsRequest, WorkflowRunEvent};
 use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, mpsc, watch};
+use tokio_stream::Stream;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataMap;
-use tonic::{Request, Status};
+use tonic::{Request, Status, Streaming};
 
 use crate::Call;
 
@@ -18,8 +23,16 @@ use crate::Call;
 ///
 /// One: the queue, not this buffer, is where a pushed action waits, so
 /// [`MockEngine::disconnect_listeners`](crate::MockEngine::disconnect_listeners)
-/// loses as little as possible.
+/// loses as little as possible. The channel holds one slot more, reserved for
+/// the status a disconnect ends the stream with.
 const LISTEN_BUFFER: usize = 1;
+
+/// How many run events the mock holds for a subscriber that is not reading.
+///
+/// [`MockEngine::send_run_event`](crate::MockEngine::send_run_event) is not
+/// async, so it cannot wait for room; a test that sends more than this to a
+/// subscriber it never reads loses the rest.
+const RUN_EVENT_BUFFER: usize = 32;
 
 /// A disconnect generation and the status to end the current listeners with.
 ///
@@ -40,6 +53,11 @@ pub(crate) struct State {
     actions_available: Notify,
     disconnect: watch::Sender<DisconnectSignal>,
     listeners: AtomicUsize,
+    /// The `SubscribeToWorkflowRuns` streams open right now, by subscription
+    /// number, so a departing subscriber removes its own entry and never one
+    /// that opened after it.
+    run_subscribers: Mutex<HashMap<u64, mpsc::Sender<Result<WorkflowRunEvent, Status>>>>,
+    run_subscriptions: AtomicU64,
 }
 
 impl State {
@@ -55,6 +73,8 @@ impl State {
             actions_available: Notify::new(),
             disconnect: watch::Sender::new((0, None)),
             listeners: AtomicUsize::new(0),
+            run_subscribers: Mutex::new(HashMap::new()),
+            run_subscriptions: AtomicU64::new(0),
         }
     }
 
@@ -89,10 +109,6 @@ impl State {
     /// Records one message that arrived on a client-streaming RPC opened with
     /// [`State::enter_stream`], so it shows up in
     /// [`MockEngine::requests`](crate::MockEngine::requests).
-    #[expect(
-        dead_code,
-        reason = "the SubscribeToWorkflowRuns request stream is read by a later milestone task"
-    )]
     pub(crate) fn record_message<T: Clone + Send + Sync + 'static>(
         &self,
         rpc: &'static str,
@@ -180,6 +196,7 @@ impl State {
             signal.0 += 1;
             signal.1 = status;
         });
+        self.changed.notify_waiters();
     }
 
     /// How many `ListenV2` streams are open right now.
@@ -198,7 +215,9 @@ impl State {
     pub(crate) fn open_listener(
         self: &Arc<Self>,
     ) -> mpsc::Receiver<Result<AssignedAction, Status>> {
-        let (tx, rx) = mpsc::channel(LISTEN_BUFFER);
+        // One slot more than the buffer: the extra one is reserved below for
+        // the status a disconnect ends this stream with.
+        let (tx, rx) = mpsc::channel(LISTEN_BUFFER + 1);
         // Subscribing here, before the task starts, pins the generation to the
         // moment the client asked: an earlier disconnect cannot end this
         // stream, and a later one cannot be missed.
@@ -217,13 +236,18 @@ impl State {
         opened_at: u64,
     ) {
         let _open = ListenerGuard::new(Arc::clone(&self));
+        // Reserved while the channel is still empty, so ending this stream
+        // never has to wait for room. A client can be connected without
+        // reading, and then nothing would ever free a slot: the disconnect
+        // would hang, and with it this task and the listener count.
+        let ending = tx.reserve().await.ok();
 
         loop {
             // A disconnect outranks anything queued: an action taken out now
             // would be sent to a stream that is already ending, and lost.
             if let Some(status) = self.disconnect_since(opened_at) {
-                if let Some(status) = status {
-                    let _ = tx.send(Err(status)).await;
+                if let (Some(status), Some(ending)) = (status, ending) {
+                    ending.send(Err(status));
                 }
                 return;
             }
@@ -268,6 +292,103 @@ impl State {
         let signal = self.disconnect.borrow();
         (signal.0 != opened_at).then(|| signal.1.clone())
     }
+
+    /// Opens a `SubscribeToWorkflowRuns` subscription: registers it, spawns
+    /// the task that records the ids the client asks about, and returns the
+    /// stream of run events to answer with.
+    pub(crate) fn open_run_subscription(
+        self: &Arc<Self>,
+        requests: Streaming<SubscribeToWorkflowRunsRequest>,
+    ) -> RunEventStream {
+        let (tx, rx) = mpsc::channel(RUN_EVENT_BUFFER);
+        let id = self.run_subscriptions.fetch_add(1, Ordering::SeqCst);
+        lock(&self.run_subscribers).insert(id, tx);
+        self.changed.notify_waiters();
+        tokio::spawn(Arc::clone(self).record_run_requests(requests));
+        RunEventStream {
+            events: ReceiverStream::new(rx),
+            _subscribed: RunSubscriberGuard {
+                state: Arc::clone(self),
+                id,
+            },
+        }
+    }
+
+    /// Records every request one subscriber sends, until it half-closes the
+    /// request stream or goes away.
+    ///
+    /// The subscription itself outlives this: a client that has said all it
+    /// wants to say still waits for run events.
+    async fn record_run_requests(
+        self: Arc<Self>,
+        mut requests: Streaming<SubscribeToWorkflowRunsRequest>,
+    ) {
+        while let Ok(Some(request)) = requests.message().await {
+            self.record_message("SubscribeToWorkflowRuns", request);
+        }
+    }
+
+    /// Sends `event` to every subscriber open right now.
+    pub(crate) fn send_run_event(&self, event: WorkflowRunEvent) {
+        let subscribers: Vec<_> = lock(&self.run_subscribers).values().cloned().collect();
+        for subscriber in subscribers {
+            // Never waits: a subscriber that is not reading loses the event
+            // rather than blocking the test that sent it.
+            let _ = subscriber.try_send(Ok(event.clone()));
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Ends every subscription open right now with end-of-stream.
+    pub(crate) fn disconnect_run_subscribers(&self) {
+        // Taken out of the lock before the senders are dropped, so nothing
+        // this wakes can run while the map is locked.
+        let subscribers = std::mem::take(&mut *lock(&self.run_subscribers));
+        drop(subscribers);
+        self.changed.notify_waiters();
+    }
+
+    /// How many subscriptions are open right now.
+    pub(crate) fn run_subscriber_count(&self) -> usize {
+        lock(&self.run_subscribers).len()
+    }
+
+    /// Forgets subscription `id`, which has ended.
+    fn remove_run_subscriber(&self, id: u64) {
+        let subscriber = lock(&self.run_subscribers).remove(&id);
+        drop(subscriber);
+        self.changed.notify_waiters();
+    }
+}
+
+/// The run events one `SubscribeToWorkflowRuns` call is answered with.
+///
+/// tonic drops this stream when the RPC ends — including when the client goes
+/// away — and the subscription is forgotten with it, so the subscriber count
+/// follows the clients that are really there.
+pub(crate) struct RunEventStream {
+    events: ReceiverStream<Result<WorkflowRunEvent, Status>>,
+    _subscribed: RunSubscriberGuard,
+}
+
+impl Stream for RunEventStream {
+    type Item = Result<WorkflowRunEvent, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.events).poll_next(cx)
+    }
+}
+
+/// Keeps one run subscription registered for as long as its stream lives.
+struct RunSubscriberGuard {
+    state: Arc<State>,
+    id: u64,
+}
+
+impl Drop for RunSubscriberGuard {
+    fn drop(&mut self) {
+        self.state.remove_run_subscriber(self.id);
+    }
 }
 
 /// Counts one open `ListenV2` stream for as long as it is alive.
@@ -294,4 +415,63 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tonic::Code;
+
+    use super::*;
+
+    /// Waits for `condition` by handing the runtime back to the tasks that
+    /// could make it true. The conditions below are ones the engine does not
+    /// notify on, so this yields rather than waiting to be told.
+    ///
+    /// # Panics
+    ///
+    /// If `condition` does not hold within five seconds.
+    async fn until(what: &str, condition: impl Fn() -> bool) {
+        let wait = async {
+            while !condition() {
+                tokio::task::yield_now().await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .is_err()
+        {
+            panic!("timed out waiting for {what}");
+        }
+    }
+
+    /// A client can be connected without reading, and then nothing frees a
+    /// slot in its stream's buffer. Waiting for one would leave the stream —
+    /// and the listener count with it — hanging for as long as that client
+    /// stayed away.
+    #[tokio::test]
+    async fn a_stream_whose_buffer_is_full_is_still_disconnected() {
+        let state = Arc::new(State::new("v0.107.0"));
+        state.push_action(AssignedAction::default());
+        state.push_action(AssignedAction::default());
+        let mut stream = state.open_listener();
+        until("the stream's buffer to fill up", || {
+            stream.len() == LISTEN_BUFFER
+        })
+        .await;
+
+        state.disconnect_listeners(Some(Status::unauthenticated("token revoked")));
+
+        until("the listener to end", || state.listener_count() == 0).await;
+        // What was already buffered arrives first, and the status after it.
+        assert!(stream.recv().await.expect("the buffered action").is_ok());
+        let status = stream
+            .recv()
+            .await
+            .expect("the disconnect status")
+            .expect_err("a disconnect with a status is an error");
+        assert_eq!(status.code(), Code::Unauthenticated);
+        assert!(stream.recv().await.is_none(), "and then the stream ends");
+    }
 }

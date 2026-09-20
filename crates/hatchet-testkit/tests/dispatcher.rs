@@ -242,6 +242,70 @@ async fn step_action_events_are_recorded_in_order() {
 }
 
 #[tokio::test]
+async fn requests_can_be_read_back_per_rpc_and_per_call() {
+    let engine = MockEngine::start().await;
+    let mut client = connect(&engine).await;
+    let listen = |worker: &str| WorkerListenRequest {
+        worker_id: worker.to_string(),
+    };
+
+    let _ = client.listen(listen("v1-worker")).await;
+    let _ = client.listen_v2(listen("v2-worker")).await;
+
+    // Both RPCs carry a WorkerListenRequest, so an untyped lookup cannot tell
+    // them apart but an RPC-scoped one can.
+    assert_eq!(engine.requests::<WorkerListenRequest>().len(), 2);
+    let v2 = engine.requests_to::<WorkerListenRequest>("ListenV2");
+    assert_eq!(v2.len(), 1);
+    assert_eq!(v2[0].worker_id, "v2-worker");
+    assert_eq!(
+        engine.requests_to::<WorkerListenRequest>("Listen")[0].worker_id,
+        "v1-worker"
+    );
+    assert!(
+        engine
+            .requests_to::<HeartbeatRequest>("ListenV2")
+            .is_empty(),
+        "a request of another type never matches"
+    );
+
+    // A single call answers for its own body, alongside its metadata.
+    let call = &engine.calls_to("ListenV2")[0];
+    assert_eq!(
+        call.message::<WorkerListenRequest>().unwrap().worker_id,
+        "v2-worker"
+    );
+    assert!(call.message::<HeartbeatRequest>().is_none());
+}
+
+#[tokio::test]
+async fn the_proto_types_are_reachable_through_the_testkit() {
+    // Consumers need AssignedAction, Status and friends to script the engine;
+    // re-exporting them means they need no direct hatchet-proto dependency.
+    let engine = MockEngine::start().await;
+    let action = hatchet_testkit::hatchet_proto::root::AssignedAction {
+        task_run_external_id: "re-exported".to_string(),
+        ..Default::default()
+    };
+
+    engine.push_action(action);
+    engine.fail_next(
+        "Heartbeat",
+        hatchet_testkit::tonic::Status::unavailable("restarting"),
+    );
+
+    let mut client = connect(&engine).await;
+    assert_eq!(
+        client
+            .heartbeat(HeartbeatRequest::default())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+}
+
+#[tokio::test]
 async fn unsupported_rpcs_are_recorded_and_answer_unimplemented() {
     let engine = MockEngine::start().await;
     let mut client = connect(&engine).await;

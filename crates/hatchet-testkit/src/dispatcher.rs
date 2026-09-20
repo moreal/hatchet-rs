@@ -17,19 +17,12 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::MockEngine;
 use crate::state::State;
+use crate::{MockEngine, unsupported};
 
 /// Every streaming response the mock sends is boxed, so all of the trait's
 /// stream types are one type.
 pub(crate) type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
-
-/// The status an RPC the mock does not answer replies with.
-pub(crate) fn unsupported<T>(rpc: &str) -> Result<T, Status> {
-    Err(Status::unimplemented(format!(
-        "{rpc} is not supported by MockEngine"
-    )))
-}
 
 /// The `Dispatcher` half of the mock engine.
 pub(crate) struct MockDispatcher {
@@ -100,7 +93,8 @@ impl Dispatcher for MockDispatcher {
     ) -> Result<Response<Self::SubscribeToWorkflowRunsStream>, Status> {
         self.state
             .enter_stream("SubscribeToWorkflowRuns", request.metadata())?;
-        unsupported("SubscribeToWorkflowRuns")
+        let events = self.state.open_run_subscription(request.into_inner());
+        Ok(Response::new(Box::pin(events)))
     }
 
     async fn send_step_action_event(
