@@ -154,13 +154,17 @@ impl WorkflowDef {
     }
 
     /// Every action this declaration serves, with its handler.
+    ///
+    /// Fails exactly when [`to_request`](Self::to_request) fails.
     #[allow(dead_code)] // Used by the worker (H5).
-    pub(crate) fn actions(&self, namespace: &str) -> Vec<(String, ErasedHandler)> {
+    pub(crate) fn actions(&self, namespace: &str) -> Result<Vec<(String, ErasedHandler)>> {
+        self.validate()?;
         let workflow = self.wire_name(namespace);
-        self.tasks
+        Ok(self
+            .tasks
             .iter()
             .map(|task| (action_id(&workflow, &task.name), task.handler.clone()))
-            .collect()
+            .collect())
     }
 
     /// Validates the declaration and maps it to the registration request.
@@ -585,11 +589,29 @@ mod tests {
 
         let ids: Vec<String> = definition
             .actions("dev_")
+            .unwrap()
             .into_iter()
             .map(|(id, _)| id)
             .collect();
 
         assert_eq!(ids, ["dev_pipeline:fetch", "dev_pipeline:build"]);
         assert_eq!(definition.wire_name("dev_"), "dev_pipeline");
+    }
+
+    #[test]
+    fn actions_reject_what_to_request_rejects() {
+        let definition = Workflow::new("pipeline")
+            .task(task("build"))
+            .task(task("build"))
+            .definition();
+
+        assert!(
+            matches!(definition.actions(""), Err(Error::InvalidDeclaration(_))),
+            "actions should reject what to_request rejects"
+        );
+        assert!(matches!(
+            definition.to_request(""),
+            Err(Error::InvalidDeclaration(_))
+        ));
     }
 }
