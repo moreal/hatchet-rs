@@ -187,12 +187,53 @@ async fn run_subscribers_can_be_disconnected_and_resubscribe() {
     engine.wait_for_run_subscribers(0).await;
 
     let (_tx2, rx2) = tokio::sync::mpsc::channel::<SubscribeToWorkflowRunsRequest>(8);
-    dispatcher
+    let _events2 = dispatcher
         .subscribe_to_workflow_runs(ReceiverStream::new(rx2))
         .await
         .unwrap();
     engine.wait_for_run_subscribers(1).await;
     assert_eq!(engine.calls_to("SubscribeToWorkflowRuns").len(), 2);
+}
+
+#[tokio::test]
+async fn a_run_subscriber_that_goes_away_is_forgotten() {
+    let engine = MockEngine::start().await;
+    let mut dispatcher = DispatcherClient::connect(uri(&engine)).await.unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel::<SubscribeToWorkflowRunsRequest>(8);
+    let events = dispatcher
+        .subscribe_to_workflow_runs(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    engine.wait_for_run_subscribers(1).await;
+
+    drop(events);
+    drop(tx);
+    engine.wait_for_run_subscribers(0).await;
+}
+
+#[tokio::test]
+async fn the_v0_and_v1_put_workflow_are_told_apart() {
+    let engine = MockEngine::start().await;
+    let mut workflow_v0 = WorkflowServiceClient::connect(uri(&engine)).await.unwrap();
+    let mut admin_v1 = AdminServiceClient::connect(uri(&engine)).await.unwrap();
+
+    let v0_error = workflow_v0
+        .put_workflow(hatchet_proto::root::PutWorkflowRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(v0_error.code(), Code::Unimplemented);
+
+    admin_v1
+        .put_workflow(v1::CreateWorkflowVersionRequest {
+            name: "dev_agent-run".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(engine.calls_to("WorkflowService.PutWorkflow").len(), 1);
+    assert_eq!(engine.calls_to("PutWorkflow").len(), 1);
 }
 
 #[tokio::test]

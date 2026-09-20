@@ -306,11 +306,11 @@ impl State {
         self.changed.notify_waiters();
         tokio::spawn(Arc::clone(self).record_run_requests(requests));
         RunEventStream {
-            events: ReceiverStream::new(rx),
             _subscribed: RunSubscriberGuard {
                 state: Arc::clone(self),
                 id,
             },
+            events: ReceiverStream::new(rx),
         }
     }
 
@@ -367,8 +367,12 @@ impl State {
 /// away — and the subscription is forgotten with it, so the subscriber count
 /// follows the clients that are really there.
 pub(crate) struct RunEventStream {
-    events: ReceiverStream<Result<WorkflowRunEvent, Status>>,
+    // Declared before `events`: fields drop in declaration order, and the
+    // guard's unregister must run before the receiver is dropped, so a
+    // departing subscriber is never observed as still registered in the
+    // moment between the two.
     _subscribed: RunSubscriberGuard,
+    events: ReceiverStream<Result<WorkflowRunEvent, Status>>,
 }
 
 impl Stream for RunEventStream {
