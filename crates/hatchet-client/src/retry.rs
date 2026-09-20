@@ -16,17 +16,11 @@ pub(crate) const UNARY_MAX_ATTEMPTS: u32 = 5;
 pub(crate) const UNARY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A stream that keeps ending with unclassified errors is given up on after
 /// this many consecutive failures.
-// Used by the worker's listen loop (H5).
-#[allow(dead_code)]
 pub(crate) const STREAM_MAX_CONSECUTIVE_OTHER_FAILURES: u32 = 10;
 
 const UNARY_BASE: Duration = Duration::from_secs(5);
 const UNARY_MAX: Duration = Duration::from_secs(80);
-// Used by the worker's listen loop (H5).
-#[allow(dead_code)]
 const STREAM_BASE: Duration = Duration::from_secs(1);
-// Used by the worker's listen loop (H5).
-#[allow(dead_code)]
 const STREAM_MAX: Duration = Duration::from_secs(30);
 
 /// Upper bound of the delay before unary retry number `retry` (0-based).
@@ -35,8 +29,6 @@ pub(crate) fn unary_backoff_cap(retry: u32) -> Duration {
 }
 
 /// Upper bound of the delay before stream reconnect number `attempt` (0-based).
-// Used by the worker's listen loop (H5).
-#[allow(dead_code)]
 pub(crate) fn stream_backoff_cap(attempt: u32) -> Duration {
     exponential_cap(STREAM_BASE, STREAM_MAX, attempt)
 }
@@ -60,8 +52,6 @@ pub(crate) fn is_unary_retryable(code: Code) -> bool {
 }
 
 /// What to do after a server stream ends.
-// Used by the worker's listen loop (H5).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamErrorClass {
     /// Reconnect, indefinitely.
@@ -76,8 +66,6 @@ pub(crate) enum StreamErrorClass {
 }
 
 /// Classifies how a stream ended; `None` means the server closed it cleanly.
-// Used by the worker's listen loop (H5).
-#[allow(dead_code)]
 pub(crate) fn classify_stream_end(status: Option<&Status>) -> StreamErrorClass {
     let Some(status) = status else {
         return StreamErrorClass::Transient;

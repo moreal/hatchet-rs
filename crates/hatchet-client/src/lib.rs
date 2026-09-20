@@ -21,6 +21,7 @@ mod retry;
 mod task_error;
 mod transport;
 mod version;
+mod worker;
 
 pub use client::Client;
 pub use config::{ClientBuilder, ClientConfig, TlsStrategy};
