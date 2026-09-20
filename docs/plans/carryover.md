@@ -2,10 +2,6 @@
 
 각 단계의 최종 리뷰에서 나온, 이후 단계에서 처리할 항목. 해당 단계 계획을 쓸 때 반영하고 지운다.
 
-## H4에서
-- testkit 자체 테스트에 `Client::check_engine_version`을 포함한다: 목 서버 버전 `v0.79.9` → `Error::UnsupportedEngine`, `v0.107.0` → 성공, 요청에 `authorization: Bearer <token>` 메타데이터가 실림. (H2에서는 서버가 없어 RPC 경로를 검증하지 못했다.)
-- 같은 테스트에서 gzip 협상도 확인한다: 요청 헤더 `grpc-encoding: gzip`, `grpc-accept-encoding`에 gzip 포함 (설계 §5.2, H2에서 미검증).
-
 ## H5에서
 - 수신 루프는 `retry::StreamErrorClass`의 네 분류를 모두 처리한다: `Transient`(무한 재연결), `Fatal`(오류 반환), `Other`(연속 10회 후 오류), `StopClean`(`Cancelled` — 오류 없이 종료). `retry`의 항목별 `#[allow(dead_code)]`를 제거한다.
 - 워커 시작 순서의 첫 단계로 `Client::check_engine_version`을 호출한다.

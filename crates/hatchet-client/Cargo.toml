@@ -19,4 +19,5 @@ tonic = { workspace = true, features = ["channel", "codegen", "gzip", "tls-ring"
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
+hatchet-testkit = { path = "../hatchet-testkit" }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }

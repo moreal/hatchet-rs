@@ -318,6 +318,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "hatchet-proto",
+ "hatchet-testkit",
  "rand",
  "serde",
  "serde_json",
