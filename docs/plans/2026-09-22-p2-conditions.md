@@ -952,70 +952,191 @@ P2 절을 공식 체크아웃과 대조해 고친 것. **아래가 이 계획의
 
 엔진: `ghcr.io/hatchet-dev/hatchet/hatchet-lite:v0.107.0` / `:v0.80.0`. 아래는 **관찰**이다 — 해석은 결론 줄에만 적는다.
 
+**두 버전에서 돌린 모든 프로브의 관찰이 같았다**(등록 21개 + 동작 12개).
+아래 표의 "동일"은 v0.107.0 칸과 글자 그대로 같다는 뜻이다(두 로그를 각각
+확인했다). 마지막에 원인을 좁히려고 더한 E8·E9만 v0.107.0에서만 돌렸고, 그
+칸에 그렇게 적었다.
+
+스파이크 파일은 `crates/hatchet-integration-tests/tests/engine/spike_p2.rs`였고
+이 절을 채운 뒤 지웠다. 원문 로그는 세션 스크래치패드의 `spike-{107,80}*.log`.
+
 ### Probe A — `PutWorkflow` 수용 여부
 
 | 프로브 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| control | _(채운다)_ | _(채운다)_ |
-| sleep-secs (`"5s"`) | | |
-| sleep-millis (`"5000ms"`) | | |
-| sleep-minutes (`"1m"`) | | |
-| event-queue | | |
-| event-cancel | | |
-| event-expression | | |
-| event-since-no-scope | | |
-| parent-skip | | |
-| parent-not-a-parent | | |
-| or-group-not-a-uuid | | |
-| or-group-empty (`or_group_id: ""`) | | |
-| on-failure-with-conditions | | |
+| control | `ACCEPTED` | `ACCEPTED` |
+| sleep-secs (`"5s"`) | `ACCEPTED` | `ACCEPTED` |
+| sleep-millis (`"5000ms"`) | `ACCEPTED` | `ACCEPTED` |
+| sleep-minutes (`"1m"`) | `ACCEPTED` | `ACCEPTED` |
+| sleep-skip (SKIP) | `ACCEPTED` | `ACCEPTED` |
+| sleep-cancel (CANCEL) | `ACCEPTED` | `ACCEPTED` |
+| event-queue | `ACCEPTED` | `ACCEPTED` |
+| event-skip | `ACCEPTED` | `ACCEPTED` |
+| event-cancel | `ACCEPTED` | `ACCEPTED` |
+| event-expression (`input.n > 1`) | `ACCEPTED` | `ACCEPTED` |
+| event-bad-expression (`this is not cel ((`) | `ACCEPTED` | `ACCEPTED` |
+| event-since-no-scope | `ACCEPTED` | `ACCEPTED` |
+| event-scope (`"acme"`) | `ACCEPTED` | `ACCEPTED` |
+| parent-queue | `ACCEPTED` | `ACCEPTED` |
+| parent-skip | `ACCEPTED` | `ACCEPTED` |
+| parent-cancel | `ACCEPTED` | `ACCEPTED` |
+| parent-not-a-parent | `ACCEPTED` | `ACCEPTED` |
+| parent-unknown-task (`"nosuchtask"`) | `ACCEPTED` | `ACCEPTED` |
+| or-group-not-a-uuid (`"not-a-uuid"`) | **`REJECTED Internal: An internal error occurred.`** | **`REJECTED Internal: An internal error occurred.`** |
+| or-group-empty (`or_group_id: ""`) | `ACCEPTED` | `ACCEPTED` |
+| on-failure-with-conditions | `ACCEPTED` | `ACCEPTED` |
+
+CEL 식은 **등록 시점에 전혀 검증되지 않는다** — 문법이 깨진 `this is not cel ((`도
+통과한다.
 
 ### Probe B — `wait_for`의 실제 동작과 페이로드
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| sleep(5s) 작업이 시작하기까지 | | |
-| 이벤트로 풀린 작업이 시작하기까지(push 이후) | | |
-| 이벤트로 풀린 작업의 `action_payload` **원문** | | |
-| → 이벤트 페이로드가 있는 위치·키 | | |
+| sleep(`"5s"`) 작업이 시작하기까지 | `5.596427625s` | `5.695541625s` |
+| 이벤트로 풀린 작업이 시작하기까지(push 이후) | 약 57ms(5.596s → 5.653s) | 약 47ms(5.695s → 5.742s) |
+| 이벤트로 풀린 작업의 `action_payload` **원문** | `{"input":{},"triggered_by":"manual","parents":{"slept":{"n":1},"start":{"n":7}},"triggers":{"filter_payload":null},"user_data":null,"overrides":null}` | 동일(문자열 전체가 같다) |
+| → 이벤트 페이로드가 있는 위치·키 | **어디에도 없다.** push한 `{"ticket":"abc","n":9}`가 `input`(`{}`)·`parents`·`triggers` 어디에도 없다. `triggers`는 조건 없는 평범한 실행과 똑같이 `{"filter_payload":null}` 하나뿐이다. | 동일 |
+
+부수 관찰: `parents`에는 **선언하지 않은 형제의 출력도 들어온다**(`released`는 부모를
+선언하지 않았는데 `slept`·`start`가 보이고, Probe C의 `kept`는 부모가 `start`뿐인데
+`maybe`·`child`도 보인다).
 
 ### Probe C — 건너뜀
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 건너뛴 부모의 `parents["maybe"]` 값 | | |
-| 건너뛴 작업의 자식이 실행되는가 | | |
-| 그 자식의 자식도 실행되는가 | | |
-| 실행 결과(`handle.result()`)의 모양 | | |
-| 건너뛴 작업의 `StepRunResult`(`output`/`error`) | | |
-| 건너뛴 **잎**이 `on_success`를 풀어 주는가 | | |
+| 건너뛴 부모의 `parents["maybe"]` 값 | `{"skipped":true}` (다른 키 없음) | 동일 |
+| 건너뛴 작업의 자식(`child`)이 실행되는가 | **아니다 — 자식도 건너뛴다**(45초 동안 도착 없음) | 동일 |
+| 그 자식의 자식(`after`)도 실행되는가 | **아니다 — 건너뜀이 후손 전체로 전파된다** | 동일 |
+| 조건이 거짓인 형제(`kept`, `output.n > 100`) | **정상 실행**(`{"n":1}`) — 부모 조건 CEL이 실제로 평가된다는 대조군 | 동일 |
+| 실행 결과(`handle.result()`)의 모양 | `Ok(Ok(WorkflowResult { .. }))` — **런은 성공한다** | 동일 |
+| 건너뛴 작업의 `StepRunResult` | `error: None`, `output: Some("{\"skipped\":true}")` | 동일 |
+| 건너뛴 **잎**이 `on_success`를 풀어 주는가 (Probe F) | **아니다.** 잎 `maybe`에 부모로 붙은 훅 `announce`는 실행되지 않고 그 자신이 `error: None, output: Some("{\"skipped\":true}")`로 기록된다. 런은 `Ok(Ok(..))` | 동일 |
+
+실제로 도착한 유일한 관찰(`kept`)의 페이로드 원문:
+
+```
+{"input":{},"triggered_by":"manual","parents":{"child":{"skipped":true},"maybe":{"skipped":true},"start":{"n":7}},"triggers":{"filter_payload":null},"user_data":null,"overrides":null}
+```
 
 ### Probe D — or-group
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| A만 push 뒤 같은 그룹 작업(`either`) | | |
-| 그 뒤 10초 동안 다른 그룹 작업(`both`) | | |
-| C까지 push한 뒤 `both` | | |
+| A만 push 뒤 같은 그룹 작업(`either`) | `Ok(Some("either"))` — 풀린다 | 동일 |
+| 그 뒤 10초 동안 다른 그룹 작업(`both`) | `Err(Elapsed(()))` — 조용하다 | 동일 |
+| C까지 push한 뒤 `both` | `Ok(Some("both"))` — 풀린다 | 동일 |
 
-### Probe E — `cancel_if`
+같은 시간 창에서 `either`가 이미 발동한 것이 부정 증명의 대조군이다.
+
+### Probe E — `cancel_if`·`skip_if`가 **큐잉을 막는다** (계획이 예상하지 못한 것)
+
+원래 Probe E가 "작업이 아예 시작하지 않는다"로 나와, 원인을 좁히려고 프로브를
+E2~E7까지 늘렸다. **모든 프로브에서 두 버전의 관찰이 같았다.**
+
+| 프로브 | 작업 모양 | 관찰(v0.107.0 = v0.80.0) |
+|---|---|---|
+| E | 부모 없음 + CANCEL(이벤트) | `started: Err(Elapsed)`(45초). push 뒤에도 `reaction: Err(Elapsed)`, `run result: Err(Elapsed)` — **런이 끝나지 않는다** |
+| E2 | 부모 없음 + QUEUE(sleep `"1s"`) + CANCEL(이벤트) | 같다 — QUEUE 조건을 더해도 시작하지 않는다 |
+| E3 | 부모 없음 + SKIP(이벤트, push 안 함); 대조군 `plain`은 조건 없음 | `fired: ["plain", "<none: Err(Elapsed)>"]`, `run result: Err(Elapsed)` |
+| E4 | **부모 있음** + CANCEL(이벤트) | `started: Err(Elapsed)`(30초) — 부모가 끝나도 시작하지 않는다. `stop`을 push하자 **한 번도 실행되지 않은 채 취소**되고 런이 끝난다: `Ok(Err(RunFailed { errors: [TaskFailure { task_name: "slow", message: "" }] }))` |
+| E5 | **부모 있음** + SKIP(이벤트, push 안 함); 대조군 `sibling` | `fired: ["sibling", "<none: Err(Elapsed)>"]`, `run result: Err(Elapsed)` |
+| E6 | **부모 있음 + QUEUE(sleep `"5s"`) + SKIP(이벤트, push 안 함)** — 공식 Go 예제와 같은 모양(`sdks/go/examples/conditions/main.go:54-61`) | **정상 동작한다.** v0.107.0 `fired: [("sibling", 2.095s), ("paired", 9.511s)]`, v0.80.0 `[("sibling", 12.752s), ("paired", 17.356s)]` — 둘 다 형제보다 약 4.6초 뒤(=sleep 5초 뒤). `run result: Ok(Ok(..))`, `paired`의 출력은 `{"n":1}` |
+| E7 | 부모 있음 + QUEUE(sleep `"5s"`) + CANCEL(이벤트, push 안 함) | **정상 동작한다.** v0.107.0 `fired: [("sibling", 2.834s), ("paired", 10.280s)]`, v0.80.0 `[("sibling", 12.675s), ("paired", 17.384s)]`. `run result: Ok(Ok(..))` |
+| E8 | 부모 **없음** + QUEUE(sleep `"5s"`) + SKIP(이벤트, push 안 함) — E6에서 부모만 뺀 것 | **정상 동작한다.** v0.107.0 `fired: [("sibling", 1.848s), ("paired", 9.724s)]`, `run result: Ok(Ok(..))` (v0.80.0 미실측 — 앞선 13개 프로브가 모두 일치했다) |
+| E9 | 부모 **없음** + QUEUE(sleep `"5s"`) + CANCEL(이벤트, push 안 함) — E2에서 sleep만 `"1s"`→`"5s"` | **정상 동작한다.** v0.107.0 `fired: [("sibling", 3.241s), ("paired", 15.022s)]`, `run result: Ok(Ok(..))` (v0.80.0 미실측) → **E2가 멈춘 원인은 부모 없음도 CANCEL도 아니라 `sleep_for: "1s"`다** |
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 핸들러의 취소 토큰이 발동하는가 | | |
-| 기다리던 쪽이 받는 값(`Result` 전문) | | |
+| 핸들러의 취소 토큰이 발동하는가 | **발동할 기회가 없다** — `cancel_if`가 걸린 작업은 시작조차 하지 않으므로 핸들러가 돌지 않는다 | 동일 |
+| 기다리던 쪽이 받는 값(`Result` 전문) | `Ok(Err(RunFailed { run_id: "7a93607b-31e0-4280-a668-8790722eba90", errors: [TaskFailure { task_name: "slow", message: "" }] }))` — P1이 관찰한 "엔진이 취소한 실행 = 빈 메시지"와 같은 모양 | `Ok(Err(RunFailed { run_id: "4e1e3977-5d6e-4ca1-a995-7b5b228cd844", errors: [TaskFailure { task_name: "slow", message: "" }] }))` |
+
+### Probe G — 사용자 이벤트 조건의 CEL 스코프
+
+이벤트 `{"n": 9}` 하나를 push하고, 같은 이벤트 키를 보는 네 작업 중 어느 것이
+풀리는지 본다.
+
+| 식 | v0.107.0 | v0.80.0 |
+|---|---|---|
+| (없음) — `plain` | 풀린다 | 동일 |
+| `input.n == 9` — `byinput` | **풀린다** | 동일 |
+| `input.n == 1` — `byinputfalse` | 풀리지 않는다(올바른 부정) | 동일 |
+| `event.data.n == 9` — `byevent` | **풀리지 않는다** | 동일 |
+
+두 버전 모두 `fired: ["byinput", "plain"]`. → 사용자 이벤트 조건 CEL의 루트는
+**`input`**(= 이벤트 페이로드)이다. Go 주석의 `event.data.key == "value"`
+(`pkg/worker/condition/condition.go:115-116`)는 엔진이 평가하는 모양이 **아니다**.
 
 ### 결론 (뒤 태스크가 이 줄들을 근거로 삼는다)
 
-- (a) 버전 게이트: _(필요/불필요 + 근거)_
-- (b) `sleep_for` 형식: _(`ms` / `s` + 근거)_
-- (c) or-group 결합: _(…)_
-- (d) 이벤트 페이로드 위치: _(…)_
-- (e) 건너뛴 부모·건너뛴 작업의 모양: _(…)_
-- (f) 건너뛴 잎과 `on_success`: _(…)_
-- (g) `on_failure_task`의 조건: _(…)_
-- (h) 부모가 아닌 작업을 가리키는 부모 조건: _(…)_
-- (i) `or_group_id`와 UUID: _(…)_
+- **(a) 버전 게이트: 불필요.** 등록 프로브 21개와 동작 프로브 12개 전부에서
+  v0.80.0과 v0.107.0의 관찰이 같았다(거부 메시지까지 글자 그대로 같다).
+  `src/version.rs`는 손대지 않는다. v0.80.0은 전반적으로 느리지만(형제 작업이
+  2초 대신 12초에 도착) 결과는 같다 — 통합 테스트의 시간 여유를 넉넉히 준다.
+- **(b) `sleep_for` 형식: 셋 다 받아들여진다**(`"5s"`·`"5000ms"`·`"1m"` 모두
+  `ACCEPTED`), 그리고 `"5s"`는 **실제로 5.6초를 기다렸다**(Probe B). Corrections #1의
+  기본 결정(**`ms`, Go 형식**)을 유지한다 — 형식이 자유로우므로 `Duration`을
+  자르지 않는 `ms`가 맞다. `readable_data_key`는 `"sleep:" + <보내는 문자열>`.
+- **(c) or-group 결합: 같은 그룹 = OR, 다른 그룹 = AND** (Probe D, 부정 대조군 포함).
+- **(d) 이벤트 페이로드는 `action_payload`에 오지 않는다.** `triggers`는 두 엔진
+  모두에서 `{"filter_payload": null}` 하나뿐이고, 조건 없는 평범한 실행과 같다.
+  → **Corrections #12(`Context::trigger_data`/`trigger_data_keys`)를 P2 산출물에서
+  뺀다.** 만들어도 언제나 빈 값을 돌려주는 API가 된다. `Error::TriggerData`
+  변형도, `ActionPayload.triggers` 필드도 필요 없다. `docs/plans/carryover.md`에
+  "v1 엔진은 조건을 만족시킨 이벤트의 페이로드를 워커에 전달하지 않는다
+  (Task 0에서 두 버전 모두 실측)"로 남긴다.
+- **(e) 건너뜀의 모양:** 실행 중인 작업의 `parents[<이름>]`이 `{"skipped": true}`다
+  (`skipped` 외 키 없음) → `Context::was_skipped`는 Python과 같은 판정
+  (`parents[name]["skipped"] == true`)이면 된다. 결과 쪽에서는 건너뛴 작업이
+  `StepRunResult { error: None, output: Some("{\"skipped\":true}") }`로 **반드시**
+  들어온다 → `WorkflowResult::was_skipped`는 `output`을 파싱해
+  `{"skipped": true}`인지 보면 된다. 런은 **성공**으로 끝나므로 `succeeded()`는
+  고칠 데가 없다(`error`가 `None`이다). 주의: `parents`에는 선언하지 않은 형제도
+  들어오므로, `was_skipped`/`parent_output`이 "선언된 부모인지"를 스스로 검사하지
+  않는다면 엔진이 준 그대로를 읽게 된다(지금 동작 그대로 두면 된다).
+- **(f) 건너뜀은 후손 전체로 전파된다.** 건너뛴 작업의 자식도, 그 자식의 자식도
+  실행되지 않고 똑같이 건너뛴 것으로 기록된다. 따라서 **건너뛴 잎은 `on_success`를
+  풀어 주지 않는다**(Probe F: 훅 자신이 `{"skipped":true}`). 이월 항목은 "엔진이
+  그렇게 동작한다"로 해소된다 — SDK가 할 일은 문서화뿐이다.
+- **(g) `on_failure_task`의 조건은 등록이 받아들여진다**(두 버전 모두 `ACCEPTED`).
+  동작까지는 실측하지 않았다. 거부 이유는 "엔진이 거부한다"가 아니라 **"Go가
+  보내지 않고(`internal/task/task.go:375-387`), 훅의 의미상 뜻이 없다"**로 적는다.
+- **(h) 부모가 아닌 작업을 가리키는 부모 조건도, 아예 없는 작업 이름을 가리키는
+  부모 조건도 등록이 받아들여진다.** 엔진은 막아 주지 않는다 → Task 2의
+  `validate`가 **반드시** 막아야 한다(`Error::InvalidDeclaration`). 막지 않으면
+  조용히 영영 풀리지 않는 작업이 된다.
+- **(i) `or_group_id`는 UUID여야 한다.** `"not-a-uuid"`는 두 버전 모두
+  `REJECTED Internal: An internal error occurred.`(빈 문자열은 받아들여진다).
+  → 우리가 UUID v4 문자열을 직접 만드는 결정이 옳고, 이 줄이 그 근거다.
+- **(j) CEL은 등록 시점에 검증되지 않는다**(`this is not cel ((`도 `ACCEPTED`).
+  잘못된 식은 조용히 "영영 풀리지 않음"으로 나타난다 → rustdoc에 경고를 적는다.
+  스코프는 부모 조건 = **`output`**(Probe C의 양·음 대조군), 사용자 이벤트 조건 =
+  **`input`**(= 이벤트 페이로드, Probe G). Go 주석의 `event.data.key`는 틀렸다.
+- **(k) 가장 중요한 새 사실 — `skip_if`/`cancel_if`는 "먼저 실행하고 나중에
+  건너뛰거나 취소한다"가 아니라 **큐잉 자체를 막는 게이트**다.** SKIP/CANCEL
+  사용자 이벤트 조건만 단 작업은 부모가 있든 없든 **영영 시작하지 않고**, 런도
+  끝나지 않는다(E·E3·E4·E5). QUEUE 조건(예: `wait_for(sleep)`)을 함께 달면
+  정상 동작한다(E6·E7·E8 — 공식 Go 예제 `sdks/go/examples/conditions/main.go:54-61`이
+  바로 이 모양이다: `WithParents` + `WithWaitFor(SleepCondition)` +
+  `WithSkipIf(UserEventCondition)`). 결과:
+  - **Task 2의 `validate`에 규칙을 하나 더한다**: 사용자 이벤트(또는 sleep)
+    `skip_if`/`cancel_if`를 단 작업은 **부모를 가지거나 `wait_for`를 가져야
+    한다**. 둘 다 없으면 `Error::InvalidDeclaration`. (부모 조건 기반
+    `skip_if`는 예외다 — 부모가 끝나면 조건이 반드시 평가된다: Probe C의
+    `maybe`/`kept`.)
+  - **Task 5의 통합 테스트는 `cancel_if`를 반드시 `wait_for`와 짝지어 쓴다.**
+    취소가 실제로 발동하면 기다리던 쪽은
+    `Error::RunFailed { errors: [TaskFailure { task_name, message: "" }] }`를
+    받고(Probe E4, 두 버전 동일), **핸들러의 취소 토큰은 발동하지 않는다**
+    (핸들러가 아예 돌지 않는다). 계획의 "P1이 관찰한 빈 메시지" 단서가 맞았다.
+  - **Task 7의 문서**: `cancel_if`는 "실행 중인 작업을 죽이는" 기능이 아니라
+    "시작 전에 취소하는" 기능이라고 적는다. `Context::cancelled()`와 다르다.
+  - **부수 관찰: 1초짜리 sleep 조건은 믿을 수 없다.** E2(부모 없음 +
+    `sleep_for: "1s"` + CANCEL)만 멈췄고, sleep만 `"5s"`로 바꾼 E9는 정상
+    동작한다(E8도 마찬가지). 부모 유무도 SKIP/CANCEL 구분도 원인이 아니었다.
+    → **통합 테스트에서 1초 이하 sleep 조건을 쓰지 않는다**(5초 이상).
+    엔진이 짧은 sleep을 어떻게 처리하는지는 더 파지 않았다 — **미실측**.
 
 ---
 
