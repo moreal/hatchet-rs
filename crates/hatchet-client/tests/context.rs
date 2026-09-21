@@ -578,3 +578,67 @@ async fn context_calls_carry_a_grpc_timeout_and_retry_transient_failures() {
         "every attempt carries the per-attempt deadline",
     );
 }
+
+/// A failed `ReleaseSlot` call leaves the local slot held: the worker's own
+/// concurrency accounting must never run ahead of what the engine believes,
+/// so a run whose release the engine rejected keeps occupying its slot.
+///
+/// The clock is paused (and pinned) so the wait for a second heartbeat — the
+/// deterministic stand-in for "some time passed and the second run still
+/// never started" — costs no real time.
+#[tokio::test(start_paused = true)]
+async fn a_failed_release_slot_keeps_the_local_slot() {
+    let _pin = hatchet_testkit::pin_paused_clock();
+    let engine = MockEngine::start().await;
+    engine.fail_next("ReleaseSlot", Status::invalid_argument("nope"));
+    let gate = Arc::new(Semaphore::new(0));
+    let (tx, mut released) = mpsc::unbounded_channel();
+    let task = TaskBuilder::<Value, Value>::new("agent-run").handler({
+        let gate = Arc::clone(&gate);
+        move |ctx: Context, _input: Value| {
+            let gate = Arc::clone(&gate);
+            let tx = tx.clone();
+            async move {
+                let outcome = ctx.release_slot().await;
+                let _ = tx.send(outcome.map_err(|error| error.to_string()));
+                gate.acquire().await.expect("the gate stays open").forget();
+                Ok(json!(null))
+            }
+        }
+    });
+    let (_worker_id, _running) = worker_running_with_slots(&engine, &task, 1).await;
+
+    engine.push_action(start("run-a", "dev_agent-run:agent-run", json!({})));
+    let outcome = recv(&mut released).await;
+    assert!(
+        outcome.is_err(),
+        "the engine was made to reject the release"
+    );
+
+    engine.push_action(start("run-b", "dev_agent-run:agent-run", json!({})));
+    // Deterministic proof that time really moved on without a sleep of our
+    // own: the worker heartbeats once at startup and once every four
+    // seconds after, so a second beat is time enough for a regression to
+    // have started run-b, without this test waiting on a duration itself.
+    engine.wait_for_calls("Heartbeat", 2).await;
+    assert!(
+        !events_for(&engine, "run-b")
+            .iter()
+            .any(|event| event.event_type == StepActionEventType::StepEventTypeStarted as i32),
+        "the local slot was still held, so the worker could not start a second run",
+    );
+
+    gate.add_permits(2);
+    wait_for_event(
+        &engine,
+        "run-a",
+        StepActionEventType::StepEventTypeCompleted,
+    )
+    .await;
+    wait_for_event(
+        &engine,
+        "run-b",
+        StepActionEventType::StepEventTypeCompleted,
+    )
+    .await;
+}

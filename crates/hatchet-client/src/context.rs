@@ -296,6 +296,9 @@ impl Context {
     /// run can end frees the slot too, so a handler that never calls this
     /// loses nothing.
     ///
+    /// After a release the worker may be running more handlers at once than
+    /// its `slots` — that is the point.
+    ///
     /// # Errors
     ///
     /// [`Error::Detached`] when this context has no engine behind it, and

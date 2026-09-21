@@ -2,20 +2,6 @@
 
 각 단계의 최종 리뷰에서 나온, 이후 단계에서 처리할 항목. 해당 단계 계획을 쓸 때 반영하고 지운다.
 
-## H7에서 (RPC 호출부)
-- `retry::unary`로 감싸는 호출은 `retry::timed`(= `tonic::Request::set_timeout(retry::UNARY_ATTEMPT_TIMEOUT)`)로 `grpc-timeout` 헤더도 보낸다 — 로컬 타임아웃만으로는 엔진이 버려진 호출을 계속 처리한다(Go의 `WithPerRetryTimeout`은 서버에도 기한을 전달).
-
-- `transport::connect`의 `Endpoint`에 `connect_timeout`이 없다. `connect_lazy`라 TCP/TLS 연결은 첫 호출 안에서 일어나고 `grpc-timeout`은 그 구간을 제한하지 못한다 — 블랙홀 엔진에서는 `retry::timed`만 쓴 호출(GetVersion·PutWorkflow·Register·SendStepActionEvent·Heartbeat)이 무한정 멈출 수 있다. `Endpoint::connect_timeout(10s)`를 넣고, heartbeat에는 `Unsubscribe`처럼 로컬 `tokio::time::timeout`도 건다.
-
-## H7에서
-- `Task::run_no_wait`/`run`은 `trigger::request`와 `RunOpts`를 재사용한다(H6이 만든 것). 하위 실행의 결과 대기(`ctx.run`)도 H7에서 같은 결과 구독 스트림으로 추가한다.
-- 워커 없이 트리거만 하는 사용자는 버전 확인을 거치지 않는다. 첫 RPC 전에 한 번 확인할지(지연 1회) 문서로만 안내할지 결정한다.
-- 트리거하는 실행 이름은 `declare::wire_name(namespace, name)`으로 만든다(등록 때와 같은 소문자화·네임스페이스 규칙). 하위 실행 트리거(H6)도 같다.
-
-- `release_slot` 잔여(H6 재리뷰): (1) `ReleaseSlot` RPC가 실패하면 로컬 슬롯이 그대로 남는다는 약속을 테스트로 고정한다(`fail_next("ReleaseSlot", InvalidArgument)` → 슬롯 1개 워커가 다음 실행을 시작하지 않음), (2) rustdoc에 "해제 뒤에는 워커가 `slots`보다 많은 핸들러를 동시에 돌릴 수 있다"를 한 줄로 명시, (3) `Context::run`의 rustdoc에서 기다리기 전 `release_slot()`을 안내.
-- 목 엔진의 `send_run_event`는 실행 ID별 라우팅 없이 모든 구독자에게 방송하고(읽지 않는 구독자는 32개 초과분을 버림), 구독 요청을 읽는 태스크는 `disconnect_run_subscribers` 뒤에도 기록을 계속한다. 따라서 "재연결 시 구독 ID 재전송" 기준은 이벤트 도착이 아니라 **기록된 요청**(`requests_to::<SubscribeToWorkflowRunsRequest>("SubscribeToWorkflowRuns")`)으로 단언한다. 필요하면 H7에서 testkit에 ID별 라우팅과 "구독 스트림을 `Status`로 끝내기"를 추가한다.
-- `start_paused` + `MockEngine` 테스트는 `hatchet_testkit::pin_paused_clock()`을 잡는다(H4에서 실측한 가짜 시계 도약 플레이크 방지). 소켓 없는 순수 타이머 테스트는 잡지 않는다.
-
 ## H8에서
 - 통합 테스트는 feature 또는 `#[ignore]`로 분리해 `check` 잡의 `cargo test --workspace`가 Docker를 요구하지 않게 한다.
 - hatchet-lite가 돌려주는 실제 버전 문자열이 `version::ensure_supported`의 파서를 통과하는지 확인한다(Go SDK는 파싱 실패를 "지원함"으로 취급하지만 우리는 오류다 — `+build` 접미사 등).
@@ -25,6 +11,7 @@
 - 실제 엔진에서 하위 실행의 중복 제거를 확인한다: 같은 부모에서 같은 `child_key`(또는 같은 `child_index`)로 두 번 `spawn`하면 엔진이 첫 번째 실행의 ID를 돌려주는지(목 엔진은 중복 제거를 하지 않는다), 그리고 `release_slot` 뒤 엔진이 그 워커에 추가 action을 실제로 배정하는지.
 - `Error::Json`은 지금 직렬화 실패 전용이다(Display: "could not serialize to JSON"). H7에서 출력 역직렬화 실패는 `Error::RunOutput`을 쓰고 `Error::Json`을 재사용하지 않는다.
 - 실제 엔진에서 확인: (1) `timeout`을 빈 문자열로 등록한 작업의 실효 제한 시간(엔진 기본값; Python SDK는 항상 `60s`를 보낸다), (2) `cron_input` 없이 cron 트리거를 등록한 워크플로(Go는 `"{}"`를 채운다), (3) Rust가 등록한 `dev_agent-run`과 Go/Python이 등록한 `dev_Agent-Run`이 엔진에서 서로 다른 워크플로인지(대소문자 구분).
+- 단독 작업의 `StepRunResult.task_name`이 작업 이름과 같은지(결과 선택 규칙의 전제), 실제 엔진에서 `run`의 결과 구독 순서(트리거 후 구독)로 결과를 놓치지 않는지, `BulkTriggerWorkflow`가 ID를 입력 순서로 돌려주는지 확인.
 
 ## H9에서
 - 각 크레이트 패키지에 라이선스 파일·README 포함, `readme`·`keywords`·`categories`·`documentation` 메타데이터, `hatchet-proto` path 의존성에 `version` 병기.

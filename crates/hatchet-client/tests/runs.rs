@@ -12,8 +12,8 @@
 use std::time::Duration;
 
 use hatchet_client::hatchet_proto::root::{
-    ActionType, AssignedAction, StepActionEvent, StepActionEventType, StepRunResult,
-    SubscribeToWorkflowRunsRequest, WorkflowRunEvent, WorkflowRunEventType,
+    ActionType, AssignedAction, BulkTriggerWorkflowRequest, StepActionEvent, StepActionEventType,
+    StepRunResult, SubscribeToWorkflowRunsRequest, WorkflowRunEvent, WorkflowRunEventType,
 };
 use hatchet_client::hatchet_proto::v1;
 use hatchet_client::tonic::{Code, Status};
@@ -515,4 +515,98 @@ async fn a_child_run_from_a_handler_waits_for_its_result() {
         Some("run-1")
     );
     assert_eq!(request.child_index, Some(0));
+}
+
+#[tokio::test]
+async fn run_many_splits_2500_runs_into_three_calls() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let task = agent_run("agent-run");
+
+    let inputs = (0..2500).map(|n| (input(&format!("repo-{n}")), RunOpts::default()));
+    let handles = task.run_many(&client, inputs).await.unwrap();
+
+    assert_eq!(handles.len(), 2500);
+    let ids: std::collections::HashSet<&str> = handles.iter().map(|h| h.id()).collect();
+    assert_eq!(ids.len(), 2500, "every handle has its own run id");
+
+    assert_eq!(engine.calls_to("BulkTriggerWorkflow").len(), 3);
+    let requests = engine.requests_to::<BulkTriggerWorkflowRequest>("BulkTriggerWorkflow");
+    let sizes: Vec<usize> = requests.iter().map(|r| r.workflows.len()).collect();
+    assert_eq!(sizes, [1000, 1000, 500]);
+    for request in &requests {
+        for workflow in &request.workflows {
+            assert_eq!(workflow.name, "dev_agent-run");
+        }
+    }
+}
+
+#[tokio::test]
+async fn run_many_keeps_input_order_and_options() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let task = agent_run("agent-run");
+
+    let inputs = vec![
+        (input("a"), RunOpts::default().metadata("n", 0)),
+        (input("b"), RunOpts::default().metadata("n", 1)),
+        (input("c"), RunOpts::default().metadata("n", 2)),
+    ];
+    let handles = task.run_many(&client, inputs).await.unwrap();
+    assert_eq!(handles.len(), 3);
+
+    let chunks = engine.requests_to::<BulkTriggerWorkflowRequest>("BulkTriggerWorkflow");
+    assert_eq!(chunks.len(), 1);
+    let sent = &chunks[0].workflows;
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].input, r#"{"repo":"a"}"#);
+    assert_eq!(sent[1].input, r#"{"repo":"b"}"#);
+    assert_eq!(sent[2].input, r#"{"repo":"c"}"#);
+    for (n, request) in sent.iter().enumerate() {
+        let metadata: Value =
+            serde_json::from_str(request.additional_metadata.as_ref().unwrap()).unwrap();
+        assert_eq!(metadata, json!({"n": n}));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_chunk_reports_the_runs_already_started() {
+    let engine = MockEngine::start().await;
+    // `InvalidArgument` is not a retried code, so this needs no fake clock.
+    engine.fail_after(
+        "BulkTriggerWorkflow",
+        1,
+        Status::invalid_argument("bad batch"),
+    );
+    let client = client_for(&engine);
+    let task = agent_run("agent-run");
+
+    let inputs = (0..1500).map(|n| (input(&format!("repo-{n}")), RunOpts::default()));
+    let error = task.run_many(&client, inputs).await.unwrap_err();
+
+    let Error::PartialBulkTrigger { run_ids, source } = &error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(run_ids.len(), 1000);
+    let Error::Grpc(status) = source.as_ref() else {
+        panic!("{source:?}")
+    };
+    assert_eq!(status.code(), Code::InvalidArgument);
+
+    assert_eq!(engine.calls_to("BulkTriggerWorkflow").len(), 2);
+}
+
+#[tokio::test]
+async fn run_many_with_no_inputs_makes_no_call() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let task = agent_run("agent-run");
+
+    let handles = task
+        .run_many(&client, Vec::<(In, RunOpts)>::new())
+        .await
+        .unwrap();
+
+    assert!(handles.is_empty());
+    assert!(engine.calls_to("BulkTriggerWorkflow").is_empty());
 }

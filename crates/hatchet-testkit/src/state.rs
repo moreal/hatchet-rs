@@ -47,7 +47,7 @@ pub(crate) struct State {
     calls: Mutex<Vec<Call>>,
     /// Notified after every change a `wait_until` condition could observe.
     changed: Notify,
-    failures: Mutex<HashMap<&'static str, VecDeque<Status>>>,
+    failures: Mutex<HashMap<&'static str, VecDeque<Option<Status>>>>,
     ids: AtomicU64,
     actions: Mutex<VecDeque<AssignedAction>>,
     /// Notified once per queued action.
@@ -166,10 +166,21 @@ impl State {
 
     /// Queues one failure for the next call to `rpc`.
     pub(crate) fn fail_next(&self, rpc: &'static str, status: Status) {
-        lock(&self.failures)
-            .entry(rpc)
-            .or_default()
-            .push_back(status);
+        self.fail_after(rpc, 0, status);
+    }
+
+    /// Lets the next `skip` calls to `rpc` through, then fails the one after
+    /// that with `status`.
+    ///
+    /// Queued failures (and pass-throughs) for the same RPC apply in the
+    /// order they were queued, so several calls to `fail_after`/`fail_next`
+    /// for one RPC script a sequence of outcomes across as many calls.
+    pub(crate) fn fail_after(&self, rpc: &'static str, skip: usize, status: Status) {
+        let mut failures = lock(&self.failures);
+        let queue = failures.entry(rpc).or_default();
+        queue.extend(std::iter::repeat_n(None, skip));
+        queue.push_back(Some(status));
+        drop(failures);
         self.changed.notify_waiters();
     }
 
@@ -178,8 +189,11 @@ impl State {
             .get_mut(rpc)
             .and_then(VecDeque::pop_front)
         {
-            Some(status) => Err(status),
-            None => Ok(()),
+            // Queued as a pass-through by `fail_after`'s `skip`: this one
+            // call goes through, but the entry is still consumed so the
+            // queued failure behind it applies to a later call, not this one.
+            Some(None) | None => Ok(()),
+            Some(Some(status)) => Err(status),
         }
     }
 
@@ -562,6 +576,21 @@ mod tests {
             "the buffer was full when the disconnect arrived"
         );
         assert!(events.next().await.is_none(), "and then the stream ends");
+    }
+
+    /// `fail_after(rpc, 2, status)`: the first two calls to `rpc` pass, the
+    /// third fails with `status`, and a fourth passes again — nothing further
+    /// was queued for it.
+    #[tokio::test]
+    async fn fail_after_skips_then_fails_once_then_lets_calls_through_again() {
+        let state = State::new("v0.107.0");
+        state.fail_after("Thing", 2, Status::invalid_argument("nope"));
+
+        assert!(state.take_failure("Thing").is_ok(), "call 1");
+        assert!(state.take_failure("Thing").is_ok(), "call 2");
+        let status = state.take_failure("Thing").expect_err("call 3");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(state.take_failure("Thing").is_ok(), "call 4");
     }
 
     /// An action the feeding task took out of the queue but could not hand

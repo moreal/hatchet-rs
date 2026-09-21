@@ -17,6 +17,7 @@ use crate::error::{Error, Result, TaskFailure};
 use crate::runs::listener::RunListener;
 use crate::{Client, RunOpts, Task, Workflow, retry, trigger};
 
+pub(crate) mod bulk;
 pub(crate) mod listener;
 
 impl<I, O> Task<I, O> {
@@ -101,6 +102,55 @@ impl<I, O> Task<I, O> {
     {
         self.run_no_wait(client, input, opts).await?.result().await
     }
+
+    /// Triggers a run of this task for every `(input, opts)` pair, in as few
+    /// `BulkTriggerWorkflow` calls as the engine's own limits allow (1000
+    /// requests or 3 MiB of encoded requests per call, whichever comes
+    /// first), and hands back handles in the same order as `inputs`.
+    ///
+    /// Every request is built and serialized *before* the first call goes
+    /// out, so a bad input aborts the whole batch rather than starting some
+    /// runs and then failing on a later one. An empty `inputs` makes no call
+    /// at all.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Json`] when an input or a metadata value cannot be
+    /// serialized (before anything is sent), [`Error::Grpc`] when the first
+    /// chunk fails outright, and [`Error::PartialBulkTrigger`] when a later
+    /// chunk fails after earlier ones already started runs — its `run_ids`
+    /// are the runs that really were started, so they are not lost.
+    pub async fn run_many(
+        &self,
+        client: &Client,
+        inputs: impl IntoIterator<Item = (I, RunOpts)>,
+    ) -> Result<Vec<RunHandle<O>>>
+    where
+        I: Serialize,
+    {
+        let requests = inputs
+            .into_iter()
+            .map(|(input, opts)| {
+                trigger::request(
+                    client.config().namespace(),
+                    self.name(),
+                    &input,
+                    &opts,
+                    None,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let run_ids = bulk::trigger_many(client, requests).await?;
+        Ok(run_ids
+            .into_iter()
+            .map(|run_id| RunHandle {
+                run_id,
+                task_name: self.name().to_string(),
+                listener: client.runs().clone(),
+                _output: PhantomData,
+            })
+            .collect())
+    }
 }
 
 impl Workflow {
@@ -140,6 +190,40 @@ impl Workflow {
         opts: RunOpts,
     ) -> Result<WorkflowResult> {
         self.run_no_wait(client, input, opts).await?.result().await
+    }
+
+    /// Triggers a run of this workflow for every `(input, opts)` pair, the
+    /// same way as [`Task::run_many`], and hands back handles in the same
+    /// order as `inputs`.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Task::run_many`].
+    pub async fn run_many<I: Serialize>(
+        &self,
+        client: &Client,
+        inputs: impl IntoIterator<Item = (I, RunOpts)>,
+    ) -> Result<Vec<WorkflowRunHandle>> {
+        let requests = inputs
+            .into_iter()
+            .map(|(input, opts)| {
+                trigger::request(
+                    client.config().namespace(),
+                    self.name(),
+                    &input,
+                    &opts,
+                    None,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let run_ids = bulk::trigger_many(client, requests).await?;
+        Ok(run_ids
+            .into_iter()
+            .map(|run_id| WorkflowRunHandle {
+                run_id,
+                listener: client.runs().clone(),
+            })
+            .collect())
     }
 }
 

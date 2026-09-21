@@ -69,6 +69,9 @@ impl EventsClient {
     /// Pushes every event in `events` in one `BulkPush` call. The returned
     /// events are in the same order as `events`.
     ///
+    /// An empty `events` makes no call at all and returns `Ok(Vec::new())`
+    /// straight away.
+    ///
     /// # Errors
     ///
     /// [`Error::Json`] when an event's payload or metadata cannot be
@@ -82,6 +85,9 @@ impl EventsClient {
             .into_iter()
             .map(|input| request(namespace, &input.key, &input.payload, &input.opts))
             .collect::<Result<Vec<_>>>()?;
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
         let bulk_request = BulkPushEventRequest { events: requests };
         let response = retry::unary(|| {
             let mut events = self.client.events_grpc();

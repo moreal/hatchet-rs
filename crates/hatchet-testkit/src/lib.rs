@@ -350,8 +350,29 @@ impl MockEngine {
     ///
     /// Calling it several times for the same RPC fails that many calls, in the
     /// order the failures were queued. A failed call is still recorded.
+    /// Equivalent to `fail_after(rpc, 0, status)`.
     pub fn fail_next(&self, rpc: &'static str, status: Status) {
         self.state.fail_next(rpc, status);
+    }
+
+    /// Lets the next `skip` calls to `rpc` through unharmed, then fails the
+    /// one right after that with `status`.
+    ///
+    /// `fail_after(rpc, 0, status)` is exactly [`fail_next`](MockEngine::fail_next).
+    /// Every call to `rpc` is recorded whether or not it is made to fail, so
+    /// call-count assertions still hold across a scripted failure.
+    ///
+    /// ```
+    /// # use hatchet_testkit::MockEngine;
+    /// # use hatchet_testkit::tonic::Status;
+    /// # async fn example() {
+    /// let engine = MockEngine::start().await;
+    /// // Calls 1 and 2 to "Push" succeed; call 3 fails; call 4 succeeds again.
+    /// engine.fail_after("Push", 2, Status::unavailable("engine restarting"));
+    /// # }
+    /// ```
+    pub fn fail_after(&self, rpc: &'static str, skip: usize, status: Status) {
+        self.state.fail_after(rpc, skip, status);
     }
 
     /// Sends `event` to every `SubscribeToWorkflowRuns` stream open right now.

@@ -98,6 +98,35 @@ pub enum Error {
     /// again opens a new subscription.
     #[error("the run result stream failed: {0}")]
     ResultStream(Box<tonic::Status>),
+
+    /// A [`Task::run_many`](crate::Task::run_many) or
+    /// [`Workflow::run_many`](crate::Workflow::run_many) call started some
+    /// runs before a later chunk failed: the ids in `run_ids` were really
+    /// triggered and are not lost, even though the call as a whole failed.
+    /// Only returned once at least one run id was obtained — a first chunk
+    /// that fails outright surfaces `source` on its own instead.
+    #[error(
+        "a bulk trigger started {} run(s) before failing: {source}",
+        .run_ids.len()
+    )]
+    PartialBulkTrigger {
+        /// The ids of the runs that were started, in input order, before the
+        /// chunk that failed.
+        run_ids: Vec<String>,
+        /// Why the failing chunk failed.
+        source: Box<Error>,
+    },
+
+    /// The engine answered a `BulkTriggerWorkflow` call with a different
+    /// number of run ids than the chunk sent had requests. Treated as that
+    /// chunk's failure.
+    #[error("a bulk trigger chunk of {expected} request(s) got {got} id(s) back")]
+    BulkTriggerMismatch {
+        /// How many requests the chunk sent.
+        expected: usize,
+        /// How many ids the engine answered with.
+        got: usize,
+    },
 }
 
 /// One task's failure within a run, as the engine reported it.

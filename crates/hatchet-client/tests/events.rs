@@ -1,6 +1,8 @@
 //! Pushing events against the mock engine: the H7 events acceptance
 //! criteria.
 
+use std::time::Duration;
+
 use hatchet_client::hatchet_proto::root::PushEventRequest;
 use hatchet_client::{Client, EventInput, Priority, PushOpts, TlsStrategy};
 use hatchet_testkit::MockEngine;
@@ -123,11 +125,31 @@ async fn a_connect_stall_is_bounded() {
         .build()
         .unwrap();
 
-    let error = client
-        .events()
-        .push("approval.granted", &json!({}), PushOpts::default())
-        .await
-        .unwrap_err();
+    // 120 s of *virtual* time is comfortably above the worst case of the
+    // retry policy with a 10 s connect timeout per attempt; wrapping the
+    // await is what turns a regression that removes `connect_timeout` into a
+    // failing test instead of a hang — under `start_paused` with no other
+    // timer pending, nothing would otherwise advance the clock.
+    let error = tokio::time::timeout(
+        Duration::from_secs(120),
+        client
+            .events()
+            .push("approval.granted", &json!({}), PushOpts::default()),
+    )
+    .await
+    .expect("connect_timeout did not bound the connect attempt")
+    .unwrap_err();
 
     assert!(matches!(error, hatchet_client::Error::Grpc(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn bulk_push_with_no_events_makes_no_call() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+
+    let pushed = client.events().bulk_push(Vec::new()).await.unwrap();
+
+    assert!(pushed.is_empty());
+    assert!(engine.calls_to("BulkPush").is_empty());
 }
