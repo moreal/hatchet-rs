@@ -85,7 +85,8 @@ pub(crate) struct TaskDef {
 /// [`cron`](TaskBuilder::cron), [`cron_input`](TaskBuilder::cron_input),
 /// [`description`](TaskBuilder::description),
 /// [`version`](TaskBuilder::version),
-/// [`default_priority`](TaskBuilder::default_priority) — belong to the
+/// [`default_priority`](TaskBuilder::default_priority),
+/// [`workflow_concurrency`](TaskBuilder::workflow_concurrency) — belong to the
 /// workflow a standalone task implies; setting them on a task that is then
 /// added to a [`Workflow`](crate::Workflow) is an
 /// [`Error::InvalidDeclaration`](crate::Error::InvalidDeclaration) at
@@ -166,6 +167,24 @@ impl<I, O> TaskBuilder<I, O> {
     /// Adds a concurrency limit on this task.
     pub fn concurrency(mut self, concurrency: Concurrency) -> Self {
         self.options.concurrency.push(concurrency);
+        self
+    }
+
+    /// Adds a concurrency limit across *runs of this task as a workflow*,
+    /// rather than on the task itself — `CreateWorkflowVersionRequest`'s
+    /// `concurrency_arr` instead of `CreateTaskOpts.concurrency`. Standalone
+    /// registration only; inside a [`Workflow`](crate::Workflow), use
+    /// [`Workflow::concurrency`](crate::Workflow::concurrency).
+    ///
+    /// ```
+    /// use hatchet_client::{Concurrency, TaskBuilder};
+    ///
+    /// let agent_run = TaskBuilder::<(), ()>::new("agent-run")
+    ///     .workflow_concurrency(Concurrency::expr("input.tenant").max_runs(1))
+    ///     .handler(|_ctx, _input| async move { Ok(()) });
+    /// ```
+    pub fn workflow_concurrency(mut self, concurrency: Concurrency) -> Self {
+        self.standalone.concurrency.push(concurrency);
         self
     }
 

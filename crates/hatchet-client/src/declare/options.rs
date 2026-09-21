@@ -20,6 +20,9 @@ pub struct Concurrency {
     expression: String,
     max_runs: Option<u32>,
     strategy: Option<ConcurrencyLimitStrategy>,
+    name: Option<String>,
+    is_tenant_scoped: bool,
+    max_runs_expression: Option<String>,
 }
 
 impl Concurrency {
@@ -29,6 +32,9 @@ impl Concurrency {
             expression: expression.into(),
             max_runs: None,
             strategy: None,
+            name: None,
+            is_tenant_scoped: false,
+            max_runs_expression: None,
         }
     }
 
@@ -44,10 +50,47 @@ impl Concurrency {
         self
     }
 
+    /// Names this entry. Required for a tenant-scoped strategy, where the
+    /// name is what makes two workflows share one limit; ignored otherwise.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Shares this limit with every other workflow declaring a tenant-scoped
+    /// entry of the same [`name`](Concurrency::name), rather than keeping it
+    /// to this workflow.
+    ///
+    /// A tenant-scoped entry without a name is an
+    /// [`Error::InvalidDeclaration`](crate::Error::InvalidDeclaration) at
+    /// registration.
+    pub fn tenant_scoped(mut self) -> Self {
+        self.is_tenant_scoped = true;
+        self
+    }
+
+    /// Takes the limit from a CEL expression over the run's input instead of
+    /// a fixed number, evaluated per group; the group's effective limit is
+    /// the value from its most recently created task. Overrides
+    /// [`max_runs`](Concurrency::max_runs) for the groups it applies to (the
+    /// engine's own precedence — both may be set, as a fallback for groups
+    /// the expression has not yet priced).
+    pub fn max_runs_expression(mut self, expression: impl Into<String>) -> Self {
+        self.max_runs_expression = Some(expression.into());
+        self
+    }
+
     /// Checks that this concurrency limit can be sent to the engine.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.max_runs == Some(0) {
             return Err("concurrency max_runs must be at least 1".to_string());
+        }
+        if self.is_tenant_scoped && self.name.is_none() {
+            return Err(
+                "a tenant-scoped concurrency entry needs a name; it is what makes two \
+                 workflows share one limit"
+                    .to_string(),
+            );
         }
         Ok(())
     }
@@ -70,7 +113,9 @@ impl Concurrency {
                 };
                 proto as i32
             }),
-            ..Default::default()
+            name: self.name.clone(),
+            is_tenant_scoped: self.is_tenant_scoped.then_some(true),
+            max_runs_expression: self.max_runs_expression.clone(),
         }
     }
 }
@@ -316,6 +361,44 @@ mod tests {
             let proto = Concurrency::expr("x").strategy(ours).to_proto();
             assert_eq!(proto.limit_strategy, Some(theirs as i32));
         }
+    }
+
+    #[test]
+    fn concurrency_maps_the_name_tenant_scope_and_max_runs_expression() {
+        let concurrency = Concurrency::expr("input.tenant")
+            .name("per-tenant")
+            .tenant_scoped()
+            .max_runs_expression("input.limit");
+        assert_eq!(
+            concurrency.to_proto(),
+            v1::Concurrency {
+                expression: "input.tenant".to_string(),
+                name: Some("per-tenant".to_string()),
+                is_tenant_scoped: Some(true),
+                max_runs_expression: Some("input.limit".to_string()),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_workflow_scoped_entry_sends_neither_the_tenant_flag_nor_a_name() {
+        // The Go SDK sets `Name` only when it is non-empty and
+        // `IsTenantScoped` only when true (declaration.go:763-791); an
+        // unset optional is how the engine hears "default".
+        let proto = Concurrency::expr("input.user").max_runs(2).to_proto();
+        assert_eq!(proto.name, None);
+        assert_eq!(proto.is_tenant_scoped, None);
+        assert_eq!(proto.max_runs_expression, None);
+    }
+
+    #[test]
+    fn a_tenant_scoped_entry_without_a_name_is_invalid() {
+        let err = Concurrency::expr("input.tenant")
+            .tenant_scoped()
+            .validate()
+            .unwrap_err();
+        assert!(err.contains("name"), "{err}");
     }
 
     #[test]

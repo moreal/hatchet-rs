@@ -360,7 +360,7 @@ impl WorkflowDef {
             return Err(Error::InvalidDeclaration(format!(
                 "task `{task}` in workflow `{name}` sets standalone-only options \
                  (description, version, event or cron triggers, cron input, default \
-                 priority); set them on the workflow instead"
+                 priority, workflow concurrency); set them on the workflow instead"
             )));
         }
 
@@ -1293,6 +1293,70 @@ mod tests {
             ids,
             ["pipeline:build", "pipeline:cleanup", "pipeline:announce"]
         );
+    }
+
+    #[test]
+    fn workflow_concurrency_on_a_standalone_task_goes_to_the_workflow_field() {
+        let agent_run = TaskBuilder::<serde_json::Value, serde_json::Value>::new("agent-run")
+            .workflow_concurrency(Concurrency::expr("input.key").max_runs(1))
+            .handler(|_ctx, input| async move { Ok(input) });
+
+        let request = agent_run.definition().to_request("").unwrap();
+
+        assert_eq!(
+            request.concurrency_arr,
+            [v1::Concurrency {
+                expression: "input.key".to_string(),
+                max_runs: Some(1),
+                ..Default::default()
+            }]
+        );
+        assert!(
+            request.tasks[0].concurrency.is_empty(),
+            "workflow-level concurrency must not land on the task"
+        );
+        assert!(
+            request.concurrency.is_none(),
+            "the singular field is never used"
+        );
+    }
+
+    #[test]
+    fn task_concurrency_on_a_standalone_task_stays_on_the_task() {
+        let agent_run = TaskBuilder::<serde_json::Value, serde_json::Value>::new("agent-run")
+            .concurrency(Concurrency::expr("input.key").max_runs(1))
+            .handler(|_ctx, input| async move { Ok(input) });
+
+        let request = agent_run.definition().to_request("").unwrap();
+
+        assert_eq!(request.tasks[0].concurrency.len(), 1);
+        assert!(request.concurrency_arr.is_empty());
+    }
+
+    #[test]
+    fn workflow_concurrency_on_a_task_inside_a_workflow_is_an_error() {
+        let bad = TaskBuilder::<serde_json::Value, serde_json::Value>::new("build")
+            .workflow_concurrency(Concurrency::expr("input.key").max_runs(1))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let err = Workflow::new("pipeline")
+            .task(&bad)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("workflow concurrency"), "{err}");
+    }
+
+    #[test]
+    fn a_tenant_scoped_entry_without_a_name_is_rejected_at_registration() {
+        let err = Workflow::new("pipeline")
+            .concurrency(Concurrency::expr("input.tenant").tenant_scoped())
+            .task(&task("build"))
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("name"), "{err}");
     }
 
     #[test]
