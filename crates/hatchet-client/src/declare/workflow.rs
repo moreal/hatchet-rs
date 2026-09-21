@@ -55,8 +55,8 @@ pub trait Register: sealed::Sealed {
 ///
 /// let pipeline = Workflow::new("pipeline")
 ///     .cron("0 * * * *")
-///     .task(fetch)
-///     .task(summarize);
+///     .task(&fetch)
+///     .task(&summarize);
 /// assert_eq!(pipeline.name(), "pipeline");
 /// ```
 ///
@@ -162,15 +162,20 @@ impl Workflow {
 
     /// Adds a task. Its parents must be added to this workflow too.
     ///
+    /// The task is taken by reference and cloned in (a [`Task`] is a cheap
+    /// handle: an `Arc` around the handler plus its options), so the caller
+    /// keeps its own handle for `Context::parent_output` and
+    /// [`WorkflowResult::output`](crate::WorkflowResult::output).
+    ///
     /// Mistakes (duplicate names, unknown parents, trigger options set on the
     /// task instead of the workflow) are reported as
     /// [`Error::InvalidDeclaration`] when the workflow is registered.
-    pub fn task<I, O>(mut self, task: Task<I, O>) -> Self {
+    pub fn task<I, O>(mut self, task: &Task<I, O>) -> Self {
         if !task.standalone.is_empty() {
             self.tasks_with_standalone_options
                 .push(task.def.name.clone());
         }
-        self.tasks.push(task.def);
+        self.tasks.push(task.def.clone());
         self
     }
 }
@@ -478,8 +483,8 @@ mod tests {
     #[test]
     fn debug_names_the_workflow_and_its_tasks_and_says_it_is_not_all_of_it() {
         let workflow = Workflow::new("pipeline")
-            .task(task("fetch"))
-            .task(task("build"));
+            .task(&task("fetch"))
+            .task(&task("build"));
 
         let debug = format!("{workflow:?}");
         assert!(debug.starts_with("Workflow"), "{debug}");
@@ -542,7 +547,7 @@ mod tests {
     fn dag_parents_are_readable_ids() {
         let fetch = task("Fetch");
         let build = task("build").parent(&fetch);
-        let workflow = Workflow::new("Pipeline").task(fetch).task(build);
+        let workflow = Workflow::new("Pipeline").task(&fetch).task(&build);
 
         let request = workflow.definition().to_request("dev_").unwrap();
 
@@ -639,7 +644,7 @@ mod tests {
             .cron_input(json!({"repo": "hatchet-rs"}))
             .default_priority(Priority::High)
             .concurrency(Concurrency::expr("input.repo").max_runs(2))
-            .task(task("build"));
+            .task(&task("build"));
 
         let request = workflow.definition().to_request("dev_").unwrap();
 
@@ -692,8 +697,8 @@ mod tests {
     #[test]
     fn duplicate_task_names_are_an_error_not_a_panic() {
         let workflow = Workflow::new("pipeline")
-            .task(task("build"))
-            .task(task("build"));
+            .task(&task("build"))
+            .task(&task("build"));
         let err = workflow.definition().to_request("").unwrap_err();
         assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
         assert!(err.to_string().contains("build"), "{err}");
@@ -702,8 +707,8 @@ mod tests {
     #[test]
     fn task_names_that_collide_after_lowercasing_are_an_error() {
         let workflow = Workflow::new("pipeline")
-            .task(task("Build"))
-            .task(task("build"));
+            .task(&task("Build"))
+            .task(&task("build"));
         let err = workflow.definition().to_request("").unwrap_err();
         assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
     }
@@ -711,7 +716,7 @@ mod tests {
     #[test]
     fn a_parent_outside_the_workflow_is_an_error_naming_it() {
         let fetch = task("fetch");
-        let workflow = Workflow::new("pipeline").task(task("build").parent(&fetch));
+        let workflow = Workflow::new("pipeline").task(&task("build").parent(&fetch));
         let err = workflow.definition().to_request("").unwrap_err();
         assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
         assert!(err.to_string().contains("fetch"), "{err}");
@@ -731,7 +736,7 @@ mod tests {
         assert!(task("").definition().to_request("").is_err());
         assert!(
             Workflow::new("")
-                .task(task("a"))
+                .task(&task("a"))
                 .definition()
                 .to_request("")
                 .is_err()
@@ -744,7 +749,7 @@ mod tests {
             .on_events(["push"])
             .handler(|_ctx, input| async move { Ok(input) });
         let err = Workflow::new("pipeline")
-            .task(triggered)
+            .task(&triggered)
             .definition()
             .to_request("")
             .unwrap_err();
@@ -773,8 +778,8 @@ mod tests {
         let fetch_handler = fetch.def.handler.clone();
         let build_handler = build.def.handler.clone();
         let definition = Workflow::new("Pipeline")
-            .task(fetch)
-            .task(build)
+            .task(&fetch)
+            .task(&build)
             .definition();
 
         let actions = definition.actions("dev_").unwrap();
@@ -807,8 +812,8 @@ mod tests {
     #[test]
     fn actions_reject_what_to_request_rejects() {
         let definition = Workflow::new("pipeline")
-            .task(task("build"))
-            .task(task("build"))
+            .task(&task("build"))
+            .task(&task("build"))
             .definition();
 
         assert!(
@@ -827,7 +832,7 @@ mod tests {
         assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
 
         let err = Workflow::new("pipeline")
-            .task(task("   "))
+            .task(&task("   "))
             .definition()
             .to_request("")
             .unwrap_err();
@@ -838,7 +843,7 @@ mod tests {
     #[test]
     fn a_colon_in_a_name_is_invalid() {
         let err = Workflow::new("dev:pipeline")
-            .task(task("build"))
+            .task(&task("build"))
             .definition()
             .to_request("")
             .unwrap_err();
@@ -846,7 +851,7 @@ mod tests {
         assert!(err.to_string().contains("dev:pipeline"), "{err}");
 
         let err = Workflow::new("pipeline")
-            .task(task("build:step"))
+            .task(&task("build:step"))
             .definition()
             .to_request("")
             .unwrap_err();
@@ -858,7 +863,7 @@ mod tests {
     fn a_task_that_lists_itself_as_a_parent_is_invalid_inside_a_workflow() {
         let a = task("s");
         let err = Workflow::new("w")
-            .task(a.clone().parent(&a))
+            .task(&a.clone().parent(&a))
             .definition()
             .to_request("")
             .unwrap_err();
@@ -889,8 +894,8 @@ mod tests {
         let b = task("b").parent(&a0);
         let a = task("a").parent(&b);
         let err = Workflow::new("w")
-            .task(a)
-            .task(b)
+            .task(&a)
+            .task(&b)
             .definition()
             .to_request("")
             .unwrap_err();
@@ -903,7 +908,7 @@ mod tests {
     fn concurrency_max_runs_zero_is_invalid_at_workflow_level() {
         let err = Workflow::new("pipeline")
             .concurrency(Concurrency::expr("input.repo").max_runs(0))
-            .task(task("build"))
+            .task(&task("build"))
             .definition()
             .to_request("")
             .unwrap_err();
@@ -917,7 +922,7 @@ mod tests {
             .concurrency(Concurrency::expr("input.repo").max_runs(0))
             .handler(|_ctx, input| async move { Ok(input) });
         let err = Workflow::new("pipeline")
-            .task(bad_task)
+            .task(&bad_task)
             .definition()
             .to_request("")
             .unwrap_err();
@@ -938,7 +943,7 @@ mod tests {
             .concurrency(Concurrency::expr("input.repo").max_runs(1))
             .handler(|_ctx, input| async move { Ok(input) });
         let request = Workflow::new("pipeline")
-            .task(concurrent_task)
+            .task(&concurrent_task)
             .definition()
             .to_request("")
             .unwrap();
@@ -955,5 +960,19 @@ mod tests {
             request.concurrency_arr.is_empty(),
             "task-level concurrency must not leak into the workflow-level field"
         );
+    }
+
+    #[test]
+    fn a_task_added_to_a_workflow_is_still_usable_afterwards() {
+        let fetch = task("fetch");
+        let build = task("build").parent(&fetch);
+        let workflow = Workflow::new("pipeline").task(&fetch).task(&build);
+
+        // The point of taking `&Task`: the handles are still ours, so a
+        // caller can read the run's output by task handle without having
+        // cloned them first.
+        assert_eq!(fetch.name(), "fetch");
+        assert_eq!(build.name(), "build");
+        assert_eq!(task_names(&workflow.definition().tasks), ["fetch", "build"]);
     }
 }

@@ -39,9 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
 
     // `Context::parent_output` is typed by the parent's own declaration, so
-    // `summarize`'s handler keeps a clone of `fetch` — the original is moved
-    // into the workflow below. Attaching `.parent(&fetch)` also has to happen
-    // before that move.
+    // `summarize`'s handler keeps a clone of `fetch`.
     let fetch_for_handler = fetch.clone();
     let summarize = TaskBuilder::<Order, Summary>::new("summarize")
         .handler(move |ctx: Context, order: Order| {
@@ -58,13 +56,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .parent(&fetch);
 
-    // Kept for reading the run's output by task handle after both tasks are
-    // moved into the workflow.
-    let fetch_handle = fetch.clone();
-    let summarize_handle = summarize.clone();
     let workflow = Workflow::new("dag-workflow-example")
-        .task(fetch)
-        .task(summarize);
+        .task(&fetch)
+        .task(&summarize);
 
     let worker = client
         .worker("dag-workflow-example")
@@ -89,8 +83,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     running.await??;
 
     let workflow_result = result?;
-    let fetched = workflow_result.output(&fetch_handle)?;
-    let summary = workflow_result.output(&summarize_handle)?;
+    let fetched = workflow_result.output(&fetch)?;
+    let summary = workflow_result.output(&summarize)?;
     println!(
         "fetch produced a total of {}; summarize said: {}",
         fetched.total, summary.message

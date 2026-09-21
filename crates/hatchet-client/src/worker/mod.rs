@@ -896,8 +896,8 @@ mod tests {
     async fn two_declarations_serving_the_same_action_are_rejected_by_name() {
         let error = client()
             .worker("w")
-            .register(&Workflow::new("pipeline").task(echo("build")))
-            .register(&Workflow::new("Pipeline").task(echo("Build")))
+            .register(&Workflow::new("pipeline").task(&echo("build")))
+            .register(&Workflow::new("Pipeline").task(&echo("Build")))
             .build()
             .await
             .expect_err("two declarations cannot serve one action");

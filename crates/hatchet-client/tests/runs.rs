@@ -378,9 +378,7 @@ async fn a_workflow_result_exposes_each_task_output() {
     let report = TaskBuilder::<Value, String>::new("report")
         .handler(|_ctx, _input| async move { Ok("done".to_string()) })
         .parent(&fetch);
-    let workflow = Workflow::new("Pipeline")
-        .task(fetch.clone())
-        .task(report.clone());
+    let workflow = Workflow::new("Pipeline").task(&fetch).task(&report);
 
     let (result, run_id) = together(
         workflow.run(&client, &json!({"repo": "hatchet-rs"}), RunOpts::default()),

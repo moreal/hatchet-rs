@@ -88,7 +88,7 @@ let task = client.task::<In, Out>("agent-run")
     .handler(|ctx: Context, input: In| async move { /* ... */ Ok(Out { pr: None }) });
 
 let wf = client.workflow("pipeline").cron("0 * * * *")
-    .task(a).task(b.parents([&a]));
+    .task(&a).task(&b);
 
 // 워커
 let worker = client.worker("mac-studio-1")

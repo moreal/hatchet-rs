@@ -105,8 +105,8 @@ async fn startup_checks_the_version_then_puts_workflows_then_registers() {
         .register(&echo("Agent-Run"))
         .register(
             &hatchet_client::Workflow::new("pipeline")
-                .task(echo("fetch"))
-                .task(echo("build")),
+                .task(&echo("fetch"))
+                .task(&echo("build")),
         )
         .build()
         .await

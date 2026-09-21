@@ -79,7 +79,7 @@ async fn a_cancelled_run_signals_its_handler() {
             }
         })
         .parent(&lead);
-    let workflow = Workflow::new("cancellable").task(lead).task(hold);
+    let workflow = Workflow::new("cancellable").task(&lead).task(&hold);
 
     let worker = harness::within(
         "registering the worker",

@@ -214,9 +214,7 @@ async fn a_dag_child_reads_its_parent_output() {
             }
         })
         .parent(&fetch);
-    let workflow = Workflow::new("order-pipeline")
-        .task(fetch.clone())
-        .task(report.clone());
+    let workflow = Workflow::new("order-pipeline").task(&fetch).task(&report);
 
     let worker = harness::within(
         "registering the worker",

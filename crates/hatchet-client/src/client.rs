@@ -319,7 +319,7 @@ mod tests {
         let task = client
             .task::<serde_json::Value, serde_json::Value>("agent-run")
             .handler(|_ctx, input| async move { Ok(input) });
-        let workflow = client.workflow("pipeline").task(task.clone());
+        let workflow = client.workflow("pipeline").task(&task);
         assert_eq!(task.name(), "agent-run");
         assert_eq!(workflow.name(), "pipeline");
     }

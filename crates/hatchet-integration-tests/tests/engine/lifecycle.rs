@@ -167,7 +167,7 @@ async fn a_cron_workflow_without_a_cron_input_registers() {
     let client = engine.client(&namespace);
 
     let yearly = Workflow::new("yearly").cron("0 0 1 1 *").task(
-        TaskBuilder::<Note, Note>::new("chime")
+        &TaskBuilder::<Note, Note>::new("chime")
             .handler(|_ctx, input: Note| async move { Ok(input) }),
     );
 

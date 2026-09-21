@@ -309,7 +309,7 @@ impl<I, O> Task<I, O> {
     /// let report = TaskBuilder::<(), ()>::new("report")
     ///     .handler(|_ctx, _input| async { Ok(()) })
     ///     .parent(&fetch);
-    /// let workflow = Workflow::new("pipeline").task(fetch).task(report);
+    /// let workflow = Workflow::new("pipeline").task(&fetch).task(&report);
     /// ```
     pub fn parent<PI, PO>(mut self, parent: &Task<PI, PO>) -> Self {
         self.def.parents.push(parent.def.name.clone());

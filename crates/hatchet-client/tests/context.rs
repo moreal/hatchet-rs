@@ -444,7 +444,7 @@ async fn spawn_workflow_triggers_the_workflow_by_its_wire_name() {
     // Declared here only to be spawned: its tasks run on some other worker.
     let step =
         TaskBuilder::<Value, Value>::new("step").handler(|_ctx, input| async move { Ok(input) });
-    let nightly = Workflow::new("Nightly-Pipeline").task(step);
+    let nightly = Workflow::new("Nightly-Pipeline").task(&step);
     let (tx, mut run_ids) = mpsc::unbounded_channel();
     let parent =
         TaskBuilder::<Value, Value>::new("agent-run").handler(move |ctx: Context, _input| {
@@ -502,7 +502,7 @@ async fn a_child_in_a_dag_reads_its_parent_output() {
             }
         })
         .parent(&fetch);
-    let pipeline = Workflow::new("pipeline").task(fetch).task(report);
+    let pipeline = Workflow::new("pipeline").task(&fetch).task(&report);
     let (_worker_id, _running) = worker_running(&engine, &pipeline).await;
 
     engine.push_action(start_with_payload(
@@ -539,7 +539,7 @@ async fn a_missing_parent_output_is_a_clear_error() {
             }
         })
         .parent(&fetch);
-    let pipeline = Workflow::new("pipeline").task(fetch).task(report);
+    let pipeline = Workflow::new("pipeline").task(&fetch).task(&report);
     let (_worker_id, _running) = worker_running(&engine, &pipeline).await;
 
     engine.push_action(start_with_payload(
