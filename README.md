@@ -25,6 +25,15 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 ```
 
+`hatchet-integration-tests` drives the SDK against a real `hatchet-lite` engine
+in Docker: the test binary starts `hatchet-lite` and Postgres itself, runs every
+criterion through them, and removes the containers when it exits. Those tests
+are `#[ignore = "needs Docker"]`, so the commands above pass without Docker;
+run them on their own with `cargo test -p hatchet-integration-tests --locked --
+--ignored --test-threads=4`, setting `HATCHET_LITE_VERSION` to the engine tag
+you want (default `v0.107.0`). CI runs them against both the baseline v0.107.0
+and the minimum supported v0.80.0.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

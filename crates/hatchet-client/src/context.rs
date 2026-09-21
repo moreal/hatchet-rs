@@ -280,16 +280,14 @@ impl Context {
 
     /// Gives this run's slot back while the handler carries on: it tells the
     /// engine that the run no longer occupies a slot on this worker, and then
-    /// frees the worker's own slot, so the worker can start another run at
-    /// once rather than when this handler returns.
+    /// frees the worker's own slot, so this process is free to start another
+    /// run rather than waiting for this handler to return.
     ///
     /// For a handler that is mostly waiting on something outside this process
     /// — a long-running job elsewhere, a child run, a human — and is not the
     /// reason the worker's concurrency is bounded. The handler keeps running;
     /// the run itself is unaffected, still reported and still subject to its
-    /// timeout. Waiting for a child run on a fully booked worker is the
-    /// typical case: without this, the child could never be assigned a slot
-    /// here.
+    /// timeout.
     ///
     /// Calling it more than once is harmless: the engine is told again, and
     /// the local slot — already given back — is left alone. Every other way a
@@ -298,6 +296,21 @@ impl Context {
     ///
     /// After a release the worker may be running more handlers at once than
     /// its `slots` — that is the point.
+    ///
+    /// # What the engine does with it
+    ///
+    /// Less than the name promises, on the engines this SDK supports. Both
+    /// `hatchet-lite` v0.80.0 and v0.107.0 answer `ReleaseSlot` with `OK` and
+    /// then go on counting the run against the worker: a queued run that
+    /// needs this worker's last slot is not assigned until the releasing run
+    /// itself ends. The integration test
+    /// `release_slot_is_accepted_but_does_not_free_the_worker` pins that
+    /// behaviour and fails if a future engine starts honouring the release.
+    ///
+    /// So the *local* half is what you can count on today: this process stops
+    /// holding a slot for a handler that is only waiting. A worker that must
+    /// be able to start a child run while its parent waits needs slots for
+    /// both, or a second worker.
     ///
     /// # Errors
     ///
@@ -510,16 +523,22 @@ impl Context {
     /// **A parent that waits for a child holds its slot while it waits.** On a
     /// worker whose slots are all taken, and where the child can only run on
     /// *this* worker, that is a deadlock: the child cannot start until a slot
-    /// frees up, and no slot frees up until the child finishes. Give the slot
-    /// back before waiting:
+    /// frees up, and no slot frees up until the child finishes.
+    ///
+    /// Give the worker room for both, by declaring more slots than the
+    /// deepest chain of waiting parents, or let the child run on a worker of
+    /// its own. [`release_slot`](Context::release_slot) reads like the answer
+    /// and is worth calling for what it does locally, but it does not break
+    /// this deadlock on the engines this SDK supports — see its own
+    /// documentation for what they do with it:
     ///
     /// ```no_run
     /// # use hatchet_client::{Context, RunOpts, TaskBuilder, TaskError};
     /// # async fn example(ctx: Context) -> Result<u32, TaskError> {
     /// # let child = TaskBuilder::<(), u32>::new("child")
     /// #     .handler(|_ctx, _input| async { Ok(1) });
-    /// // This handler is about to do nothing but wait, so the slot is of
-    /// // more use to the child than to it.
+    /// // This handler is about to do nothing but wait, so it stops holding
+    /// // a slot in this process.
     /// ctx.release_slot().await?;
     /// let counted = ctx.run(&child, &(), RunOpts::default()).await?;
     /// # Ok(counted)

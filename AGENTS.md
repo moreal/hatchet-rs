@@ -30,6 +30,22 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 ```
 
+The end-to-end tests in `crates/hatchet-integration-tests` run against a real
+`hatchet-lite` engine and are all `#[ignore = "needs Docker"]`, so the command
+above needs no Docker. Run them separately, once per supported engine:
+
+```sh
+HATCHET_LITE_VERSION=v0.107.0 cargo test -p hatchet-integration-tests --locked -- --ignored --test-threads=4
+HATCHET_LITE_VERSION=v0.80.0  cargo test -p hatchet-integration-tests --locked -- --ignored --test-threads=4
+```
+
+They need Docker and pull `postgres:15` and
+`ghcr.io/hatchet-dev/hatchet/hatchet-lite:$HATCHET_LITE_VERSION`
+(default `v0.107.0`). The whole binary shares one engine, started on the first
+test and removed when the process exits; two runs may go on at once, since each
+one only ever sweeps containers left by a process that is gone. CI runs both
+versions in the `integration` matrix job.
+
 Repo tasks run through `cargo xtask <subcommand>`:
 
 - `cargo xtask vendor-protos <tag>` copies the protos from the official repository into `api-contracts/` (never edit them by hand).

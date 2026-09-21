@@ -29,6 +29,30 @@ jobs:
       - run: cargo check --workspace --locked
       - run: cargo test --workspace --all-features --locked
 
+  integration:
+    # The real engine, on both the baseline and the minimum supported version.
+    # The tests are `#[ignore]`d, so this is the only job that needs Docker —
+    # `check` above runs the same workspace without it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        hatchet: [v0.80.0, v0.107.0]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Pulled here rather than by the harness: its 120-second start budget is
+      # for the engine becoming ready, not for fetching a few hundred MB.
+      - name: Pull the engine images
+        run: |
+          docker pull postgres:15
+          docker pull ghcr.io/hatchet-dev/hatchet/hatchet-lite:${{ matrix.hatchet }}
+      - run: cargo test -p hatchet-integration-tests --locked -- --ignored --test-threads=4
+        env:
+          HATCHET_LITE_VERSION: ${{ matrix.hatchet }}
+
   msrv:
     runs-on: ubuntu-latest
     steps:

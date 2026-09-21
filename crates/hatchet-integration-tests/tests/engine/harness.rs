@@ -23,7 +23,7 @@ use std::{
     future::Future,
     process::Command,
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use hatchet_client::{Client, TlsStrategy};
@@ -40,13 +40,25 @@ type BoxError = Box<dyn Error + Send + Sync>;
 
 /// The label every container the harness starts carries, so a crashed run's
 /// leftovers can be found and removed by the next one.
+///
+/// The *value* names the run that owns the container — see [`owner_id`] — so
+/// that the sweep can tell a dead run's leftovers from the live containers of
+/// another test process on the same Docker host.
 const LABEL_KEY: &str = "hatchet-rs-it";
-const LABEL_VALUE: &str = "1";
 
 /// Prefix for the per-session network and the container names. Also what the
 /// leftover sweep looks for when removing networks, which testcontainers
 /// creates without labels.
 const NAME_PREFIX: &str = "hatchet-rs-it";
+
+/// How long an owner's entries are left alone while its pid is still alive.
+///
+/// Liveness alone is not enough: pids are recycled, so an abandoned run's pid
+/// can come back as an unrelated live process and its leftovers would then
+/// never be swept. Past this age we assume that is what happened — no run of
+/// this suite comes anywhere near half an hour, while every budget in it is
+/// counted in seconds.
+const OWNER_MAX_AGE: Duration = Duration::from_secs(30 * 60);
 
 /// The tenant `hatchet-lite` seeds on first boot.
 const TENANT_ID: &str = "707d0855-80ab-4e1f-a156-f1c4546cbf52";
@@ -187,7 +199,29 @@ impl Running {
     /// Panics if the worker panicked, did not shut down cleanly, or took
     /// longer than [`RUN_LIMIT`] to stop.
     pub async fn stop(self) {
+        self.ask_to_stop();
+        self.wait().await;
+    }
+
+    /// Asks the worker to stop and returns at once, leaving the waiting to
+    /// [`wait`](Self::wait). What criterion 9 needs: between the two it can
+    /// check that the worker has *not* finished while a run is still going.
+    pub fn ask_to_stop(&self) {
         self.shutdown.shutdown();
+    }
+
+    /// Whether `Worker::run` has already returned.
+    pub fn has_stopped(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    /// Waits for `Worker::run` to return.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the worker panicked, did not shut down cleanly, or took
+    /// longer than [`RUN_LIMIT`] to stop.
+    pub async fn wait(self) {
         within("the worker's shutdown", self.task)
             .await
             .expect("the worker task does not panic")
@@ -265,7 +299,9 @@ impl Engine {
 
 async fn start(version: &str) -> Result<Engine, BoxError> {
     let suffix = random_suffix();
-    let network = format!("{NAME_PREFIX}-net-{suffix}");
+    // The owner goes in the name because testcontainers creates networks
+    // without labels, so the name is the only place the sweep can read it.
+    let network = format!("{NAME_PREFIX}-net-{}-{suffix}", owner_id());
     // On a user-defined network Docker resolves container names, so this is
     // the host the engine reaches Postgres at. The default bridge has no DNS
     // at all, which is why the network is not optional.
@@ -282,7 +318,7 @@ async fn start(version: &str) -> Result<Engine, BoxError> {
         )
         .with_network(network.clone())
         .with_container_name(postgres_host.clone())
-        .with_label(LABEL_KEY, LABEL_VALUE)
+        .with_label(LABEL_KEY, owner_id())
         .with_env_var("POSTGRES_USER", "hatchet")
         .with_env_var("POSTGRES_PASSWORD", "hatchet")
         .with_env_var("POSTGRES_DB", "hatchet")
@@ -294,7 +330,7 @@ async fn start(version: &str) -> Result<Engine, BoxError> {
         .with_exposed_port(GRPC_PORT.into())
         .with_network(network)
         .with_container_name(format!("{NAME_PREFIX}-engine-{suffix}"))
-        .with_label(LABEL_KEY, LABEL_VALUE)
+        .with_label(LABEL_KEY, owner_id())
         .with_env_var(
             "DATABASE_URL",
             format!("postgresql://hatchet:hatchet@{postgres_host}:5432/hatchet?sslmode=disable"),
@@ -360,24 +396,39 @@ async fn become_ready(
 ) -> Result<(String, String), BoxError> {
     let deadline = tokio::time::Instant::now() + START_LIMIT;
     let mut last = "the engine was never asked".to_string();
+
+    // A token first: the command only succeeds once the tenant row exists.
+    let mut issued = None;
     while tokio::time::Instant::now() < deadline {
         match issue_token(engine).await {
             Ok(token) => {
-                let client = Client::builder()
-                    .token(token.as_str())
-                    .host_port(host_port)
-                    .tls(TlsStrategy::None)
-                    .build()?;
-                match client.engine_version().await {
-                    Ok(version) if !version.is_empty() => return Ok((token, version)),
-                    Ok(_) => last = "the engine reported an empty version".to_string(),
-                    Err(error) => last = format!("GetVersion: {error}"),
-                }
+                issued = Some(token);
+                break;
             }
             Err(error) => last = format!("token create: {error}"),
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
+
+    // Then gRPC, which starts accepting a moment after that. One client for
+    // every attempt: the token does not change, and a fresh client per
+    // 250 ms would open a fresh connection each time for nothing.
+    if let Some(token) = issued {
+        let client = Client::builder()
+            .token(token.as_str())
+            .host_port(host_port)
+            .tls(TlsStrategy::None)
+            .build()?;
+        while tokio::time::Instant::now() < deadline {
+            match client.engine_version().await {
+                Ok(version) if !version.is_empty() => return Ok((token, version)),
+                Ok(_) => last = "the engine reported an empty version".to_string(),
+                Err(error) => last = format!("GetVersion: {error}"),
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
     Err(format!(
         "the engine was not ready within {}s; the last attempt said: {last}",
         START_LIMIT.as_secs()
@@ -425,7 +476,17 @@ fn remove(containers: Containers) {
         }
         let _ = done.send(());
     });
-    let _ = wait.recv_timeout(Duration::from_secs(60));
+    // Bounded, because this runs from an `atexit` hook where a hang would
+    // stop the process from exiting at all. Saying so matters: what is left
+    // behind is a pair of containers, and the next run only sweeps them once
+    // this pid is gone.
+    if wait.recv_timeout(Duration::from_secs(60)).is_err() {
+        eprintln!(
+            "harness: the containers were still being removed after 60s; \
+             check `docker ps -a --filter label={LABEL_KEY}={}` and remove them by hand",
+            owner_id()
+        );
+    }
 }
 
 /// Stops the containers when the test process exits normally.
@@ -451,31 +512,127 @@ fn register_cleanup() {
     });
 }
 
-/// Removes whatever a previous run left behind: containers carrying our label,
-/// then the networks named after us that nothing is attached to any more.
+/// Who owns a container or a network: the test process that created it, and
+/// when that process claimed ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Owner {
+    pid: i32,
+    since_unix: u64,
+}
+
+/// This process's owner id, `<pid>-<unix seconds>`, fixed for the run.
+///
+/// It goes into the label *value* on every container and into the per-session
+/// network's name, which is what keeps [`sweep_leftovers`] from touching a
+/// concurrently running test process — two engine versions being tried side
+/// by side, most of all.
+fn owner_id() -> &'static str {
+    static OWNER: OnceLock<String> = OnceLock::new();
+    OWNER.get_or_init(|| format!("{}-{}", std::process::id(), now_unix()))
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or_default()
+}
+
+/// The owner encoded at the start of `text`, which is either a whole label
+/// value (`"4242-1758412800"`) or the tail of a network name
+/// (`"4242-1758412800-k3f9qz"`).
+fn owner_in(text: &str) -> Option<Owner> {
+    let mut parts = text.split('-');
+    let pid = parts.next()?.parse().ok()?;
+    let since_unix = parts.next()?.parse().ok()?;
+    Some(Owner { pid, since_unix })
+}
+
+/// Whether the sweep may remove an entry labelled or named `text`.
+///
+/// Pure, so the decision is testable without Docker: `alive` answers whether a
+/// pid is a live process on this host, and `now_unix` is the current time.
+///
+/// - An entry whose owner cannot be read at all is swept. Only this harness
+///   writes these labels and names, so an unreadable one comes from a version
+///   of it that is no longer running.
+/// - Our own entries are never swept, however old they look.
+/// - Everything else goes when its owner is gone, or when it is older than
+///   [`OWNER_MAX_AGE`] (see there for why age matters at all).
+fn should_sweep(text: &str, now_unix: u64, alive: impl Fn(i32) -> bool) -> bool {
+    match owner_in(text) {
+        None => true,
+        Some(owner) if owner.pid == std::process::id() as i32 => false,
+        Some(owner) if !alive(owner.pid) => true,
+        Some(owner) => now_unix.saturating_sub(owner.since_unix) > OWNER_MAX_AGE.as_secs(),
+    }
+}
+
+/// Whether `pid` is a live process on this host.
+///
+/// `kill(pid, 0)` performs the permission checks and the lookup without
+/// sending anything: success means the process exists, `EPERM` means it
+/// exists but belongs to someone else, and only `ESRCH` means it is gone.
+fn pid_is_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: `kill` with signal 0 sends nothing; it only reports whether the
+    // process exists. No memory is involved.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Removes whatever a *previous* run left behind: containers labelled by an
+/// owner that is no longer around, then the networks named after such an owner.
+///
+/// Scoped by owner on purpose. A sweep of every entry carrying our label would
+/// delete the live containers of any other test process on the same Docker
+/// host — running the suite against both engine versions at once is exactly
+/// that, and so is a CI runner shared by two matrix jobs.
 ///
 /// Best effort — it shells out to `docker`, ignores every failure, and a
 /// network another run is still using simply refuses to be removed.
 fn sweep_leftovers() {
+    let now = now_unix();
     let containers = docker(&[
         "ps",
-        "-aq",
+        "-a",
         "--filter",
-        &format!("label={LABEL_KEY}={LABEL_VALUE}"),
+        &format!("label={LABEL_KEY}"),
+        "--format",
+        &format!("{{{{.ID}}}} {{{{.Label \"{LABEL_KEY}\"}}}}"),
     ]);
-    for id in containers.split_whitespace() {
-        let _ = docker(&["rm", "-f", id]);
+    for (id, owner) in containers.lines().filter_map(split_once_space) {
+        if should_sweep(owner, now, pid_is_alive) {
+            let _ = docker(&["rm", "-f", id]);
+        }
     }
+
     let networks = docker(&[
         "network",
         "ls",
-        "-q",
         "--filter",
         &format!("name={NAME_PREFIX}-net-"),
+        "--format",
+        "{{.ID}} {{.Name}}",
     ]);
-    for id in networks.split_whitespace() {
-        let _ = docker(&["network", "rm", id]);
+    for (id, name) in networks.lines().filter_map(split_once_space) {
+        let owner = name
+            .strip_prefix(&format!("{NAME_PREFIX}-net-"))
+            .unwrap_or(name);
+        if should_sweep(owner, now, pid_is_alive) {
+            let _ = docker(&["network", "rm", id]);
+        }
     }
+}
+
+/// `"abc123 hatchet-rs-it-net-42-1-k3f9"` as `("abc123", "hatchet-rs-it-net-42-1-k3f9")`.
+fn split_once_space(line: &str) -> Option<(&str, &str)> {
+    let (first, rest) = line.trim().split_once(' ')?;
+    Some((first.trim(), rest.trim()))
 }
 
 fn docker(args: &[&str]) -> String {
@@ -554,5 +711,98 @@ mod tests {
     fn output_without_a_jwt_yields_nothing() {
         assert_eq!(jwt_in("tenant not found\n"), None);
         assert_eq!(jwt_in("eyJhbGciOi.short.sig"), None);
+    }
+
+    /// Every pid is alive. The harshest world for the sweep: nothing may go
+    /// except what age condemns.
+    fn all_alive(_pid: i32) -> bool {
+        true
+    }
+
+    /// No pid is alive.
+    fn none_alive(_pid: i32) -> bool {
+        false
+    }
+
+    const NOW: u64 = 1_758_412_800;
+
+    #[test]
+    fn an_owner_id_carries_this_pid_and_a_timestamp() {
+        let owner = owner_in(owner_id()).expect("our own owner id parses");
+        assert_eq!(owner.pid, std::process::id() as i32);
+        assert!(
+            owner.since_unix.abs_diff(now_unix()) < 60,
+            "the timestamp is when this process claimed ownership: {owner:?}"
+        );
+        assert_eq!(owner_id(), owner_id(), "and it is fixed for the run");
+    }
+
+    #[test]
+    fn a_network_names_tail_parses_the_same_way_as_a_label_value() {
+        assert_eq!(
+            owner_in("4242-1758412800-k3f9qz"),
+            Some(Owner {
+                pid: 4242,
+                since_unix: 1_758_412_800
+            })
+        );
+        assert_eq!(
+            owner_in("4242-1758412800"),
+            owner_in("4242-1758412800-k3f9qz")
+        );
+    }
+
+    #[test]
+    fn a_live_owners_entries_are_left_alone() {
+        assert!(
+            !should_sweep("4242-1758412800", NOW, all_alive),
+            "a second test process on this host must keep its containers"
+        );
+    }
+
+    #[test]
+    fn a_dead_owners_entries_are_swept() {
+        assert!(should_sweep("4242-1758412800", NOW, none_alive));
+    }
+
+    #[test]
+    fn our_own_entries_are_never_swept() {
+        let ours = owner_id();
+        assert!(!should_sweep(ours, NOW, none_alive), "{ours}");
+        assert!(!should_sweep(ours, u64::MAX, none_alive), "{ours}");
+    }
+
+    #[test]
+    fn a_live_owner_older_than_the_age_limit_is_taken_for_a_recycled_pid() {
+        let stale = NOW - OWNER_MAX_AGE.as_secs() - 1;
+        assert!(should_sweep(&format!("4242-{stale}"), NOW, all_alive));
+        let recent = NOW - OWNER_MAX_AGE.as_secs();
+        assert!(!should_sweep(&format!("4242-{recent}"), NOW, all_alive));
+    }
+
+    #[test]
+    fn a_clock_that_went_backwards_sweeps_nothing() {
+        assert!(!should_sweep("4242-1758412800", NOW - 10_000, all_alive));
+    }
+
+    #[test]
+    fn an_unreadable_owner_is_swept() {
+        for text in ["1", "", "old", "-1-2", "abc-1758412800", "4242-later"] {
+            assert!(should_sweep(text, NOW, all_alive), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_from_dockers_format_splits_into_id_and_owner() {
+        assert_eq!(
+            split_once_space("abc123 4242-1758412800"),
+            Some(("abc123", "4242-1758412800"))
+        );
+        assert_eq!(
+            split_once_space("  net99 hatchet-rs-it-net-4242-1758412800-k3f9qz  "),
+            Some(("net99", "hatchet-rs-it-net-4242-1758412800-k3f9qz"))
+        );
+        assert_eq!(split_once_space("noowner"), None);
+        assert_eq!(split_once_space(""), None);
     }
 }
