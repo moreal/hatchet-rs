@@ -22,14 +22,26 @@ const ENV_TLS_ROOT_CA_FILE: &str = "HATCHET_CLIENT_TLS_ROOT_CA_FILE";
 const ENV_TLS_SERVER_NAME: &str = "HATCHET_CLIENT_TLS_SERVER_NAME";
 
 /// How the gRPC connection is secured.
+///
+/// [`Tls`](TlsStrategy::Tls) and [`Mtls`](TlsStrategy::Mtls) need TLS
+/// compiled in: a rustls crypto provider (`tls-ring`, on by default, or
+/// `tls-aws-lc`) and a root store (`tls-native-roots`, on by default, or
+/// `tls-webpki-roots`) — unless `HATCHET_CLIENT_TLS_ROOT_CA_FILE` supplies
+/// the roots. A build missing either fails at [`Client::new`](crate::Client::new)
+/// with an [`Error::Config`] naming the feature to enable;
+/// [`None`](TlsStrategy::None) still works there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TlsStrategy {
-    /// Plaintext. For local development against `hatchet-lite`.
+    /// Plaintext. For local development against `hatchet-lite`, which speaks
+    /// plaintext gRPC. Needs no `tls-*` feature.
     None,
-    /// TLS with server verification (the default).
+    /// TLS with server verification (the default). Needs a crypto provider
+    /// feature, and a root store feature or a root CA file.
     #[default]
     Tls,
-    /// TLS with a client certificate.
+    /// TLS with a client certificate: [`Tls`](TlsStrategy::Tls) plus
+    /// `HATCHET_CLIENT_TLS_CERT_FILE` and `HATCHET_CLIENT_TLS_KEY_FILE`,
+    /// without which [`Client::new`](crate::Client::new) fails.
     Mtls,
 }
 
@@ -87,6 +99,11 @@ impl ClientConfig {
     }
 
     /// Resolves the configuration from `HATCHET_CLIENT_*` variables alone.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`ClientBuilder::build_config`], which this is the
+    /// no-explicit-settings case of.
     pub fn from_env() -> Result<Self> {
         Self::builder().build_config()
     }
@@ -149,7 +166,23 @@ impl ClientConfig {
 }
 
 /// Builds a [`ClientConfig`]. Anything not set here falls back to the
-/// `HATCHET_CLIENT_*` environment variable, then to the token's claims.
+/// `HATCHET_CLIENT_*` environment variable, then to the token's claims. An
+/// environment variable set to the empty string counts as unset.
+///
+/// ```no_run
+/// # use hatchet_client::{Client, TlsStrategy};
+/// # fn example(token: String) -> hatchet_client::Result<()> {
+/// // Everything explicit: a local hatchet-lite, which speaks plaintext.
+/// let client = Client::builder()
+///     .token(token)
+///     .host_port("localhost:7077")
+///     .namespace("dev")
+///     .tls(TlsStrategy::None)
+///     .build()?;
+/// assert_eq!(client.config().namespace(), "dev_");
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Default)]
 #[must_use = "a client builder configures nothing until `build` is called"]
 pub struct ClientBuilder {
@@ -228,11 +261,26 @@ impl ClientBuilder {
     }
 
     /// Resolves the configuration against the process environment.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] when no token was given and `HATCHET_CLIENT_TOKEN` is
+    /// unset, or when `HATCHET_CLIENT_TLS_STRATEGY` is not `none`, `tls` or
+    /// `mtls`; [`Error::InvalidToken`] when the token is not a JWT whose
+    /// payload decodes, or when a setting has neither an explicit value, an
+    /// environment variable, nor the claim it falls back to (`host_port` ←
+    /// `grpc_broadcast_address`, `server_url` ← `server_url`, `tenant_id` ←
+    /// `sub`).
     pub fn build_config(self) -> Result<ClientConfig> {
         self.resolve(&|key| std::env::var(key).ok())
     }
 
     /// Resolves the configuration and creates a [`Client`](crate::Client).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`build_config`](ClientBuilder::build_config) and
+    /// [`Client::new`](crate::Client::new).
     ///
     /// # Panics
     ///

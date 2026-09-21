@@ -76,7 +76,37 @@ pub(crate) struct TaskDef {
 /// Configures a task before its handler is attached.
 ///
 /// `I` is the input the handler receives and `O` the output it returns; both
-/// cross the wire as JSON.
+/// cross the wire as JSON. [`handler`](TaskBuilder::handler) finishes the
+/// declaration and hands back a [`Task`], which a worker registers and a
+/// client triggers.
+///
+/// The options set here are per task. The ones marked "standalone
+/// registration only" — [`on_events`](TaskBuilder::on_events),
+/// [`cron`](TaskBuilder::cron), [`cron_input`](TaskBuilder::cron_input),
+/// [`description`](TaskBuilder::description),
+/// [`version`](TaskBuilder::version),
+/// [`default_priority`](TaskBuilder::default_priority) — belong to the
+/// workflow a standalone task implies; setting them on a task that is then
+/// added to a [`Workflow`](crate::Workflow) is an
+/// [`Error::InvalidDeclaration`](crate::Error::InvalidDeclaration) at
+/// registration.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use hatchet_client::{Concurrency, DesiredLabel, TaskBuilder};
+///
+/// let agent_run = TaskBuilder::<String, String>::new("agent-run")
+///     .retries(1)
+///     .retry_backoff(2.0, 60)
+///     .execution_timeout(Duration::from_secs(2 * 3600))
+///     .concurrency(Concurrency::expr("input.device_id").max_runs(1))
+///     .worker_label("os", DesiredLabel::eq("macos").required())
+///     .on_events(["approval.granted"])
+///     .handler(|_ctx, repo: String| async move { Ok(format!("reviewed {repo}")) });
+///
+/// assert_eq!(agent_run.name(), "agent-run");
+/// ```
 #[must_use = "a task builder declares nothing until `handler` is called"]
 pub struct TaskBuilder<I, O> {
     name: String,

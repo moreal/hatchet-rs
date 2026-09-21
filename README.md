@@ -1,21 +1,281 @@
 # hatchet-rs
 
 Rust SDK for [Hatchet](https://hatchet.run), the self-hosted task queue and
-workflow engine: attach Rust workers to a Hatchet engine and trigger tasks.
+workflow engine: declare tasks and workflows, run them on a Rust worker, and
+trigger runs from anywhere.
 
-> **Status: pre-alpha.** Nothing is published yet and there is no usable API.
-> The design is in [`docs/2026-09-19-hatchet-rs-design.md`](docs/2026-09-19-hatchet-rs-design.md)
-> and the milestone plan in [`docs/2026-09-19-hatchet-rs-mvp.md`](docs/2026-09-19-hatchet-rs-mvp.md).
+> **Status: pre-release.** Neither crate has been published to crates.io yet,
+> and the API may still change before 0.1.0. What is here works and is
+> exercised against real `hatchet-lite` engines in CI; see
+> [Supported scope](#supported-scope) for what is in and what is not.
 
 ## Crates
 
 | Crate | Purpose |
 |---|---|
-| `hatchet-client` | Public SDK: configuration, task/workflow declaration, worker runtime, triggering |
+| `hatchet-client` | The SDK: configuration, task/workflow declaration, worker runtime, triggering, events |
 | `hatchet-proto` | Generated prost/tonic code for the Hatchet gRPC API (committed; no `protoc` needed) |
 
-Written from scratch against the official Hatchet repository (v0.107.0 protos
-and the Go/Python/TypeScript SDKs). Minimum supported engine: v0.80.0.
+Written from scratch against the official Hatchet repository at v0.107.0 (its
+protos and its Go, Python and TypeScript SDKs). `hatchet-proto` re-exports
+`prost`, `prost_types` and `tonic`, and its public API is made of their types,
+so a major-version bump of any of them is a breaking change for it.
+
+## Requirements
+
+- Rust **1.88** or newer (edition 2024; the MSRV comes from tonic 0.14).
+- A Hatchet engine at **v0.80.0 or newer**. The worker checks this at
+  `WorkerBuilder::build` and refuses to start against anything older;
+  `Client::check_engine_version()` asks on its own.
+- CI runs the real-engine integration suite against **v0.80.0** (the minimum)
+  and **v0.107.0** (the baseline the protos come from), both as `hatchet-lite`
+  in Docker.
+
+## Installation
+
+Until the crates are published, depend on this repository directly:
+
+```toml
+[dependencies]
+hatchet-client = { git = "https://github.com/moreal/hatchet-rs" }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+Once 0.1.0 is on crates.io this becomes `cargo add hatchet-client`, i.e.
+`hatchet-client = "0.1"`. `hatchet-proto` comes along as a dependency; add it
+explicitly only if you want to speak to the engine at the gRPC level yourself.
+
+## Quick start
+
+The worker side and the trigger side of one task, in one process. This is
+[`crates/hatchet-client/examples/standalone_task.rs`](crates/hatchet-client/examples/standalone_task.rs)
+verbatim, and a test in this repository keeps the two identical:
+
+```rust
+use hatchet_client::{Client, Context, RunOpts, TaskBuilder};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, Serialize)]
+struct Greeting {
+    name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Greeted {
+    message: String,
+}
+
+async fn greet(_ctx: Context, input: Greeting) -> Result<Greeted, hatchet_client::TaskError> {
+    Ok(Greeted {
+        message: format!("Hello, {}!", input.name),
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt::init();
+
+    let client = Client::from_env()?;
+    let greet_task = TaskBuilder::new("greet").handler(greet);
+
+    let worker = client
+        .worker("standalone-task-example")
+        .register(&greet_task)
+        .build()
+        .await?;
+    // Take the shutdown handle before `run`, which consumes the worker; run
+    // it in the background so this process can trigger work against it.
+    let shutdown = worker.shutdown_handle();
+    let running = tokio::spawn(worker.run());
+
+    let result = greet_task
+        .run(
+            &client,
+            &Greeting {
+                name: "Hatchet".to_string(),
+            },
+            RunOpts::default(),
+        )
+        .await;
+
+    // Stop the worker whether the run succeeded or not, so this process
+    // always terminates on its own.
+    shutdown.shutdown();
+    running.await??;
+
+    let greeted = result?;
+    println!("worker returned: {}", greeted.message);
+    Ok(())
+}
+```
+
+Four more runnable examples — a DAG, an event trigger, a long-running task
+with timeout refreshes and cancellation, and worker-label routing — live in
+`crates/hatchet-client/examples/`. Its
+[README](crates/hatchet-client/examples/README.md) is a walkthrough that
+starts a local `hatchet-lite` engine in Docker, runs every example against it,
+and cleans up; each example's expected final line is written down there.
+
+## Configuration
+
+`Client::from_env()` and `Client::builder()` resolve every setting the same
+way: **an explicit builder call wins over the environment variable, which wins
+over the claim inside the API token.**
+
+| Variable | Builder | Meaning |
+|---|---|---|
+| `HATCHET_CLIENT_TOKEN` | `.token(..)` | The API token. Required; there is no fallback. |
+| `HATCHET_CLIENT_HOST_PORT` | `.host_port(..)` | The engine's gRPC `host:port`. Falls back to the token's `grpc_broadcast_address`. |
+| `HATCHET_CLIENT_SERVER_URL` | `.server_url(..)` | The engine's REST/UI base URL. Falls back to the token's `server_url`. |
+| `HATCHET_CLIENT_TENANT_ID` | `.tenant_id(..)` | The tenant. Falls back to the token's `sub`. |
+| `HATCHET_CLIENT_NAMESPACE` | `.namespace(..)` | Prefix for workflow names, event keys and triggers. Normalised to `lowercase_`. |
+| `HATCHET_CLIENT_TLS_STRATEGY` | `.tls(..)` | `none`, `tls` (the default) or `mtls`. |
+| `HATCHET_CLIENT_TLS_CERT_FILE` | `.tls_cert_file(..)` | Client certificate, for `mtls`. |
+| `HATCHET_CLIENT_TLS_KEY_FILE` | `.tls_key_file(..)` | Client key, for `mtls`. |
+| `HATCHET_CLIENT_TLS_ROOT_CA_FILE` | `.tls_root_ca_file(..)` | Root CA to trust instead of the compiled-in root store. |
+| `HATCHET_CLIENT_TLS_SERVER_NAME` | `.tls_server_name(..)` | Name the server certificate is verified against. Defaults to the host of `host_port`. |
+
+The token is a JWT whose payload the SDK base64-decodes without verifying the
+signature — the same thing the official SDKs do — to read those three claims.
+An empty environment variable counts as unset.
+
+## TLS features
+
+TLS is assembled from a rustls crypto provider and a root store, each behind a
+cargo feature that forwards to tonic's feature of the same name:
+
+| Feature | Default | What it does |
+|---|---|---|
+| `tls-ring` | yes | *ring* as the rustls crypto provider |
+| `tls-aws-lc` | no | aws-lc-rs as the crypto provider (needs a C toolchain and cmake) |
+| `tls-native-roots` | yes | verify the engine against the platform's trust store |
+| `tls-webpki-roots` | no | verify it against the bundled webpki roots |
+
+With no crypto provider compiled in the crate still builds and plaintext
+(`HATCHET_CLIENT_TLS_STRATEGY=none`, which is what a local `hatchet-lite`
+speaks) still works; `tls` and `mtls` then fail at `Client::new` with an
+`Error::Config` that names the features to enable. Native roots win when both
+root stores are compiled in, and `HATCHET_CLIENT_TLS_ROOT_CA_FILE` overrides
+both. CI checks `--no-default-features`, `tls-ring` alone, and
+`tls-aws-lc,tls-webpki-roots`.
+
+## Supported scope
+
+| Area | What is there |
+|---|---|
+| Configuration and connection | Token claims, `HATCHET_CLIENT_*`, namespaces, TLS (`none`/`tls`/`mtls`), a tonic channel with keepalive, gzip and the auth header, unary retries |
+| Declaration and registration | Standalone tasks and workflows (DAGs via task parents), retries and backoff, execution and schedule timeouts, CEL concurrency keys, static rate limits, per-task desired worker labels, event and cron triggers, cron input, default priority |
+| Worker runtime | `Register` with labels, slot config and runtime info; a reconnecting `ListenV2` loop with error classification; a 4-second heartbeat; a slot semaphore; per-run cancellation; panic capture; STARTED/COMPLETED/FAILED reporting; non-retryable failures; graceful shutdown |
+| Task context | Input, parent outputs, additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream`, `upsert_labels`; spawning child runs and awaiting them |
+| Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels |
+
+### Not yet supported / roadmap
+
+None of these exist today, and none of them are faked:
+
+- Durable tasks (the `V1Dispatcher.DurableTask` stream) and batch tasks.
+- Conditions: `wait_for`, `skip_if`, `cancel_if`.
+- `on_failure` / `on_success` handlers.
+- Idempotency keys for top-level runs, and sticky workers.
+- Rate-limit *expressions* (static rate limits are supported).
+- The REST management API — runs, crons, schedules, workers, filters,
+  webhooks, logs, metrics. **This includes cancelling a run from the client
+  side:** a handler can only *observe* cancellation through
+  `Context::cancelled()`/`is_cancelled()`; the SDK has no public API to
+  request it. That a cancellation reaches the handler *is* verified against a
+  real engine, but the test has to cancel through `hatchet-proto`'s generated
+  `CancelTasks` client — which is what an application would have to do today
+  too, short of the dashboard.
+- Subscribing to a run's output stream. `Context::put_stream` publishes
+  chunks; nothing here reads them back.
+- OpenTelemetry.
+- Engines older than v0.80.0 (`Listen` v1, legacy `slots`,
+  `START_GET_GROUP_KEY`).
+- A switch to turn gzip off (the Go SDK's `DisableGzipCompression`). gzip is
+  always on, in both directions.
+
+## Differences from the official Go SDK
+
+### Intentional design differences
+
+Three, recorded in [`AGENTS.md`](AGENTS.md):
+
+1. **Graceful shutdown waits for the runs in flight.** Go does not; Python
+   does, and this SDK follows Python. A worker asked to stop leaves the action
+   stream, sends `Unsubscribe`, keeps heartbeating, and waits up to
+   `WorkerBuilder::shutdown_grace` (default 30 s) for its runs to finish
+   before cancelling the stragglers. Verified against real engines: the
+   in-flight run completed and was reported, and the engine did not reassign
+   it after `Unsubscribe`.
+2. **Per-task desired worker labels.** `TaskBuilder::worker_label` exists;
+   the Go SDK only has them per run. Verified against real engines: with the
+   label requirement, runs go to the matching worker in both directions.
+3. **Registered workflow names are lowercased whole.** Go and Python lowercase
+   only the action id (`workflow:task`) and register the workflow name as
+   declared. Triggering therefore goes through the same name function, so a
+   name declared as `Agent-Run` in namespace `dev` registers *and* triggers as
+   `dev_agent-run`. **Not verified:** whether a workflow registered by a Go or
+   Python SDK under a differently-cased name is a different workflow to the
+   engine. Proving that needs an official SDK in the test harness, which this
+   one does not have — so do not rely on a Rust worker and a Go worker sharing
+   one workflow name that is not already lowercase.
+
+### Other user-visible behavioural differences
+
+These are implementation choices, not design goals:
+
+4. **A namespace that already ends in `_` is not given another one.**
+   `dev_` stays `dev_`; Go turns it into `dev__`. Python and TypeScript behave
+   as this SDK does.
+5. **`run_many` stops at the chunk that failed** and returns the ids it
+   already started as `Error::PartialBulkTrigger` (or the plain error, when
+   nothing was started). Go sends every remaining chunk and joins the errors,
+   which costs the positional correspondence between ids and inputs. Verified
+   against real engines: on success, `run_many` pairs results with inputs by
+   position.
+6. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
+   and the engine *rejects* `Register` with `UNKNOWN` (`invalid sdk: UNKNOWN`)
+   — verified against a real engine. The SDK sends `extra = "rust"` instead,
+   and omits `language_version` too.
+7. **The heartbeat interval starts when a beat completes**, not when it was
+   due — 4 seconds either way, and the same as Python. Go measures start to
+   start, which follows a slow beat with one right behind it.
+8. **An engine below v0.80.0, or one whose version string will not parse, is
+   an error at worker startup** (`Error::UnsupportedEngine` /
+   `Error::InvalidEngineVersion`). Go treats a version it cannot parse as
+   supported.
+9. **Stream error policy.** `Unimplemented` is fatal — the worker stops and
+   surfaces it — where Go leaves it among the "other" codes it keeps
+   reconnecting on until ten failures in a row. `Cancelled` ends the worker's
+   action stream cleanly rather than as an error, while on the run-result
+   subscription it is transient: the listener reopens the stream and the
+   runs waiting on it keep waiting.
+
+### Known limitations
+
+- **`Context::release_slot` frees only this process's slot.** The engine
+  accepts `ReleaseSlot` with `OK`, but on `hatchet-lite` v0.80.0 and v0.107.0
+  it goes on counting the run against the worker: a queued run that needs that
+  worker's last slot is not assigned until the releasing run actually ends
+  (observed unassigned after 90 seconds, then started 77 ms after the run
+  finished). So the local half — this process stops holding a slot for a
+  handler that is only waiting — is what you can count on. This differs from
+  what the Go SDK's `manual-slot-release` example implies. The integration
+  test `release_slot_is_accepted_but_does_not_free_the_worker` pins the
+  behaviour and will fail if a future engine starts honouring the release.
+- **Without a label requirement, runs are not spread across workers.** With
+  two equally free workers and no `worker_label`, the engine sends the run to
+  one of them; the SDK does nothing to balance them.
+- **The engine's effective timeout for a task declared without
+  `execution_timeout` is unknown.** Registering and running such a task is
+  accepted by both supported engine versions
+  (`a_task_without_an_execution_timeout_runs`), but the default the engine
+  then applies was not measured.
+- **Everything verified against a real engine was verified against
+  `hatchet-lite`**, at v0.80.0 and v0.107.0. Non-lite deployments were not
+  tested; slot accounting and scheduling are engine-side decisions that a
+  different deployment may make differently.
 
 ## Development
 
@@ -25,20 +285,51 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 ```
 
-`hatchet-integration-tests` drives the SDK against a real `hatchet-lite` engine
-in Docker: the test binary starts `hatchet-lite` and Postgres itself, runs every
-criterion through them, and removes the containers when it exits. Those tests
-are `#[ignore = "needs Docker"]`, so the commands above pass without Docker;
-run them on their own with `cargo test -p hatchet-integration-tests --locked --
---ignored --test-threads=4`, setting `HATCHET_LITE_VERSION` to the engine tag
-you want (default `v0.107.0`). CI runs them against both the baseline v0.107.0
-and the minimum supported v0.80.0.
+The end-to-end tests in `crates/hatchet-integration-tests` drive the SDK
+against a real `hatchet-lite` engine: the test binary starts `hatchet-lite`
+and Postgres in Docker itself and removes them when it exits. They are all
+`#[ignore = "needs Docker"]`, so the commands above need no Docker. Run them
+on their own, once per supported engine:
+
+```sh
+HATCHET_LITE_VERSION=v0.107.0 cargo test -p hatchet-integration-tests --locked -- --ignored --test-threads=4
+HATCHET_LITE_VERSION=v0.80.0  cargo test -p hatchet-integration-tests --locked -- --ignored --test-threads=4
+```
+
+Before a release, also:
+
+```sh
+cargo build -p hatchet-client --examples --locked
+cargo publish --dry-run --workspace --locked
+```
+
+Repository tasks run through `cargo xtask`:
+
+- `cargo xtask vendor-protos <tag>` — copy the protos from the official
+  Hatchet repository into `api-contracts/` (never edit them by hand).
+- `cargo xtask codegen` — regenerate `crates/hatchet-proto/src/gen/` from
+  `api-contracts/` (never edit it by hand; a test fails if it is stale).
+- `cargo xtask sync-package-files` — refresh the licence copies each
+  publishable crate must carry (cargo packages only files under a crate
+  root); a test fails if a copy drifts.
+
+The design is in
+[`docs/2026-09-19-hatchet-rs-design.md`](docs/2026-09-19-hatchet-rs-design.md)
+and the milestone plan in
+[`docs/2026-09-19-hatchet-rs-mvp.md`](docs/2026-09-19-hatchet-rs-mvp.md);
+[`AGENTS.md`](AGENTS.md) is the contributor guide.
 
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
 
-Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in this work by you, as defined in the Apache-2.0 license, shall
-be dual licensed as above, without any additional terms or conditions.
+`hatchet-proto`'s generated code is a derivative of Hatchet's protos, which
+are MIT-licensed by Hatchet Technologies Inc.; the upstream notice travels
+with them as `api-contracts/LICENSE`, and is packaged with that crate as
+`crates/hatchet-proto/LICENSE-HATCHET`.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in this work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.

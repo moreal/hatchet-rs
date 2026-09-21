@@ -1,0 +1,107 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Both crates in this workspace (`hatchet-client` and `hatchet-proto`) share one
+version number and are released together.
+
+## [Unreleased]
+
+The first release. Nothing is published yet, so everything below is new.
+
+### Added
+
+#### Configuration and connection (`hatchet-client`)
+
+- `Client`, `Client::from_env()` and `Client::builder()`, resolving every
+  setting as explicit call > `HATCHET_CLIENT_*` environment variable > claim
+  inside the API token. The token's payload is base64-decoded without
+  verifying the signature, as the official SDKs do, for `sub`, `server_url`
+  and `grpc_broadcast_address`.
+- Namespaces: normalised to `lowercase_` and applied to workflow names, event
+  keys and triggers — never to cron expressions. A namespace that already ends
+  in `_` is left alone.
+- TLS strategies `none`, `tls` and `mtls`, with the crypto provider and root
+  store behind the cargo features `tls-ring` (default), `tls-aws-lc`,
+  `tls-native-roots` (default) and `tls-webpki-roots`. TLS material is loaded
+  at `Client::new`, so misconfiguration fails at construction.
+- A tonic channel with the `authorization: Bearer` header, 10-second
+  keepalive, and gzip in both directions; unary calls retry
+  `ResourceExhausted`, `DeadlineExceeded`, `Internal` and `Unavailable` up to
+  five times with full jitter and a 30-second per-attempt deadline.
+- `Client::engine_version()` and `Client::check_engine_version()`, against
+  `MIN_ENGINE_VERSION` (`v0.80.0`).
+
+#### Declaring tasks and workflows
+
+- `TaskBuilder`/`Task` for standalone tasks, with retries, exponential
+  backoff, execution and schedule timeouts, CEL concurrency keys, static rate
+  limits, per-task desired worker labels (`DesiredLabel`), event and cron
+  triggers, cron input, and a default priority.
+- `Workflow` for DAGs: `Workflow::task` plus `Task::parent`, with duplicate
+  names, unknown parents and misplaced trigger options reported as
+  `Error::InvalidDeclaration` at registration.
+- Registration through `v1.AdminService/PutWorkflow`, with action ids
+  `lower(<namespace><workflow>:<task>)`.
+
+#### Worker runtime
+
+- `WorkerBuilder`/`Worker`: `Register` with worker labels, slot config and
+  runtime info; a `ListenV2` loop that reconnects with full-jitter backoff and
+  classifies stream errors; a 4-second heartbeat measured from the end of each
+  beat; a slot semaphore; a cancellation token per run; panic capture;
+  STARTED/COMPLETED/FAILED reporting, with `should_not_retry` for
+  non-retryable failures.
+- Graceful shutdown that waits for the runs in flight (the Python SDK's
+  behaviour, not Go's): stop listening, `Unsubscribe`, keep heartbeating, wait
+  up to `WorkerBuilder::shutdown_grace` (default 30 s), then cancel the
+  stragglers. `Worker::run_until_shutdown()` wires that to `SIGINT`/`SIGTERM`,
+  and a second signal gives up on the drain immediately.
+- `ShutdownHandle`, for stopping a worker from anywhere.
+
+#### Task context
+
+- `Context`: the task's input, its parents' outputs (`parent_output`,
+  `parent_output_by_name`), additional metadata, retry count, and the run,
+  task, action and worker ids.
+- `Context::refresh_timeout`, `release_slot`, `log` (truncated at 10,000
+  characters), `put_stream` (monotonically indexed) and `upsert_labels`.
+- `Context::is_cancelled()` / `cancelled()`, and `Context::spawn`,
+  `spawn_workflow` and `run` for child runs, with the engine's `child_index`
+  and `child_key` deduplication.
+
+#### Triggering and events
+
+- `Task::run_no_wait`, `Task::run` and `Task::run_many` (and the `Workflow`
+  equivalents), plus `RunHandle`, `WorkflowRunHandle` and `WorkflowResult`.
+  Every wait on one client shares a single `SubscribeToWorkflowRuns` stream,
+  opened when something waits and closed when nothing does.
+- `RunOpts`: additional metadata, priority, per-run desired worker labels, and
+  `child_key`.
+- Bulk triggering chunked to the engine's limits (1000 requests or 3 MiB per
+  call), returning already-started ids as `Error::PartialBulkTrigger` when a
+  later chunk fails.
+- `Client::events()` → `EventsClient::push` and `bulk_push`, with `PushOpts`
+  (metadata, priority, scope) and `EventInput`.
+
+#### `hatchet-proto`
+
+- Generated prost/tonic code for the Hatchet gRPC API at **v0.107.0**,
+  committed to the repository, so building needs no `protoc`. The tag is
+  available at runtime as `hatchet_proto::HATCHET_VERSION`.
+- The `server` feature additionally compiles the generated tonic server
+  traits, for standing up a mock engine in tests.
+
+### Notes
+
+- `hatchet-proto` re-exports `prost`, `prost_types` and `tonic`, and its
+  public API is made of their types: **a major-version bump of any of them is
+  a breaking change here**, and will come with a major bump of this crate.
+- The minimum supported engine is Hatchet **v0.80.0**; a worker refuses to
+  start against anything older. CI runs the end-to-end suite against
+  `hatchet-lite` v0.80.0 and v0.107.0.
+- The minimum supported Rust version is **1.88**, inherited from tonic 0.14.
+  Raising it is a minor-version change while this crate is pre-1.0.

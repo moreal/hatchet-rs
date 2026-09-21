@@ -26,6 +26,43 @@ pub trait Register: sealed::Sealed {
 }
 
 /// A named set of tasks, ordered into a DAG by their parents.
+///
+/// Every task in a workflow receives the *workflow's* input; a task reads
+/// what came before it with
+/// [`Context::parent_output`](crate::Context::parent_output). Triggers
+/// (events, crons), the description, the version and the default priority
+/// belong to the workflow rather than to its tasks.
+///
+/// Parents are attached to a task before it is moved in, so declare them in
+/// dependency order:
+///
+/// ```
+/// use hatchet_client::{TaskBuilder, Workflow};
+///
+/// let fetch = TaskBuilder::<(), u32>::new("fetch").handler(|_ctx, _input| async { Ok(21) });
+/// let summarize = TaskBuilder::<(), String>::new("summarize")
+///     .handler({
+///         let fetch = fetch.clone();
+///         move |ctx: hatchet_client::Context, _input: ()| {
+///             let fetch = fetch.clone();
+///             async move {
+///                 let total: u32 = ctx.parent_output(&fetch)?;
+///                 Ok(format!("total {total}"))
+///             }
+///         }
+///     })
+///     .parent(&fetch);
+///
+/// let pipeline = Workflow::new("pipeline")
+///     .cron("0 * * * *")
+///     .task(fetch)
+///     .task(summarize);
+/// assert_eq!(pipeline.name(), "pipeline");
+/// ```
+///
+/// Mistakes — duplicate task names, a parent that was never added, trigger
+/// options set on a task instead of on the workflow — are reported as
+/// [`Error::InvalidDeclaration`] when the workflow is registered.
 #[derive(Clone)]
 #[must_use = "a declared workflow runs nothing until it is registered on a worker"]
 pub struct Workflow {

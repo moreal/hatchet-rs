@@ -55,8 +55,10 @@ async fn crunch(ctx: Context, input: Job) -> Result<Progress, TaskError> {
             tracing::warn!(%error, "the progress chunk was not delivered");
         }
 
-        // Ask for more time before the next step, well ahead of the
-        // execution timeout this task is registered with.
+        // Ask for more time before the next step. The margin is four times
+        // the step so one refresh covers the coming sleep several times over:
+        // a slow log, stream or refresh round trip then still cannot let the
+        // deadline lapse in the middle of an iteration.
         ctx.refresh_timeout(STEP * 4).await?;
 
         tokio::select! {

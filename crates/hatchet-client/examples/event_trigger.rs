@@ -23,6 +23,12 @@ struct Acknowledged {
 
 /// How long the example waits for the event-triggered run to report back
 /// before giving up.
+///
+/// The wait is bounded because pushing an event hands back no run to wait on:
+/// if no registered task matches the key, or the engine never dispatches one,
+/// nothing else would ever end this wait and the example would hang. Thirty
+/// seconds is far more than a local engine needs to dispatch a run, so
+/// hitting it means something is wrong, not that the engine was slow.
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 #[tokio::main]

@@ -114,6 +114,13 @@ client.events().push("approval.granted", &json!({"issue": "BLOG-12"}), PushOpts:
 - 핸들러: `Fn(Context, I) -> impl Future<Output = Result<O, TaskError>> + Send` (`I: DeserializeOwned`, `O: Serialize`).
 - 비동기 런타임: tokio. 로그: `tracing`. 오류: `thiserror` 기반 `hatchet_client::Error`.
 
+> **구현된 API가 위 스케치와 다른 점** (스케치는 그대로 두고, 실제 시그니처는 rustdoc이 기준이다):
+> - `ctx.refresh_timeout(Duration::from_secs(30 * 60))` — 문자열이 아니라 `Duration`을 받는다(엔진이 받는 `"30m"` 문자열은 SDK가 만든다).
+> - 부모 지정은 `b.parents([&a])`가 아니라 `b.parent(&a)`이고, 부모마다 한 번씩 호출한다.
+> - `Task::run(&client, …)`·`Task::run_no_wait(&client, …)`는 스케치대로 유지했다(선언이 클라이언트에 묶이지 않는다).
+> - 핸들러 안에서 `ctx.log(..).await?`처럼 `?`를 쓰지 않는다 — 로그 한 줄이 못 나갔다고 작업 전체를 실패·재시도시킬 이유는 없다. 오류는 `tracing`으로 남기고 넘어간다.
+> - 이벤트는 `client.events()`가 돌려주는 `EventsClient`의 `push`·`bulk_push`로 보낸다.
+
 ## 5. 와이어 규칙 (공식 Go SDK와 맞출 동작)
 
 근거 파일은 Hatchet v0.107.0 기준 경로다.

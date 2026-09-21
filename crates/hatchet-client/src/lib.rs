@@ -1,8 +1,24 @@
 //! Rust SDK for [Hatchet](https://hatchet.run): run workers and trigger tasks.
 //!
-//! Pre-alpha: configuration, connection, task/workflow declaration, the
-//! worker that runs them, the [`Context`] a handler gets, and triggering runs
-//! from the client side.
+//! Pre-release, and not yet published to crates.io. What is here:
+//! configuration, connection, task/workflow declaration, the worker that runs
+//! them, the [`Context`] a handler gets, and triggering runs and pushing
+//! events from the client side. Durable tasks, conditions, `on_failure`
+//! handlers, sticky workers and the REST management API are not implemented;
+//! the repository's README lists the whole roadmap and the differences from
+//! the official Go SDK.
+//!
+//! The oldest engine this SDK works with is [`MIN_ENGINE_VERSION`].
+//!
+//! # Cargo features
+//!
+//! TLS is assembled from a rustls crypto provider and a root store, each
+//! behind a feature that forwards to tonic's feature of the same name:
+//! `tls-ring` (default) or `tls-aws-lc` for the provider, `tls-native-roots`
+//! (default) or `tls-webpki-roots` for the roots. With no provider the crate
+//! still builds and [`TlsStrategy::None`] still works, while
+//! [`TlsStrategy::Tls`] and [`TlsStrategy::Mtls`] fail at [`Client::new`]
+//! with an [`Error::Config`] naming what to enable.
 //!
 //! Declare a task, register it on a worker, and let the engine hand it work.
 //! The handler's [`Context`] is how it talks back: logging, asking for more

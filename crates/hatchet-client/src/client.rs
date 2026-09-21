@@ -22,6 +22,37 @@ use crate::{ClientBuilder, ClientConfig, Result, retry, version};
 
 /// A connection to a Hatchet engine. Cheap to clone; clones share the
 /// underlying gRPC channel.
+///
+/// One client is both sides of the SDK: it builds the [`Worker`](crate::Worker)
+/// that runs declared tasks, and it triggers runs and pushes events. Hold on
+/// to it for as long as anything might wait on a run — a
+/// [`RunHandle`](crate::RunHandle) does not keep its client alive.
+///
+/// ```no_run
+/// # use hatchet_client::{Client, RunOpts, TaskBuilder};
+/// # async fn example() -> hatchet_client::Result<()> {
+/// // Reads HATCHET_CLIENT_TOKEN and friends; see `ClientBuilder` to set
+/// // them in code instead.
+/// let client = Client::from_env()?;
+///
+/// let greet = TaskBuilder::<String, String>::new("greet")
+///     .handler(|_ctx, name: String| async move { Ok(format!("Hello, {name}!")) });
+///
+/// // The worker side.
+/// let worker = client.worker("greeter-1").register(&greet).build().await?;
+/// let shutdown = worker.shutdown_handle();
+/// let running = tokio::spawn(worker.run());
+///
+/// // The trigger side, from the same client.
+/// let greeting = greet
+///     .run(&client, &"Hatchet".to_string(), RunOpts::default())
+///     .await?;
+/// println!("{greeting}");
+///
+/// shutdown.shutdown();
+/// running.await.expect("the worker task panicked")
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
@@ -56,6 +87,16 @@ impl Client {
 
     /// Configures a client from `HATCHET_CLIENT_*` environment variables.
     ///
+    /// # Errors
+    ///
+    /// Those of [`ClientConfig::from_env`] and [`Client::new`]:
+    /// [`Error::Config`](crate::Error::Config) when `HATCHET_CLIENT_TOKEN` is
+    /// unset or a setting is contradictory,
+    /// [`Error::InvalidToken`](crate::Error::InvalidToken) when the token
+    /// carries neither the needed claims nor their environment overrides, and
+    /// [`Error::Transport`](crate::Error::Transport) when the address or the
+    /// TLS material will not make a channel.
+    ///
     /// # Panics
     ///
     /// Panics if called outside a tokio runtime.
@@ -77,6 +118,16 @@ impl Client {
     /// runs makes no call of its own. Call
     /// [`check_engine_version`](Client::check_engine_version) if you want that
     /// checked.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Transport`](crate::Error::Transport) when `host_port` is not a
+    /// usable address or the TLS material is not accepted, and
+    /// [`Error::Config`](crate::Error::Config) when the token cannot go in a
+    /// header, a certificate or key file cannot be read, `mtls` was asked for
+    /// without a certificate and key, or `tls`/`mtls` was asked for in a build
+    /// with no crypto provider or no root store compiled in (see the crate's
+    /// `tls-*` cargo features).
     ///
     /// # Panics
     ///
@@ -101,6 +152,12 @@ impl Client {
     }
 
     /// The engine's version string, e.g. `"v0.107.0"`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Grpc`](crate::Error::Grpc) when the call fails — including
+    /// when the engine cannot be reached, since the connection is made
+    /// lazily and this is often the first call to touch it.
     pub async fn engine_version(&self) -> Result<String> {
         let response = retry::unary(|| {
             let mut dispatcher = self.dispatcher_grpc();
@@ -114,8 +171,20 @@ impl Client {
         Ok(response.into_inner().version)
     }
 
-    /// Fails with [`Error::UnsupportedEngine`](crate::Error::UnsupportedEngine)
-    /// when the engine is older than [`MIN_ENGINE_VERSION`](crate::MIN_ENGINE_VERSION).
+    /// Asks the engine for its version and checks it against
+    /// [`MIN_ENGINE_VERSION`](crate::MIN_ENGINE_VERSION).
+    ///
+    /// [`WorkerBuilder::build`](crate::WorkerBuilder::build) does this on its
+    /// own; call it yourself in a process that only triggers runs and would
+    /// otherwise never find out.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnsupportedEngine`](crate::Error::UnsupportedEngine) when the
+    /// engine is older than the minimum,
+    /// [`Error::InvalidEngineVersion`](crate::Error::InvalidEngineVersion)
+    /// when what it reported is not `vMAJOR.MINOR.PATCH`, and those of
+    /// [`engine_version`](Client::engine_version).
     pub async fn check_engine_version(&self) -> Result<()> {
         version::ensure_supported(&self.engine_version().await?)
     }

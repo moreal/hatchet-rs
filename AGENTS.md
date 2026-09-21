@@ -2,7 +2,9 @@
 
 Rust SDK for Hatchet (`hatchet-client`, `hatchet-proto`). Design:
 `docs/2026-09-19-hatchet-rs-design.md`. Milestones: `docs/2026-09-19-hatchet-rs-mvp.md`.
-Per-milestone code-level plans live in `docs/plans/`.
+Per-milestone code-level plans live in `docs/plans/`; what is deferred is in
+`docs/plans/carryover.md`. User-facing docs: `README.md`, `CHANGELOG.md`, and
+each crate's own README.
 
 ## Constraints
 
@@ -18,6 +20,9 @@ Per-milestone code-level plans live in `docs/plans/`.
   desired worker labels are supported; and registered workflow names are
   lowercased (Go and Python lowercase only the action id), so triggers must go
   through the same name function.
+- Documentation states only what the code does. Anything called "verified
+  against a real engine" must have an integration test behind it; say so
+  explicitly where something was *not* verified.
 - License: MIT OR Apache-2.0.
 - Do not publish to crates.io, change GitHub visibility, or push tags without the
   owner's approval.
@@ -28,11 +33,35 @@ Per-milestone code-level plans live in `docs/plans/`.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
+cargo check --workspace --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+cargo build -p hatchet-client --examples --locked
+```
+
+The examples are a separate gate on purpose: the publish dry-run below builds
+only the libraries, so a broken example passes it.
+
+When touching TLS, `Cargo.toml` features, or `transport.rs`, also check the
+feature combinations CI checks — the one with no TLS at all included:
+
+```sh
+for f in "--no-default-features" \
+         "--no-default-features --features tls-ring" \
+         "--no-default-features --features tls-aws-lc,tls-webpki-roots"; do
+  cargo check -p hatchet-client $f --locked || break
+done
+```
+
+Release readiness (nothing is published without the owner's approval; the dry
+run must end with `aborting upload due to dry run`):
+
+```sh
+cargo publish --dry-run --workspace --locked
 ```
 
 The end-to-end tests in `crates/hatchet-integration-tests` run against a real
-`hatchet-lite` engine and are all `#[ignore = "needs Docker"]`, so the command
-above needs no Docker. Run them separately, once per supported engine:
+`hatchet-lite` engine and are all `#[ignore = "needs Docker"]`, so the commands
+above need no Docker. Run them separately, once per supported engine:
 
 ```sh
 HATCHET_LITE_VERSION=v0.107.0 cargo test -p hatchet-integration-tests --locked -- --ignored --test-threads=4
@@ -49,6 +78,35 @@ been reused by an unrelated process). CI runs both versions in the
 `integration` matrix job. `hatchet-integration-tests` is Unix-only (it shells
 out to `libc::kill` to check whether an owner is still alive).
 
+## Testing rules (learned the hard way — breaking one of these is how tests flake)
+
+- **A test that pauses tokio's clock *and* talks to `MockEngine` must hold a
+  `hatchet_testkit::pin_paused_clock()` guard.** Under `start_paused = true`
+  the runtime jumps the fake clock to the next timer whenever it parks — which
+  includes parking on a real socket — so a microsecond round trip can burn
+  through the SDK's 30-second deadline and turn one RPC into a retried one.
+- **A pure-timer test (no socket) must *not* hold the pin.** It only makes the
+  test slow: the point of a paused clock there is that time costs nothing.
+- **Wait for a condition, never for a duration.** Engine-side state:
+  `MockEngine::wait_for_calls` / `wait_for_listeners` /
+  `wait_for_run_subscribers` / `wait_until`. Handler-side state (the handler
+  started, saw a cancellation, reached iteration 3): the handler tells the test
+  over a channel it was given. `sleep` as a synchronisation device is a flake.
+- **Bound every await in a test** — `tokio::time::timeout`, or a testkit
+  `wait_*`, which panics after five seconds of real time. An unbounded await
+  turns a bug into a hung CI job with no message.
+- **Never assert on an exact id the mock invented.** The mock hands out ids and
+  forgets them; assert on what the SDK *sent* (`requests_to`, `Call::message`)
+  instead. See the "What the mock does not model" section of
+  `hatchet-testkit`'s crate docs before concluding anything from a mock
+  answer.
+- **Integration tests take a lowercase, unique namespace per test**
+  (`harness::namespace("my_test")` → `it-my-test-k3f9qz`) and their own worker
+  name, because they share one engine. Uppercase would not match: the SDK
+  lowercases the whole registered workflow name.
+
+## Repo tasks
+
 Repo tasks run through `cargo xtask <subcommand>`:
 
 - `cargo xtask vendor-protos <tag>` copies the protos from the official repository into `api-contracts/` (never edit them by hand).
@@ -57,13 +115,11 @@ Repo tasks run through `cargo xtask <subcommand>`:
   (cargo packages only files under a crate root), from the root `LICENSE-*` and `api-contracts/LICENSE`;
   a test fails if a copy drifts.
 
+`cargo xtask` tests also pin two documentation invariants: the quick start in
+the root `README.md` and in `crates/hatchet-client/README.md` must both be
+`crates/hatchet-client/examples/standalone_task.rs` minus its `//!` header, so
+the code users copy is the code CI compiles.
+
 Proto update procedure: `vendor-protos <tag>` → `codegen` → all tests → commit.
 When the proto tag changes, `hatchet_proto::HATCHET_VERSION` must change with it — a test checks it
 against `api-contracts/VERSION`.
-
-Release readiness (nothing is published without the owner's approval):
-
-```sh
-cargo build -p hatchet-client --examples --locked
-cargo publish --dry-run --workspace --locked
-```

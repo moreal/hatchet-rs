@@ -38,6 +38,37 @@ const LOG_LEVEL: &str = "INFO";
 /// cancellation: a cancelled run can still log, stream, and spawn, exactly as
 /// it can in the official SDKs — it is up to the handler to check
 /// [`is_cancelled`](Context::is_cancelled) and stop.
+///
+/// A handler is handed one; there is no way to build one yourself.
+///
+/// ```no_run
+/// use std::time::Duration;
+///
+/// use hatchet_client::{Context, TaskBuilder, TaskError};
+///
+/// # fn example() {
+/// let crunch = TaskBuilder::<u32, u32>::new("crunch").handler(
+///     |ctx: Context, iterations: u32| async move {
+///         for i in 0..iterations {
+///             // A log line that does not reach the engine is not worth
+///             // failing — and retrying — the whole task over, so no `?`.
+///             if let Err(error) = ctx.log(format!("step {i}")).await {
+///                 tracing::warn!(%error, "the log line was not delivered");
+///             }
+///             // Buy more time before the engine's timeout runs out.
+///             ctx.refresh_timeout(Duration::from_secs(60)).await?;
+///
+///             tokio::select! {
+///                 () = ctx.cancelled() => return Err(TaskError::new("cancelled")),
+///                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
+///             }
+///         }
+///         Ok(iterations)
+///     },
+/// );
+/// # let _ = crunch;
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Context {
     inner: Arc<Inner>,
@@ -166,9 +197,11 @@ impl Context {
     /// through the [`Task`] handle itself so the return type is inferred
     /// from what `parent` actually produces.
     ///
-    /// Fails with [`Error::ParentOutput`] when `parent` has no output
-    /// recorded for this task (it is not declared as a parent, or has not
-    /// run yet) or its recorded output does not deserialize into `O`.
+    /// # Errors
+    ///
+    /// [`Error::ParentOutput`] when `parent` has no output recorded for this
+    /// task (it is not declared as a parent, or has not run yet) or its
+    /// recorded output does not deserialize into `O`.
     pub fn parent_output<PI, O>(&self, parent: &Task<PI, O>) -> crate::Result<O>
     where
         O: DeserializeOwned,
@@ -179,6 +212,12 @@ impl Context {
     /// Like [`Context::parent_output`], but looked up by name rather than by
     /// a [`Task`] handle — for a parent declared in another crate, where no
     /// handle is available to borrow.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParentOutput`], on the same terms as
+    /// [`Context::parent_output`]: no output is recorded under `task_name`,
+    /// or it does not deserialize into `T`.
     pub fn parent_output_by_name<T>(&self, task_name: &str) -> crate::Result<T>
     where
         T: DeserializeOwned,

@@ -107,6 +107,24 @@ mod tests {
         );
     }
 
+    /// The root README shows the same quick start, so the two cannot drift
+    /// apart and only one of them be the code CI compiles.
+    #[test]
+    fn the_root_readme_quick_start_is_the_standalone_task_example() {
+        let root = workspace_root();
+        let readme = fs::read_to_string(root.join("README.md")).unwrap();
+        let example =
+            fs::read_to_string(root.join("crates/hatchet-client/examples/standalone_task.rs"))
+                .unwrap();
+
+        let quick_start = first_rust_block(&readme).expect("the README has a ```rust block");
+        assert_eq!(
+            quick_start.trim(),
+            example_body(&example),
+            "the root README's quick start no longer matches examples/standalone_task.rs"
+        );
+    }
+
     #[test]
     fn first_rust_block_takes_only_the_first_block() {
         let markdown = "intro\n\n```rust\nlet a = 1;\n```\n\ntext\n\n```rust\nlet b = 2;\n```\n";
