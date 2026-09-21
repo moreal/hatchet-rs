@@ -1,0 +1,139 @@
+# Running the examples against hatchet-lite
+
+These five examples are runnable `cargo` examples in `hatchet-client`. They
+need a real Hatchet engine to talk to; this walkthrough brings up
+`hatchet-lite` v0.107.0 in Docker, points the examples at it, runs each one,
+and cleans up afterwards.
+
+Everything here was verified by hand: start the containers below, follow the
+steps literally, and you should see the same final line each example prints.
+
+## 1. Start Postgres and hatchet-lite
+
+`hatchet-lite` needs a Postgres database and its own container, on a
+user-defined Docker network so the two can resolve each other by name (the
+default bridge network has no DNS).
+
+```sh
+docker network create hatchet-rs-examples-net
+
+docker run -d --name hatchet-rs-examples-pg \
+  --network hatchet-rs-examples-net \
+  -e POSTGRES_USER=hatchet \
+  -e POSTGRES_PASSWORD=hatchet \
+  -e POSTGRES_DB=hatchet \
+  postgres:15
+
+docker run -d --name hatchet-rs-examples-engine \
+  --network hatchet-rs-examples-net \
+  -p 7077:7077 \
+  -e DATABASE_URL="postgresql://hatchet:hatchet@hatchet-rs-examples-pg:5432/hatchet?sslmode=disable" \
+  -e SERVER_AUTH_COOKIE_DOMAIN=localhost \
+  -e SERVER_AUTH_COOKIE_INSECURE=t \
+  -e SERVER_AUTH_SET_EMAIL_VERIFIED=t \
+  -e SERVER_GRPC_BIND_ADDRESS=0.0.0.0 \
+  -e SERVER_GRPC_BROADCAST_ADDRESS=localhost:7077 \
+  -e SERVER_GRPC_INSECURE=t \
+  -e SERVER_GRPC_PORT=7077 \
+  -e SERVER_INTERNAL_CLIENT_INTERNAL_GRPC_BROADCAST_ADDRESS=localhost:7077 \
+  -e SERVER_SECURITY_CHECK_ENABLED=false \
+  -e SERVER_URL=http://localhost:8888 \
+  ghcr.io/hatchet-dev/hatchet/hatchet-lite:v0.107.0
+```
+
+`-p 7077:7077` publishes the engine's gRPC port on the host under the same
+number the token below expects (`localhost:7077`); if you map it to a
+different host port, set `HATCHET_CLIENT_HOST_PORT` accordingly in step 3
+instead of relying on the token's own address.
+
+## 2. Wait for it to be ready, and get a token
+
+Postgres reports healthy fast; `hatchet-lite` takes a little longer to
+migrate the database and seed its default tenant. The token command is the
+first thing that succeeds once that is done — poll it rather than the logs:
+
+```sh
+until docker exec hatchet-rs-examples-engine \
+    /hatchet-admin token create --config /config \
+    --tenant-id 707d0855-80ab-4e1f-a156-f1c4546cbf52 \
+    2>/dev/null | tail -1 | grep -qE '^ey'; do
+  sleep 2
+done
+
+TOKEN=$(docker exec hatchet-rs-examples-engine \
+  /hatchet-admin token create --config /config \
+  --tenant-id 707d0855-80ab-4e1f-a156-f1c4546cbf52 | tail -1)
+```
+
+`707d0855-80ab-4e1f-a156-f1c4546cbf52` is the tenant `hatchet-lite` seeds on
+first boot; there is only ever this one tenant on a fresh instance.
+
+## 3. Point the examples at it
+
+```sh
+export HATCHET_CLIENT_TOKEN="$TOKEN"
+export HATCHET_CLIENT_HOST_PORT="localhost:7077"
+export HATCHET_CLIENT_TLS_STRATEGY="none"
+```
+
+`hatchet-lite` speaks plaintext gRPC, hence `TLS_STRATEGY=none`. The token
+already carries the right namespace and tenant; `HATCHET_CLIENT_HOST_PORT`
+overrides the `localhost:7077` the token's own claims point at, which matters
+when the host has mapped the container's port 7077 to something else.
+
+## 4. Run each example
+
+Every example is self-contained: it registers a worker, triggers (or waits
+for) work, prints one clear final line, and exits on its own — except
+`long_running` in its default mode, which waits for `Ctrl-C`. Run them one at
+a time; each opens its own connection and its own worker.
+
+```sh
+cargo run -p hatchet-client --example standalone_task
+```
+Expected final line: `worker returned: Hello, Hatchet!`
+
+```sh
+cargo run -p hatchet-client --example dag_workflow
+```
+Expected final line: `fetch produced a total of 21; summarize said: order ord-42 has 3 item(s) worth 21`
+
+```sh
+cargo run -p hatchet-client --example event_trigger
+```
+Expected final line: `the event-triggered task acknowledged order ord-1001`
+(the event id printed on the line before it is different every run)
+
+```sh
+cargo run -p hatchet-client --example worker_labels
+```
+Expected final line: `ran on worker <id> (the linux-labelled worker is <the same id>); matched: true`
+
+```sh
+LONG_RUNNING_ONE_SHOT=1 cargo run -p hatchet-client --example long_running
+```
+Expected final line: `one-shot run completed 3 iteration(s)`
+
+Without `LONG_RUNNING_ONE_SHOT`, `long_running` instead registers its worker
+and sits there — trigger a run of its `crunch` task by hand (from another
+terminal, or the Hatchet dashboard at the engine's `SERVER_URL`) and watch its
+logs and progress stream appear there; cancelling that run from the dashboard
+is what exercises `Context::cancelled()`. `Ctrl-C` (or a second `Ctrl-C`, if
+you are not willing to wait out a run still in flight) stops the worker
+either way.
+
+## 5. Clean up
+
+```sh
+docker rm -f hatchet-rs-examples-engine hatchet-rs-examples-pg
+docker network rm hatchet-rs-examples-net
+```
+
+Confirm nothing is left behind:
+
+```sh
+docker ps -a --filter name=hatchet-rs-examples
+docker network ls --filter name=hatchet-rs-examples
+```
+
+Both commands should print no rows beyond their header.

@@ -22,4 +22,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 hatchet-testkit = { path = "../hatchet-testkit" }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "test-util", "time"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
