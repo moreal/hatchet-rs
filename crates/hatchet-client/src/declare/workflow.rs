@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use super::task::Task;
 use super::{
-    Concurrency, ErasedHandler, Priority, TaskDef, WorkflowOptions, action_id, timeout_string,
-    wire_name,
+    Concurrency, ConditionAction, ErasedHandler, Gates, Priority, TaskDef, TaskOptions,
+    WorkflowOptions, action_id, timeout_string, wire_name,
 };
 use crate::config::namespace;
 use crate::{Error, Result};
@@ -359,10 +359,10 @@ impl WorkflowDef {
         let mut tasks: Vec<v1::CreateTaskOpts> = self
             .tasks
             .iter()
-            .map(|task| task_opts(&workflow, task))
+            .map(|task| task_opts(namespace, &workflow, task))
             .collect();
         if let Some(hook) = self.on_success.first() {
-            let mut opts = task_opts(&workflow, hook);
+            let mut opts = task_opts(namespace, &workflow, hook);
             opts.parents = leaf_names(&self.tasks);
             tasks.push(opts);
         }
@@ -387,7 +387,7 @@ impl WorkflowDef {
             on_failure_task: self
                 .on_failure
                 .first()
-                .map(|task| task_opts(&workflow, task)),
+                .map(|task| task_opts(namespace, &workflow, task)),
             name: workflow,
             ..Default::default()
         })
@@ -469,6 +469,18 @@ impl WorkflowDef {
                         ))
                     })?;
                 }
+                if label == "on_failure" && !conditions_are_empty(&hook.options) {
+                    return Err(Error::InvalidDeclaration(format!(
+                        "the on_failure task `{}` of workflow `{name}` sets wait_for, \
+                         skip_if or cancel_if; an on-failure task runs because the \
+                         workflow failed, and the engine is not sent conditions for it",
+                        hook.name
+                    )));
+                }
+                if label == "on_success" {
+                    // Its parents are the leaves the SDK will give it.
+                    check_conditions(name, &hook.name, &hook.options, &leaf_names(&self.tasks))?;
+                }
             }
         }
 
@@ -517,6 +529,10 @@ impl WorkflowDef {
                     ))
                 })?;
             }
+        }
+
+        for task in &self.tasks {
+            check_conditions(name, &task.name, &task.options, &task.parents)?;
         }
 
         Ok(())
@@ -604,7 +620,49 @@ fn leaf_names(tasks: &[TaskDef]) -> Vec<String> {
         .collect()
 }
 
-fn task_opts(workflow_wire_name: &str, task: &TaskDef) -> v1::CreateTaskOpts {
+/// One task's three condition gates, in the order the engine's `Action` enum
+/// lists them.
+fn gates(options: &TaskOptions) -> Gates<'_> {
+    [
+        (ConditionAction::Queue, &options.wait_for),
+        (ConditionAction::Skip, &options.skip_if),
+        (ConditionAction::Cancel, &options.cancel_if),
+    ]
+}
+
+fn conditions_are_empty(options: &TaskOptions) -> bool {
+    options.wait_for.is_empty() && options.skip_if.is_empty() && options.cancel_if.is_empty()
+}
+
+/// Checks one task's conditions: the conditions themselves, and that every
+/// parent condition names a task this one really runs after.
+///
+/// `parents` is the task's own parents — for the on-success hook, the leaves
+/// the SDK will parent it on.
+fn check_conditions(
+    workflow: &str,
+    task: &str,
+    options: &TaskOptions,
+    parents: &[String],
+) -> Result<()> {
+    super::condition::validate(gates(options)).map_err(|reason| {
+        Error::InvalidDeclaration(format!("task `{task}` in workflow `{workflow}`: {reason}"))
+    })?;
+    for (_, set) in gates(options) {
+        for parent in set.parent_names() {
+            if !parents.iter().any(|declared| declared == parent) {
+                return Err(Error::InvalidDeclaration(format!(
+                    "task `{task}` in workflow `{workflow}` has a condition on parent \
+                     `{parent}`, which is not one of its parents; a parent condition reads \
+                     that parent's output, so the task must run after it"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn task_opts(namespace: &str, workflow_wire_name: &str, task: &TaskDef) -> v1::CreateTaskOpts {
     let options = &task.options;
     v1::CreateTaskOpts {
         readable_id: task.name.clone(),
@@ -637,6 +695,7 @@ fn task_opts(workflow_wire_name: &str, task: &TaskDef) -> v1::CreateTaskOpts {
             .map(|(key, label)| (key.clone(), label.to_proto()))
             .collect(),
         slot_requests: HashMap::from([("default".to_string(), 1)]),
+        conditions: super::condition::to_proto(namespace, gates(options)),
         ..Default::default()
     }
 }
@@ -645,7 +704,7 @@ fn task_opts(workflow_wire_name: &str, task: &TaskDef) -> v1::CreateTaskOpts {
 mod tests {
     use super::*;
     use crate::{
-        Concurrency, ConcurrencyLimitStrategy, DesiredLabel, Error, Priority, RateLimit,
+        Concurrency, ConcurrencyLimitStrategy, Condition, DesiredLabel, Error, Priority, RateLimit,
         TaskBuilder,
     };
     use hatchet_proto::v1;
@@ -1424,6 +1483,225 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
         assert!(err.to_string().contains("name"), "{err}");
+    }
+
+    /// Criterion 1. The milestone wrote `sleep_for: "30s"`; this SDK sends
+    /// whole milliseconds, as the official Go SDK does — see the plan's
+    /// corrections and the spike findings.
+    #[test]
+    fn a_wait_for_sleep_maps_to_a_queue_sleep_condition() {
+        let gated = TaskBuilder::<serde_json::Value, serde_json::Value>::new("gated")
+            .wait_for(Condition::sleep(Duration::from_secs(30)))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let request = Workflow::new("pipeline")
+            .task(&gated)
+            .definition()
+            .to_request("dev_")
+            .unwrap();
+
+        let conditions = request.tasks[0]
+            .conditions
+            .as_ref()
+            .expect("the task carries conditions");
+        assert!(conditions.user_event_conditions.is_empty());
+        assert!(conditions.parent_override_conditions.is_empty());
+        let [sleep] = conditions.sleep_conditions.as_slice() else {
+            panic!("one sleep condition: {conditions:?}");
+        };
+        assert_eq!(sleep.sleep_for, "30000ms");
+        let base = sleep.base.as_ref().unwrap();
+        assert_eq!(base.action, v1::Action::Queue as i32);
+        assert_eq!(base.readable_data_key, "sleep:30000ms");
+        assert_eq!(base.or_group_id.len(), 36);
+    }
+
+    /// Criterion 2.
+    #[test]
+    fn a_skip_if_parent_maps_to_a_skip_parent_override_condition() {
+        let a = task("a");
+        let b = TaskBuilder::<serde_json::Value, serde_json::Value>::new("b")
+            .skip_if(Condition::parent(&a).expression("output.ok == false"))
+            .handler(|_ctx, input| async move { Ok(input) })
+            .parent(&a);
+        let request = Workflow::new("pipeline")
+            .task(&a)
+            .task(&b)
+            .definition()
+            .to_request("dev_")
+            .unwrap();
+
+        let conditions = request.tasks[1].conditions.as_ref().expect("conditions");
+        let [parent] = conditions.parent_override_conditions.as_slice() else {
+            panic!("one parent condition: {conditions:?}");
+        };
+        assert_eq!(parent.parent_readable_id, "a");
+        let base = parent.base.as_ref().unwrap();
+        assert_eq!(base.action, v1::Action::Skip as i32);
+        assert_eq!(base.expression, "output.ok == false");
+        assert!(
+            request.tasks[0].conditions.is_none(),
+            "`a` has no conditions"
+        );
+    }
+
+    /// Criterion 3: the event key is namespaced, the readable key is not.
+    /// The `wait_for` is not decoration — a cancelling event condition on
+    /// its own would never be reached, and is rejected.
+    #[test]
+    fn a_cancel_if_event_is_namespaced() {
+        let gated = TaskBuilder::<serde_json::Value, serde_json::Value>::new("gated")
+            .wait_for(Condition::sleep(Duration::from_secs(60)))
+            .cancel_if(Condition::on_event("kill"))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let request = Workflow::new("pipeline")
+            .task(&gated)
+            .definition()
+            .to_request("dev_")
+            .unwrap();
+
+        let conditions = request.tasks[0].conditions.as_ref().expect("conditions");
+        let [event] = conditions.user_event_conditions.as_slice() else {
+            panic!("one event condition: {conditions:?}");
+        };
+        assert_eq!(event.user_event_key, "dev_kill");
+        let base = event.base.as_ref().unwrap();
+        assert_eq!(base.action, v1::Action::Cancel as i32);
+        assert_eq!(base.readable_data_key, "kill");
+    }
+
+    /// Criterion 4, second half: a duplicate readable key is an error, not
+    /// a panic, and the message says how to fix it.
+    #[test]
+    fn two_conditions_sharing_a_readable_key_are_an_error() {
+        let gated = TaskBuilder::<serde_json::Value, serde_json::Value>::new("gated")
+            .wait_for(Condition::on_event("go"))
+            .skip_if(Condition::on_event("go"))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let err = Workflow::new("pipeline")
+            .task(&gated)
+            .definition()
+            .to_request("dev_")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("gated"), "{err}");
+        assert!(err.to_string().contains("readable_key"), "{err}");
+    }
+
+    #[test]
+    fn a_parent_condition_naming_a_task_that_is_not_a_parent_is_an_error() {
+        let a = task("a");
+        let b = TaskBuilder::<serde_json::Value, serde_json::Value>::new("b")
+            .skip_if(Condition::parent(&a).expression("output.ok"))
+            .handler(|_ctx, input| async move { Ok(input) });
+        // `b` never declares `a` as a parent.
+        let err = Workflow::new("pipeline")
+            .task(&a)
+            .task(&b)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("`a`"), "{err}");
+        assert!(err.to_string().contains("parent"), "{err}");
+    }
+
+    #[test]
+    fn a_parent_condition_on_a_standalone_task_is_an_error() {
+        let lonely = TaskBuilder::<serde_json::Value, serde_json::Value>::new("lonely")
+            .wait_for(Condition::parent_by_name("nobody"))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let err = lonely.definition().to_request("").unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("nobody"), "{err}");
+    }
+
+    #[test]
+    fn a_standalone_task_may_still_wait_for_a_sleep_or_an_event() {
+        let lonely = TaskBuilder::<serde_json::Value, serde_json::Value>::new("lonely")
+            .wait_for(Condition::sleep(Duration::from_secs(5)))
+            .cancel_if(Condition::on_event("stop"))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let request = lonely.definition().to_request("dev_").unwrap();
+        let conditions = request.tasks[0].conditions.as_ref().expect("conditions");
+        assert_eq!(conditions.sleep_conditions.len(), 1);
+        assert_eq!(conditions.user_event_conditions.len(), 1);
+    }
+
+    /// An event `skip_if` with nothing to queue on would leave the task
+    /// waiting for ever, so the declaration is rejected, naming the task.
+    #[test]
+    fn a_skip_if_event_without_a_wait_for_is_an_error() {
+        let gated = TaskBuilder::<serde_json::Value, serde_json::Value>::new("gated")
+            .skip_if(Condition::on_event("skip"))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let err = Workflow::new("pipeline")
+            .task(&task("build"))
+            .task(&gated)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("gated"), "{err}");
+        assert!(err.to_string().contains("wait_for"), "{err}");
+    }
+
+    /// Carry-over from P1: the Go SDK's on-failure dump never sends
+    /// conditions (`sdks/go/internal/task/task.go:375-387`), so a condition
+    /// there would be a silent no-op at best.
+    #[test]
+    fn conditions_on_the_on_failure_hook_are_an_error() {
+        let cleanup = TaskBuilder::<serde_json::Value, serde_json::Value>::new("cleanup")
+            .wait_for(Condition::sleep(Duration::from_secs(5)))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let err = Workflow::new("pipeline")
+            .task(&task("build"))
+            .on_failure(&cleanup)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("cleanup"), "{err}");
+        assert!(err.to_string().contains("on_failure"), "{err}");
+    }
+
+    #[test]
+    fn the_on_success_hook_may_carry_conditions_but_only_on_a_leaf() {
+        let build = task("build");
+        let announce = TaskBuilder::<serde_json::Value, serde_json::Value>::new("announce")
+            .skip_if(Condition::parent(&build).expression("output.quiet == true"))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let request = Workflow::new("pipeline")
+            .task(&build)
+            .on_success(&announce)
+            .definition()
+            .to_request("")
+            .unwrap();
+        let hook = request.tasks.last().expect("the on-success task is last");
+        assert_eq!(hook.readable_id, "announce");
+        assert_eq!(hook.parents, ["build"]);
+        assert_eq!(
+            hook.conditions
+                .as_ref()
+                .expect("conditions")
+                .parent_override_conditions[0]
+                .parent_readable_id,
+            "build"
+        );
+
+        let stray = TaskBuilder::<serde_json::Value, serde_json::Value>::new("announce")
+            .skip_if(Condition::parent_by_name("root").expression("output.x"))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let root = task("root");
+        let leaf = task("leaf").parent(&root);
+        let err = Workflow::new("pipeline")
+            .task(&root)
+            .task(&leaf)
+            .on_success(&stray)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("root"), "{err}");
     }
 
     #[test]

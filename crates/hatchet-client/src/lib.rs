@@ -128,8 +128,8 @@ pub use client::Client;
 pub use config::{ClientBuilder, ClientConfig, TlsStrategy};
 pub use context::Context;
 pub use declare::{
-    Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit, Register,
-    Task, TaskBuilder, Workflow,
+    Concurrency, ConcurrencyLimitStrategy, Condition, ConditionSet, DesiredLabel, LabelValue,
+    OrGroup, Priority, RateLimit, Register, Task, TaskBuilder, Workflow, any_of,
 };
 pub use error::{Error, Result, TaskFailure};
 pub use events::{EventInput, EventsClient, PushOpts, PushedEvent};

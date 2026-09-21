@@ -1,16 +1,19 @@
 //! Declaring tasks and workflows, and mapping them to the registration
 //! request the engine expects.
 
+mod condition;
 mod options;
 mod task;
 mod workflow;
 
 use std::time::Duration;
 
+pub use condition::{Condition, ConditionSet, OrGroup, any_of};
+pub(crate) use condition::{ConditionAction, Gates};
 pub use options::{
     Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit,
 };
-pub(crate) use task::{ErasedHandler, TaskDef, WorkflowOptions};
+pub(crate) use task::{ErasedHandler, TaskDef, TaskOptions, WorkflowOptions};
 pub use task::{Task, TaskBuilder};
 pub(crate) use workflow::WorkflowDef;
 pub use workflow::{Register, Workflow};

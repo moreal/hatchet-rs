@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::{Concurrency, DesiredLabel, Priority, RateLimit};
+use super::{Concurrency, ConditionSet, DesiredLabel, Priority, RateLimit};
 use crate::{Context, TaskError};
 
 /// A handler with its input and output types erased at the JSON boundary,
@@ -37,6 +37,12 @@ pub(crate) struct TaskOptions {
     pub(crate) concurrency: Vec<Concurrency>,
     pub(crate) rate_limits: Vec<RateLimit>,
     pub(crate) worker_labels: BTreeMap<String, DesiredLabel>,
+    /// What holds the task back, what skips it and what cancels it. All
+    /// three leave as one `CreateTaskOpts.conditions`, told apart by the
+    /// engine's `Action`.
+    pub(crate) wait_for: ConditionSet,
+    pub(crate) skip_if: ConditionSet,
+    pub(crate) cancel_if: ConditionSet,
 }
 
 /// Options that belong to a workflow as a whole: how it is triggered and
@@ -171,6 +177,107 @@ impl<I, O> TaskBuilder<I, O> {
     /// Adds a concurrency limit on this task.
     pub fn concurrency(mut self, concurrency: Concurrency) -> Self {
         self.options.concurrency.push(concurrency);
+        self
+    }
+
+    /// Holds the task back until these conditions are satisfied.
+    ///
+    /// May be called repeatedly; everything given must be satisfied for the
+    /// task to start. Use [`any_of`](crate::any_of) for "whichever comes
+    /// first".
+    ///
+    /// A [`Condition::parent`](crate::Condition::parent) condition may only
+    /// name a task this one runs after — set the parents with
+    /// [`Task::parent`](crate::Task::parent) after the handler, as usual:
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use hatchet_client::{Condition, TaskBuilder, Workflow, any_of};
+    ///
+    /// let fetch = TaskBuilder::<(), u32>::new("fetch").handler(|_ctx, _input| async { Ok(1) });
+    /// let publish = TaskBuilder::<(), ()>::new("publish")
+    ///     .wait_for(any_of([
+    ///         Condition::on_event("publish.approved"),
+    ///         Condition::sleep(Duration::from_secs(600)),
+    ///     ]))
+    ///     .skip_if(Condition::parent(&fetch).expression("output == 0"))
+    ///     .handler(|_ctx, _input| async { Ok(()) })
+    ///     .parent(&fetch);
+    ///
+    /// let pipeline = Workflow::new("pipeline").task(&fetch).task(&publish);
+    /// # let _ = pipeline;
+    /// ```
+    pub fn wait_for(mut self, conditions: impl Into<ConditionSet>) -> Self {
+        self.options.wait_for.extend(conditions.into());
+        self
+    }
+
+    /// Skips the task — without failing the workflow — when these
+    /// conditions are satisfied.
+    ///
+    /// A skipped task produces no output, and the engine skips everything
+    /// downstream of it too, including the
+    /// [`on_success`](crate::Workflow::on_success) task; the run itself
+    /// still succeeds.
+    ///
+    /// A sleep or event condition here is weighed only while the task waits
+    /// to be queued, so it must be paired with a
+    /// [`wait_for`](TaskBuilder::wait_for) — otherwise the task would wait
+    /// for ever and the declaration is rejected. A parent condition needs no
+    /// such pairing: it is weighed as soon as the parent finishes.
+    ///
+    /// May be called repeatedly; everything given must be satisfied.
+    ///
+    /// ```
+    /// use hatchet_client::{Condition, TaskBuilder, Workflow};
+    ///
+    /// let fetch = TaskBuilder::<(), u32>::new("fetch").handler(|_ctx, _input| async { Ok(0) });
+    /// let publish = TaskBuilder::<(), ()>::new("publish")
+    ///     // Nothing was fetched, so there is nothing to publish.
+    ///     .skip_if(Condition::parent(&fetch).expression("output == 0"))
+    ///     .handler(|_ctx, _input| async { Ok(()) })
+    ///     .parent(&fetch);
+    ///
+    /// let pipeline = Workflow::new("pipeline").task(&fetch).task(&publish);
+    /// # let _ = pipeline;
+    /// ```
+    pub fn skip_if(mut self, conditions: impl Into<ConditionSet>) -> Self {
+        self.options.skip_if.extend(conditions.into());
+        self
+    }
+
+    /// Cancels the task when these conditions are satisfied.
+    ///
+    /// This is a gate on queueing, not a way to stop work already under way:
+    /// the engine weighs the condition while the task waits to start, and a
+    /// handler that is already running is left alone. (What a handler
+    /// watches for is [`Context::cancelled`](crate::Context::cancelled),
+    /// which a cancellation from the dashboard or the API triggers.) The
+    /// same pairing rule as [`skip_if`](TaskBuilder::skip_if) applies, and
+    /// for the same reason. A run whose task was cancelled this way ends as
+    /// [`Error::RunFailed`](crate::Error::RunFailed) with an empty message.
+    ///
+    /// The official Go SDK has no equivalent option (its internal
+    /// declaration carries a `CancelIf` field, but no `WithCancelIf` is
+    /// exposed); this follows the official Python SDK.
+    ///
+    /// May be called repeatedly; everything given must be satisfied.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use hatchet_client::{Condition, TaskBuilder};
+    ///
+    /// let deploy = TaskBuilder::<(), ()>::new("deploy")
+    ///     // Deploy five minutes from now, unless someone calls it off.
+    ///     .wait_for(Condition::sleep(Duration::from_secs(300)))
+    ///     .cancel_if(Condition::on_event("deploy.aborted"))
+    ///     .handler(|_ctx, _input| async { Ok(()) });
+    /// # let _ = deploy;
+    /// ```
+    pub fn cancel_if(mut self, conditions: impl Into<ConditionSet>) -> Self {
+        self.options.cancel_if.extend(conditions.into());
         self
     }
 
@@ -347,6 +454,7 @@ impl<I, O> Task<I, O> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Condition;
     use super::*;
     use serde::{Deserialize, Serialize};
     use serde_json::json;
@@ -424,6 +532,34 @@ mod tests {
         assert_eq!(standalone.on_crons, ["0 * * * *", "30 2 * * *"]);
         assert_eq!(standalone.cron_input, Some(json!({"repo": "hatchet-rs"})));
         assert_eq!(standalone.default_priority, Some(Priority::High));
+    }
+
+    #[test]
+    fn builder_collects_conditions_per_gate_and_accumulates() {
+        let task = TaskBuilder::<In, Out>::new("gated")
+            .wait_for(Condition::sleep(Duration::from_secs(5)))
+            .wait_for(Condition::on_event("go"))
+            .skip_if(Condition::on_event("skip"))
+            .cancel_if(Condition::on_event("stop"))
+            .handler(|_ctx, _input: In| async move { Ok(Out { pr: None }) });
+
+        let options = &task.def.options;
+        assert_eq!(
+            options.wait_for,
+            ConditionSet::from(Condition::sleep(Duration::from_secs(5)))
+                .and(Condition::on_event("go")),
+            "repeated calls accumulate rather than replace"
+        );
+        assert_eq!(options.skip_if, Condition::on_event("skip").into());
+        assert_eq!(options.cancel_if, Condition::on_event("stop").into());
+    }
+
+    #[test]
+    fn a_task_without_conditions_has_three_empty_gates() {
+        let task = echo_task("plain");
+        assert!(task.def.options.wait_for.is_empty());
+        assert!(task.def.options.skip_if.is_empty());
+        assert!(task.def.options.cancel_if.is_empty());
     }
 
     #[test]

@@ -8,9 +8,9 @@ use hatchet_client::hatchet_proto::root::{
     ActionType, AssignedAction, HeartbeatRequest, StepActionEvent, StepActionEventType,
     WorkerListenRequest, WorkerRegisterRequest, WorkerUnsubscribeRequest,
 };
-use hatchet_client::hatchet_proto::v1::CreateWorkflowVersionRequest;
+use hatchet_client::hatchet_proto::v1::{Action, CreateWorkflowVersionRequest};
 use hatchet_client::tonic::{Code, Status};
-use hatchet_client::{Client, Error, Task, TaskBuilder, TaskError, TlsStrategy, Worker};
+use hatchet_client::{Client, Condition, Error, Task, TaskBuilder, TaskError, TlsStrategy, Worker};
 use hatchet_testkit::MockEngine;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -148,6 +148,38 @@ async fn startup_checks_the_version_then_puts_workflows_then_registers() {
     );
     assert!(worker.id().starts_with("worker-"), "{}", worker.id());
     assert_eq!(engine.calls_to("Register").len(), 1);
+}
+
+#[tokio::test]
+async fn a_registered_task_sends_its_conditions() {
+    let engine = MockEngine::start().await;
+    let gated = TaskBuilder::<Value, Value>::new("gated")
+        .wait_for(Condition::on_event("go"))
+        .handler(|_ctx, input| async move { Ok(input) });
+
+    let _worker = client_for(&engine)
+        .worker("w")
+        .register(&gated)
+        .build()
+        .await
+        .expect("the worker registers");
+
+    let requests = engine.requests_to::<CreateWorkflowVersionRequest>("PutWorkflow");
+    let conditions = requests[0].tasks[0]
+        .conditions
+        .as_ref()
+        .expect("the registration carries the condition");
+    let [event] = conditions.user_event_conditions.as_slice() else {
+        panic!("one event condition: {conditions:?}");
+    };
+    assert_eq!(
+        event.user_event_key, "dev_go",
+        "the key is namespaced like the one `events().push` sends"
+    );
+    let base = event.base.as_ref().expect("a base condition");
+    assert_eq!(base.action, Action::Queue as i32);
+    assert_eq!(base.readable_data_key, "go");
+    assert_eq!(base.or_group_id.len(), 36, "{}", base.or_group_id);
 }
 
 #[tokio::test]
