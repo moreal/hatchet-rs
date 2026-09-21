@@ -81,7 +81,8 @@ impl Concurrency {
     }
 
     /// Names this entry. Required for a tenant-scoped strategy, where the
-    /// name is what makes two workflows share one limit; ignored otherwise.
+    /// name is what makes two workflows share one limit. What the engine does
+    /// with the name of an entry that is not tenant-scoped was not verified.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
@@ -102,9 +103,8 @@ impl Concurrency {
     /// Takes the limit from a CEL expression over the run's input instead of
     /// a fixed number, evaluated per group; the group's effective limit is
     /// the value from its most recently created task. Overrides
-    /// [`max_runs`](Concurrency::max_runs) for the groups it applies to (the
-    /// engine's own precedence — both may be set, as a fallback for groups
-    /// the expression has not yet priced).
+    /// [`max_runs`](Concurrency::max_runs) for the groups it applies to; both
+    /// may be set, and `max_runs` then stays the static default.
     pub fn max_runs_expression(mut self, expression: impl Into<String>) -> Self {
         self.max_runs_expression = Some(expression.into());
         self

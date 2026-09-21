@@ -119,9 +119,11 @@ async fn an_on_success_task_runs_last_and_only_on_success() {
         TaskBuilder::<Job, Done>::new("announce").handler(move |ctx: Context, _input: Job| {
             let announced = announced.clone();
             async move {
-                // Parented on the leaf, so its output is readable here.
-                let upstream: Done = ctx.parent_output_by_name("build")?;
-                let _ = announced.send(upstream.ok);
+                // Announce first, whatever the parent's output looks like:
+                // the failing half of the test relies on *any* run of this
+                // task reaching the channel.
+                let upstream = ctx.parent_output_by_name::<Done>("build");
+                let _ = announced.send(upstream.map(|done| done.ok).ok());
                 Ok(Done { ok: true })
             }
         });
@@ -157,7 +159,7 @@ async fn an_on_success_task_runs_last_and_only_on_success() {
     let announced_ok = harness::within("the on-success task reporting", announcements.recv())
         .await
         .expect("the on-success task ran");
-    assert!(announced_ok, "it read the leaf task's output");
+    assert_eq!(announced_ok, Some(true), "it read the leaf task's output");
     let _: Done = result
         .output_by_name("announce")
         .expect("the on-success task is one of the run's results");
@@ -279,8 +281,9 @@ async fn workflow_concurrency_serialises_a_standalone_tasks_runs() {
 /// SDKs send `CreateWorkflowVersionRequest.name` with the declared case
 /// intact (`sdks/go/internal/declaration.go:747` with `:166-172`;
 /// `sdks/python/hatchet_sdk/runnables/workflow.py:195` with `:382-387`;
-/// both lowercase only the action id). So these two requests are byte-for-
-/// byte what a Rust worker and a Go or Python worker would send.
+/// both lowercase only the action id). So these two requests are what a
+/// Rust worker and a Go or Python worker would send as far as the `name`
+/// goes, which is the only thing compared here.
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn workflow_names_are_case_sensitive_to_the_engine() {

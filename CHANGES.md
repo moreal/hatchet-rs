@@ -94,8 +94,8 @@ To be released.
     without a name is an `Error::InvalidDeclaration` at registration (the
     proto marks `name` "required when is\_tenant\_scoped").
     `max_runs_expression` may be set alongside `max_runs`, matching the engine
-    and the Go SDK: the expression overrides `max_runs` per group once it has
-    priced that group.
+    and the Go SDK: the expression overrides `max_runs` per group, and
+    `max_runs` stays the static default.
 
  -  `Concurrency` now documents what a real engine does with an entry that
     sets no `strategy`: it does not queue. Observed against `hatchet-lite`
