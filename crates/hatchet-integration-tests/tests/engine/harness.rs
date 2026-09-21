@@ -145,9 +145,53 @@ pub fn namespace(test: &str) -> String {
 /// Panics naming `what` if the time runs out, because a test that hangs on a
 /// real engine tells you nothing about which wait it was stuck on.
 pub async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
-    match tokio::time::timeout(RUN_LIMIT, future).await {
+    within_for(what, RUN_LIMIT, future).await
+}
+
+/// [`within`] with a limit of its own, for the few waits the engine's own
+/// scheduling stretches past [`RUN_LIMIT`] — retry backoff, most of all.
+///
+/// # Panics
+///
+/// Panics naming `what` if the time runs out.
+pub async fn within_for<T>(what: &str, limit: Duration, future: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(limit, future).await {
         Ok(value) => value,
-        Err(_) => panic!("{what} did not finish within {}s", RUN_LIMIT.as_secs()),
+        Err(_) => panic!("{what} did not finish within {}s", limit.as_secs()),
+    }
+}
+
+/// A worker running in the background, with the handle needed to stop it.
+///
+/// `Worker::run` consumes the worker, so the shutdown handle has to be taken
+/// before it starts.
+pub struct Running {
+    shutdown: hatchet_client::ShutdownHandle,
+    task: tokio::task::JoinHandle<hatchet_client::Result<()>>,
+}
+
+/// Starts `worker` on the caller's runtime.
+pub fn spawn(worker: hatchet_client::Worker) -> Running {
+    let shutdown = worker.shutdown_handle();
+    Running {
+        shutdown,
+        task: tokio::spawn(worker.run()),
+    }
+}
+
+impl Running {
+    /// Asks the worker to stop and waits for it to finish the runs in flight.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the worker panicked, did not shut down cleanly, or took
+    /// longer than [`RUN_LIMIT`] to stop.
+    pub async fn stop(self) {
+        self.shutdown.shutdown();
+        within("the worker's shutdown", self.task)
+            .await
+            .expect("the worker task does not panic")
+            .expect("the worker shuts down cleanly");
     }
 }
 

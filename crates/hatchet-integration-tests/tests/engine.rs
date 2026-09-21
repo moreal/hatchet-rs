@@ -16,3 +16,5 @@
 mod basics;
 #[path = "engine/harness.rs"]
 mod harness;
+#[path = "engine/scheduling.rs"]
+mod scheduling;
