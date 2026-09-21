@@ -1,0 +1,29 @@
+[changelog]
+path = "CHANGES.md"
+title = "hatchet-rs changelog"
+unreleased-heading = "To be released."
+materialize = true
+region-detection = "heading"
+
+[fragments]
+directory = "changes.d"
+next-file = "next"
+
+[links]
+"#" = "https://github.com/moreal/hatchet-rs/issues/{n}"
+
+[vcs]
+preset = "git"
+
+[check]
+paths = ["crates/hatchet-client/src/**", "crates/hatchet-proto/src/**", "api-contracts/**"]
+
+[[sections]]
+id = "hatchet-client"
+directory = "hatchet-client"
+paths = ["crates/hatchet-client/src/**", "crates/hatchet-client/Cargo.toml"]
+
+[[sections]]
+id = "hatchet-proto"
+directory = "hatchet-proto"
+paths = ["crates/hatchet-proto/src/**", "crates/hatchet-proto/Cargo.toml", "api-contracts/**"]

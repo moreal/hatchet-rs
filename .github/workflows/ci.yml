@@ -70,6 +70,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo publish --dry-run --workspace --locked
 
+  changelog:
+    # Sacho (https://sacho.dev) compiles `changes.d/` into `CHANGES.md`. This
+    # checks the fragments and the generated region, and on pull requests that
+    # a change under the checked paths comes with a fragment (or a commit
+    # carrying a `Changelog: none` trailer).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@v2
+      - run: sacho check
+      - if: github.event_name == 'pull_request'
+        run: sacho check --base "${{ github.event.pull_request.base.sha }}"
+
   integration:
     # The real engine, on both the baseline and the minimum supported version.
     # The tests are `#[ignore]`d, so this is the only job that needs Docker —

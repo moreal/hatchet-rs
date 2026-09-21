@@ -3,7 +3,7 @@
 Rust SDK for Hatchet (`hatchet-client`, `hatchet-proto`). Design:
 `docs/2026-09-19-hatchet-rs-design.md`. Milestones: `docs/2026-09-19-hatchet-rs-mvp.md`.
 Per-milestone code-level plans live in `docs/plans/`; what is deferred is in
-`docs/plans/carryover.md`. User-facing docs: `README.md`, `CHANGELOG.md`, and
+`docs/plans/carryover.md`. User-facing docs: `README.md`, `CHANGES.md`, and
 each crate's own README.
 
 ## Constraints
@@ -104,6 +104,21 @@ out to `libc::kill` to check whether an owner is still alive).
   (`harness::namespace("my_test")` → `it-my-test-k3f9qz`) and their own worker
   name, because they share one engine. Uppercase would not match: the SDK
   lowercases the whole registered workflow name.
+
+## Changelog
+
+The changelog is managed with [Sacho](https://sacho.dev) (pinned in `mise.toml`;
+config in `sacho.toml`). Never edit the unreleased region of `CHANGES.md` by
+hand — it is generated from the fragments in `changes.d/`.
+
+- A user-visible change comes with a fragment, in the same commit:
+  `sacho add --section hatchet-client <topic>` (or `hatchet-proto`), named after
+  the change, not an issue number. Write prose for users, one top-level list.
+- Then `sacho fmt` (formats fragments and refreshes `CHANGES.md`; if it reports
+  a stale region, `sacho sync --force` first) and `sacho check`.
+- A commit that touches the checked paths but changes nothing users see carries
+  the trailer `Changelog: none`.
+- Releasing (owner only): `sacho release --next <next-version>`, commit, tag.
 
 ## Repo tasks
 

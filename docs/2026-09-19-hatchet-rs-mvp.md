@@ -107,7 +107,7 @@
 
 ## H9. 예제·문서·출시 준비
 
-- **산출물:** `examples/`(단독 작업, DAG, 이벤트 트리거, 장시간 작업+취소, 라벨 배정), 공개 API rustdoc(모든 공개 항목), README(설치·빠른 시작·지원 범위·최소 엔진 버전·Go SDK와의 차이), `CHANGELOG.md`, crates.io 메타데이터.
+- **산출물:** `examples/`(단독 작업, DAG, 이벤트 트리거, 장시간 작업+취소, 라벨 배정), 공개 API rustdoc(모든 공개 항목), README(설치·빠른 시작·지원 범위·최소 엔진 버전·Go SDK와의 차이), `CHANGELOG.md`(이후 Sacho가 관리하는 `CHANGES.md` + `changes.d/`로 대체), crates.io 메타데이터.
 - **합격 기준:** `cargo doc --no-deps` 경고 없음, 예제가 hatchet-lite 상대로 실행됨(수동 확인 절차를 README에 기록), `cargo publish --dry-run` 통과. **실제 게시는 대표 승인 후.**
 
 ---
