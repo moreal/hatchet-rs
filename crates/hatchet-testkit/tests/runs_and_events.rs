@@ -80,6 +80,40 @@ async fn triggers_answer_with_distinct_run_ids() {
     );
 }
 
+/// A short answer is one call only, and the ids it does return are real ones.
+#[tokio::test]
+async fn a_short_changed_bulk_trigger_answers_once_with_fewer_ids() {
+    let engine = MockEngine::start().await;
+    let mut workflows = WorkflowServiceClient::connect(uri(&engine)).await.unwrap();
+    let three = || BulkTriggerWorkflowRequest {
+        workflows: vec![
+            v1::TriggerWorkflowRequest::default(),
+            v1::TriggerWorkflowRequest::default(),
+            v1::TriggerWorkflowRequest::default(),
+        ],
+    };
+
+    engine.short_change_next_bulk_trigger(1);
+    let short = workflows
+        .bulk_trigger_workflow(three())
+        .await
+        .unwrap()
+        .into_inner();
+    let full = workflows
+        .bulk_trigger_workflow(three())
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert_eq!(short.workflow_run_ids.len(), 2, "one id short");
+    assert_eq!(full.workflow_run_ids.len(), 3, "and only that one call");
+    let mut ids = short.workflow_run_ids;
+    ids.extend(full.workflow_run_ids);
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 5, "every id handed out is a distinct, real one");
+}
+
 #[tokio::test]
 async fn events_logs_and_stream_events_are_recorded() {
     let engine = MockEngine::start().await;

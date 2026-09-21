@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use hatchet_proto::prost_types::Timestamp;
 use hatchet_proto::root::{
-    AssignedAction, HeartbeatRequest, RuntimeInfo, Sdks, StepActionEvent, WorkerListenRequest,
+    AssignedAction, HeartbeatRequest, RuntimeInfo, StepActionEvent, WorkerListenRequest,
     WorkerRegisterRequest, WorkerUnsubscribeRequest,
 };
 use hatchet_proto::v1;
@@ -229,9 +229,13 @@ impl WorkerBuilder {
                 .collect(),
             runtime_info: Some(RuntimeInfo {
                 sdk_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                // The `SDKS` enum has no Rust entry, so the engine is told
-                // nothing rather than something wrong.
-                language: Some(Sdks::Unknown as i32),
+                // Deliberately absent: the `SDKS` enum has no Rust entry, and
+                // the engine rejects `UNKNOWN` outright — hatchet-lite
+                // v0.107.0 answers `Dispatcher/Register` with `Internal`
+                // ("invalid sdk: UNKNOWN"). The field is `optional`, so
+                // absence is a first-class state and registration succeeds;
+                // `extra` and `sdk_version` below still identify this SDK.
+                language: None,
                 // Deliberately absent: the rustc version is not knowable at
                 // runtime, and sending the MSRV would be a false claim.
                 language_version: None,
@@ -839,7 +843,10 @@ mod tests {
         assert_eq!(request.labels["os"].str_value.as_deref(), Some("macos"));
         assert_eq!(request.labels["cores"].int_value, Some(12));
         let runtime = request.runtime_info.expect("runtime info is always sent");
-        assert_eq!(runtime.language, Some(Sdks::Unknown as i32));
+        assert_eq!(
+            runtime.language, None,
+            "the engine rejects SDKS_UNKNOWN, so no language is sent"
+        );
         assert_eq!(runtime.language_version, None);
         assert_eq!(runtime.extra.as_deref(), Some("rust"));
     }

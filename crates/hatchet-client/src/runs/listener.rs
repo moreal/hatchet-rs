@@ -45,6 +45,13 @@ use crate::retry::{
 pub(crate) type RequestStream = ReceiverStream<SubscribeToWorkflowRunsRequest>;
 
 /// How many run ids may sit unread in one connection's request channel.
+///
+/// Sending an id awaits room in this channel while the loop is not polling
+/// events, so a full channel does stall deliveries — which is bounded in
+/// practice, because 64 of these one-field messages fit in an HTTP/2 window
+/// several times over, and self-healing when it is not: a connection the
+/// engine has stopped reading errors the reserve, which ends the stream and
+/// reconnects. `stop` interrupts the wait either way.
 const REQUEST_BUFFER: usize = 64;
 
 /// The loop, built at construction and spawned on the first wait.
@@ -79,8 +86,28 @@ impl RunListener {
         Fut: Future<Output = Result<S, Status>> + Send + 'static,
         S: Stream<Item = Result<WorkflowRunEvent, Status>> + Send + Unpin + 'static,
     {
+        Self::with_backoff(connect, stop, |attempt| {
+            full_jitter(stream_backoff_cap(attempt), &mut rand::rng())
+        })
+    }
+
+    /// [`new`](RunListener::new) with the delay before reconnect number
+    /// `attempt` (0-based) chosen by `backoff` rather than by the SDK's
+    /// policy.
+    ///
+    /// The seam exists for the tests: under full jitter the real delay may be
+    /// any length including zero, so no assertion on elapsed time can tell a
+    /// backoff that is there from one that was deleted. A test that hands in a
+    /// fixed delay can.
+    fn with_backoff<C, Fut, S, B>(connect: C, stop: CancellationToken, backoff: B) -> Self
+    where
+        C: FnMut(RequestStream) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<S, Status>> + Send + 'static,
+        S: Stream<Item = Result<WorkflowRunEvent, Status>> + Send + Unpin + 'static,
+        B: FnMut(u32) -> Duration + Send + 'static,
+    {
         let shared = Arc::new(Shared::default());
-        let task: LoopFuture = Box::pin(run(connect, Arc::clone(&shared), stop));
+        let task: LoopFuture = Box::pin(run(connect, Arc::clone(&shared), stop, backoff));
         Self {
             shared,
             task: Arc::new(Mutex::new(Some(task))),
@@ -335,11 +362,16 @@ enum Outcome {
 /// that reconnecting cannot fix — or too many unclassified ones in a row —
 /// fails the waiters instead, and the loop goes back to idle: the next wait
 /// opens a fresh subscription.
-async fn run<C, Fut, S>(mut connect: C, shared: Arc<Shared>, stop: CancellationToken)
-where
+async fn run<C, Fut, S, B>(
+    mut connect: C,
+    shared: Arc<Shared>,
+    stop: CancellationToken,
+    mut backoff: B,
+) where
     C: FnMut(RequestStream) -> Fut,
     Fut: Future<Output = Result<S, Status>>,
     S: Stream<Item = Result<WorkflowRunEvent, Status>> + Unpin,
+    B: FnMut(u32) -> Duration,
 {
     // The backoff exponent and the run of unclassified failures. Both are
     // reset by a single received event: a stream that delivered a result was
@@ -412,13 +444,14 @@ where
             continue;
         }
 
-        let delay = {
-            let mut rng = rand::rng();
-            full_jitter(stream_backoff_cap(attempt), &mut rng)
-        };
+        let delay = backoff(attempt);
         attempt = attempt.saturating_add(1);
         log_reconnect(attempt, consecutive_other, delay, status.as_ref());
 
+        // A `wait` that arrives during the backoff does not cut it short: its
+        // id waits in `unsent` and goes out with the next connection. Waking
+        // early would mean reconnecting at the rate new waiters appear, which
+        // is exactly what the backoff is there to prevent.
         tokio::select! {
             () = stop.cancelled() => break,
             () = tokio::time::sleep(delay) => {}
@@ -438,6 +471,11 @@ async fn idle(shared: &Shared, stop: &CancellationToken) -> bool {
         // leaves a permit behind, which this future takes rather than sleeping
         // through it.
         let woken = shared.work.notified();
+        // Asked before the table is: a client that is already gone never opens
+        // one last connection for waiters that nothing will ever answer.
+        if stop.is_cancelled() {
+            return false;
+        }
         if shared.has_waiters() {
             return true;
         }
@@ -713,6 +751,25 @@ mod tests {
         (listener, script, recorder, stop)
     }
 
+    /// [`listener`] whose reconnect delay is `backoff(attempt)` instead of the
+    /// policy's jittered one.
+    fn listener_with_backoff(
+        steps: Vec<Step>,
+        backoff: impl FnMut(u32) -> Duration + Send + 'static,
+    ) -> (RunListener, Script, Recorder, CancellationToken) {
+        let (script, recorder) = Script::new(steps);
+        let stop = CancellationToken::new();
+        let listener = RunListener::with_backoff(
+            {
+                let script = script.clone();
+                move |requests| script.clone().connect(requests)
+            },
+            stop.clone(),
+            backoff,
+        );
+        (listener, script, recorder, stop)
+    }
+
     /// Starts waiting for `run_id` in a task of its own.
     fn waiting(
         listener: &RunListener,
@@ -877,14 +934,29 @@ mod tests {
         assert_eq!(script.calls(), 2);
     }
 
+    /// The delay is fixed here rather than drawn: under full jitter the real
+    /// one can be anything from zero to the cap, so no bound on elapsed time
+    /// could tell a backoff that ran from a `sleep` that was deleted. With a
+    /// known delay the lower bound is exact, and what the policy would have
+    /// done with those attempt numbers is asserted beside it.
     #[tokio::test(start_paused = true)]
     async fn a_transient_error_reconnects_with_backoff() {
         let (events, step) = stream();
-        let (listener, script, mut recorder, _stop) = listener(vec![
-            Step::Fail(Status::unavailable("engine restarting")),
-            Step::Fail(Status::unavailable("engine restarting")),
-            step,
-        ]);
+        let attempts: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let (listener, script, mut recorder, _stop) = listener_with_backoff(
+            vec![
+                Step::Fail(Status::unavailable("engine restarting")),
+                Step::Fail(Status::unavailable("engine restarting")),
+                step,
+            ],
+            {
+                let attempts = Arc::clone(&attempts);
+                move |attempt| {
+                    attempts.lock().unwrap().push(attempt);
+                    Duration::from_secs(u64::from(attempt) + 1)
+                }
+            },
+        );
 
         let started = Instant::now();
         let waiter = waiting(&listener, "run-1");
@@ -896,10 +968,75 @@ mod tests {
             .unwrap();
         waited(waiter).await.expect("the run finished");
 
-        // Caps of the two reconnects: 1 + 2 seconds.
         let elapsed = started.elapsed();
-        assert!(elapsed <= Duration::from_secs(3), "{elapsed:?}");
+        assert!(
+            elapsed >= Duration::from_secs(3),
+            "{elapsed:?}: the loop must wait 1 s and then 2 s before reconnecting",
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "{elapsed:?}: and no longer"
+        );
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            [0, 1],
+            "one backoff per reconnect, with a growing exponent",
+        );
+        // Which is what the real policy turns those attempt numbers into: the
+        // delay is drawn from [0, cap], and the cap doubles.
+        assert_eq!(stream_backoff_cap(0), Duration::from_secs(1));
+        assert_eq!(stream_backoff_cap(1), Duration::from_secs(2));
         assert_eq!(script.calls(), 3);
+    }
+
+    /// A connection that delivered a result was healthy, whatever it did
+    /// afterwards, so the run of unclassified failures starts over. Without
+    /// that reset the tenth failure of the second stretch would fail every
+    /// waiter. Mirrors the worker listener's
+    /// `a_received_message_resets_the_failure_count`.
+    #[tokio::test(start_paused = true)]
+    async fn a_received_event_resets_the_other_failure_count() {
+        fn odd(n: usize) -> Step {
+            Step::Fail(Status::unknown(format!("odd failure {n}")))
+        }
+
+        // The tenth connection hands over run-1's result and then ends.
+        let (delivering, delivering_step) = stream();
+        delivering
+            .send(Ok(finished("run-1", "agent-run")))
+            .await
+            .unwrap();
+        drop(delivering);
+        let (last_events, last_step) = stream();
+
+        let mut steps: Vec<Step> = (0..9).map(odd).collect();
+        steps.push(delivering_step);
+        steps.extend((10..19).map(odd));
+        steps.push(last_step);
+        let (listener, script, mut recorder, _stop) = listener(steps);
+
+        // Both wait from the start: with run-1 alone, the tenth connection
+        // would go idle the moment it was answered, and going idle resets the
+        // count too — which would prove nothing about the event.
+        let one = waiting(&listener, "run-1");
+        let two = waiting(&listener, "run-2");
+        recorder.ids(2).await;
+        last_events
+            .send(Ok(finished("run-2", "agent-run")))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            waited(one).await.expect("run-1 finished").workflow_run_id,
+            "run-1",
+        );
+        // Eighteen failures in all, nine of them after the reset: the listener
+        // must not have given up on the waiter that was still there.
+        assert_eq!(
+            waited(two).await.expect("run-2 finished").workflow_run_id,
+            "run-2",
+        );
+        assert_eq!(script.calls(), 20);
     }
 
     #[tokio::test(start_paused = true)]

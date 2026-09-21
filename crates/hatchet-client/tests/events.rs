@@ -125,13 +125,15 @@ async fn a_connect_stall_is_bounded() {
         .build()
         .unwrap();
 
-    // 120 s of *virtual* time is comfortably above the worst case of the
-    // retry policy with a 10 s connect timeout per attempt; wrapping the
-    // await is what turns a regression that removes `connect_timeout` into a
-    // failing test instead of a hang — under `start_paused` with no other
-    // timer pending, nothing would otherwise advance the clock.
+    // 300 s of *virtual* time is above the retry policy's own worst case, so
+    // only a missing bound can trip it: five attempts of at most the 10 s
+    // connect timeout, with full-jitter backoffs capped at 5 + 10 + 20 + 40 s
+    // between them, come to 125 s at the very most. Wrapping the await is
+    // what turns a regression that removes `connect_timeout` into a failing
+    // test instead of a hang — under `start_paused` with no other timer
+    // pending, nothing would otherwise advance the clock.
     let error = tokio::time::timeout(
-        Duration::from_secs(120),
+        Duration::from_secs(300),
         client
             .events()
             .push("approval.granted", &json!({}), PushOpts::default()),

@@ -59,6 +59,9 @@ pub(crate) struct State {
     /// that opened after it.
     run_subscribers: Mutex<HashMap<u64, RunSubscriber>>,
     run_subscriptions: AtomicU64,
+    /// How many ids the next `BulkTriggerWorkflow` answer is short of what was
+    /// asked for, if a test scripted one. Taken out by that one call.
+    short_bulk_trigger: Mutex<Option<usize>>,
 }
 
 /// One open `SubscribeToWorkflowRuns` subscription.
@@ -87,6 +90,7 @@ impl State {
             listeners: AtomicUsize::new(0),
             run_subscribers: Mutex::new(HashMap::new()),
             run_subscriptions: AtomicU64::new(0),
+            short_bulk_trigger: Mutex::new(None),
         }
     }
 
@@ -195,6 +199,18 @@ impl State {
             Some(None) | None => Ok(()),
             Some(Some(status)) => Err(status),
         }
+    }
+
+    /// Makes the next `BulkTriggerWorkflow` answer `missing` ids short.
+    pub(crate) fn short_change_next_bulk_trigger(&self, missing: usize) {
+        *lock(&self.short_bulk_trigger) = Some(missing);
+        self.changed.notify_waiters();
+    }
+
+    /// How many ids this `BulkTriggerWorkflow` call is to leave out — zero
+    /// unless a test scripted it, and scripted only for one call.
+    pub(crate) fn take_short_bulk_trigger(&self) -> usize {
+        lock(&self.short_bulk_trigger).take().unwrap_or(0)
     }
 
     /// Queues an action for whichever listener asks for one next.
@@ -326,8 +342,13 @@ impl State {
         self: &Arc<Self>,
         requests: Streaming<SubscribeToWorkflowRunsRequest>,
     ) -> RunEventStream {
+        // Registered before the recording task is spawned: on a multi-thread
+        // runtime that task can record a request the moment it starts, and a
+        // test woken by that record would otherwise look at the subscriber
+        // count before this subscription was in the map.
+        let stream = self.open_run_subscriber();
         tokio::spawn(Arc::clone(self).record_run_requests(requests));
-        self.open_run_subscriber()
+        stream
     }
 
     /// [`State::open_run_subscription`] without the client's request stream,
@@ -337,8 +358,14 @@ impl State {
         // One slot more than the buffer: the extra one is reserved below for
         // the status a disconnect ends this subscription with.
         let (tx, rx) = mpsc::channel(RUN_EVENT_BUFFER + 1);
-        // Reserved while the channel is still empty, so it cannot fail.
-        let ending = tx.clone().try_reserve_owned().ok();
+        // Reserved while the channel is still empty, so it cannot fail —
+        // asserted rather than shrugged off, because a `None` here would
+        // silently turn a scripted fatal status into a clean end of stream.
+        let ending = Some(
+            tx.clone()
+                .try_reserve_owned()
+                .expect("a fresh channel has room for the terminal status"),
+        );
         let id = self.run_subscriptions.fetch_add(1, Ordering::SeqCst);
         lock(&self.run_subscribers).insert(id, RunSubscriber { events: tx, ending });
         self.changed.notify_waiters();

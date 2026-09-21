@@ -60,12 +60,13 @@ pub(crate) fn chunk_ranges(sizes: &[usize]) -> Vec<Range<usize>> {
 ///
 /// # Errors
 ///
-/// [`Error::PartialBulkTrigger`] when a chunk fails after at least one
-/// earlier chunk (or an earlier request within this chunk's engine response)
-/// already produced run ids — those ids are carried in the error rather than
-/// lost. When the very first chunk fails, with no run id obtained yet, the
-/// plain underlying error (a [`Error::Grpc`] or [`Error::BulkTriggerMismatch`])
-/// is returned instead: there is nothing started to report.
+/// [`Error::PartialBulkTrigger`] when a chunk fails after at least one run id
+/// was already obtained — from an earlier chunk, or from the short answer of
+/// this very chunk, since ids the engine *did* return name runs it really
+/// started. Those ids are carried in the error rather than lost. When nothing
+/// has been started yet, the plain underlying error (an [`Error::Grpc`] or
+/// [`Error::BulkTriggerMismatch`]) is returned instead: there is nothing to
+/// report alongside it.
 pub(crate) async fn trigger_many(
     client: &Client,
     requests: Vec<v1::TriggerWorkflowRequest>,
@@ -84,32 +85,33 @@ pub(crate) async fn trigger_many(
             async move { workflows.bulk_trigger_workflow(request).await }
         })
         .await
-        .map_err(Error::from)
-        .and_then(|response| {
-            let ids = response.into_inner().workflow_run_ids;
-            if ids.len() == expected {
-                Ok(ids)
-            } else {
-                Err(Error::BulkTriggerMismatch {
-                    expected,
-                    got: ids.len(),
-                })
+        .map_err(Error::from);
+
+        let error = match outcome {
+            Ok(response) => {
+                let ids = response.into_inner().workflow_run_ids;
+                let got = ids.len();
+                // Whatever the engine answered with names runs it started, so
+                // the ids are kept even when there are too few of them: they
+                // then ride out inside `PartialBulkTrigger` instead of being
+                // dropped on the floor.
+                run_ids.extend(ids);
+                if got == expected {
+                    continue;
+                }
+                Error::BulkTriggerMismatch { expected, got }
+            }
+            Err(error) => error,
+        };
+
+        return Err(if run_ids.is_empty() {
+            error
+        } else {
+            Error::PartialBulkTrigger {
+                run_ids,
+                source: Box::new(error),
             }
         });
-
-        match outcome {
-            Ok(ids) => run_ids.extend(ids),
-            Err(error) => {
-                return Err(if run_ids.is_empty() {
-                    error
-                } else {
-                    Error::PartialBulkTrigger {
-                        run_ids,
-                        source: Box::new(error),
-                    }
-                });
-            }
-        }
     }
 
     Ok(run_ids)

@@ -167,6 +167,7 @@ impl PushOpts {
 
 /// One event for [`EventsClient::bulk_push`].
 #[derive(Clone, Debug)]
+#[must_use = "an event input is pushed by `bulk_push`, not by building it"]
 pub struct EventInput {
     key: String,
     payload: Value,

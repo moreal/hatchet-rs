@@ -101,17 +101,19 @@ pub enum Error {
 
     /// A [`Task::run_many`](crate::Task::run_many) or
     /// [`Workflow::run_many`](crate::Workflow::run_many) call started some
-    /// runs before a later chunk failed: the ids in `run_ids` were really
-    /// triggered and are not lost, even though the call as a whole failed.
-    /// Only returned once at least one run id was obtained — a first chunk
-    /// that fails outright surfaces `source` on its own instead.
+    /// runs before failing: the ids in `run_ids` were really triggered and
+    /// are not lost, even though the call as a whole failed. They come from
+    /// the chunks that succeeded and, when the failure is a
+    /// [`Error::BulkTriggerMismatch`], from the too-short answer itself —
+    /// every id the engine returned names a run it started. Only returned
+    /// once at least one run id was obtained; when nothing was started,
+    /// `source` is returned on its own instead.
     #[error(
         "a bulk trigger started {} run(s) before failing: {source}",
         .run_ids.len()
     )]
     PartialBulkTrigger {
-        /// The ids of the runs that were started, in input order, before the
-        /// chunk that failed.
+        /// The ids of the runs that were started, in input order.
         run_ids: Vec<String>,
         /// Why the failing chunk failed.
         source: Box<Error>,

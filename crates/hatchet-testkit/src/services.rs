@@ -133,12 +133,11 @@ impl WorkflowService for MockWorkflows {
         request: Request<BulkTriggerWorkflowRequest>,
     ) -> Result<Response<BulkTriggerWorkflowResponse>, Status> {
         self.state.enter("BulkTriggerWorkflow", &request)?;
-        let workflow_run_ids = request
-            .into_inner()
-            .workflows
-            .iter()
-            .map(|_| self.state.next_id("run"))
-            .collect();
+        let requested = request.into_inner().workflows.len();
+        // Zero unless a test scripted a short answer with
+        // `MockEngine::short_change_next_bulk_trigger`.
+        let answered = requested.saturating_sub(self.state.take_short_bulk_trigger());
+        let workflow_run_ids = (0..answered).map(|_| self.state.next_id("run")).collect();
         Ok(Response::new(BulkTriggerWorkflowResponse {
             workflow_run_ids,
         }))

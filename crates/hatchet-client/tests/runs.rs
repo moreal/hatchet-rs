@@ -596,6 +596,61 @@ async fn a_failed_chunk_reports_the_runs_already_started() {
     assert_eq!(engine.calls_to("BulkTriggerWorkflow").len(), 2);
 }
 
+/// Every id the engine answers with names a run it started, so a chunk that
+/// came back short still hands those ids out rather than losing them.
+#[tokio::test]
+async fn a_short_bulk_answer_keeps_the_ids_it_did_return() {
+    let engine = MockEngine::start().await;
+    engine.short_change_next_bulk_trigger(1);
+    let client = client_for(&engine);
+    let task = agent_run("agent-run");
+
+    let inputs = (0..3).map(|n| (input(&format!("repo-{n}")), RunOpts::default()));
+    let error = task.run_many(&client, inputs).await.unwrap_err();
+
+    let Error::PartialBulkTrigger { run_ids, source } = &error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(
+        run_ids.len(),
+        2,
+        "the two ids that did come back: {run_ids:?}"
+    );
+    let Error::BulkTriggerMismatch { expected, got } = source.as_ref() else {
+        panic!("{source:?}")
+    };
+    assert_eq!((*expected, *got), (3, 2));
+    // A short answer is the chunk's failure, not something to call again.
+    assert_eq!(engine.calls_to("BulkTriggerWorkflow").len(), 1);
+}
+
+/// A handle borrows its client's subscription rather than keeping the client
+/// alive, so waiting after the last clone is gone fails — clearly, and without
+/// hanging.
+#[tokio::test]
+async fn a_handle_that_outlives_its_client_fails_clearly() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let task = agent_run("agent-run");
+
+    let handle = task
+        .run_no_wait(&client, &input("hatchet-rs"), RunOpts::default())
+        .await
+        .unwrap();
+    // The only clone there is.
+    drop(client);
+
+    let error = tokio::time::timeout(NEVER, handle.result())
+        .await
+        .expect("a handle whose client is gone must fail rather than wait for ever")
+        .expect_err("nothing is left to answer it");
+
+    assert!(matches!(error, Error::ResultStream(_)), "{error:?}");
+    // The run was triggered all the same, and nothing subscribed to it.
+    assert_eq!(engine.calls_to("TriggerWorkflow").len(), 1);
+    assert!(engine.calls_to("SubscribeToWorkflowRuns").is_empty());
+}
+
 #[tokio::test]
 async fn run_many_with_no_inputs_makes_no_call() {
     let engine = MockEngine::start().await;

@@ -141,7 +141,10 @@ async fn startup_checks_the_version_then_puts_workflows_then_registers() {
         runtime.sdk_version.as_deref(),
         Some(env!("CARGO_PKG_VERSION"))
     );
-    assert_eq!(runtime.language, Some(0), "SDKS has no Rust entry; UNKNOWN");
+    assert_eq!(
+        runtime.language, None,
+        "the engine rejects SDKS_UNKNOWN, so no language is sent"
+    );
     assert!(worker.id().starts_with("worker-"), "{}", worker.id());
     assert_eq!(engine.calls_to("Register").len(), 1);
 }

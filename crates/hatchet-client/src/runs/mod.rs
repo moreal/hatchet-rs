@@ -35,6 +35,16 @@ impl<I, O> Task<I, O> {
     /// [`Client::check_engine_version`] once at startup if you want that
     /// checked.
     ///
+    /// # Retries
+    ///
+    /// A `TriggerWorkflow` call the engine received but could not answer in
+    /// time is sent again under the SDK's retry policy, so a run can be
+    /// started twice — the handle then names only the second one. This is the
+    /// same exposure as the official Go SDK. A top-level run has no
+    /// deduplication key to hand the engine (the engine's own is for child
+    /// runs, see [`RunOpts::child_key`](crate::RunOpts::child_key)), so a task
+    /// that must not happen twice needs an idempotent handler.
+    ///
     /// # Errors
     ///
     /// [`Error::Json`] when `input` or a metadata value cannot be serialized,
@@ -108,10 +118,40 @@ impl<I, O> Task<I, O> {
     /// requests or 3 MiB of encoded requests per call, whichever comes
     /// first), and hands back handles in the same order as `inputs`.
     ///
+    /// What is triggered is the workflow named after the task, exactly as in
+    /// [`run_no_wait`](Task::run_no_wait): right for a standalone task, and
+    /// not possible for a task declared inside a [`Workflow`], which is not
+    /// addressable on its own — use [`Workflow::run_many`] for those.
+    ///
     /// Every request is built and serialized *before* the first call goes
     /// out, so a bad input aborts the whole batch rather than starting some
     /// runs and then failing on a later one. An empty `inputs` makes no call
     /// at all.
+    ///
+    /// One [`RunOpts`] for the whole batch is a `map` over the inputs, since
+    /// the pairs are what this takes:
+    ///
+    /// ```no_run
+    /// # use hatchet_client::{Client, RunOpts, TaskBuilder};
+    /// # async fn example(client: &Client, inputs: Vec<u32>) -> hatchet_client::Result<()> {
+    /// # let task = TaskBuilder::<u32, u32>::new("double")
+    /// #     .handler(|_ctx, input: u32| async move { Ok(input * 2) });
+    /// let opts = RunOpts::default().metadata("batch", "nightly");
+    /// let handles = task
+    ///     .run_many(client, inputs.into_iter().map(|input| (input, opts.clone())))
+    ///     .await?;
+    /// # let _ = handles;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Retries
+    ///
+    /// A `BulkTriggerWorkflow` call the engine received but could not answer
+    /// in time is sent again under the SDK's retry policy, so a chunk of up to
+    /// 1000 runs can be started twice — the handles then name only the second
+    /// set. This is the same exposure as the official Go SDK; tasks that must
+    /// not happen twice need idempotent handlers.
     ///
     /// # Errors
     ///
@@ -196,6 +236,19 @@ impl Workflow {
     /// same way as [`Task::run_many`], and hands back handles in the same
     /// order as `inputs`.
     ///
+    /// This is also the way to start many runs of a task that is *declared
+    /// inside* a workflow: such a task is not addressable on its own, so it is
+    /// its workflow that is triggered, with the workflow's own input.
+    ///
+    /// One [`RunOpts`] for the whole batch is a `map` over the inputs —
+    /// `inputs.into_iter().map(|input| (input, opts.clone()))` — as shown on
+    /// [`Task::run_many`].
+    ///
+    /// # Retries
+    ///
+    /// The same as [`Task::run_many`]: a chunk the engine received but could
+    /// not answer in time is re-sent, so up to 1000 runs may be started twice.
+    ///
     /// # Errors
     ///
     /// The same as [`Task::run_many`].
@@ -232,6 +285,13 @@ impl Workflow {
 /// Holding one does not hold a subscription open: the stream is opened when
 /// [`result`](RunHandle::result) is awaited, and closed again once nothing is
 /// waiting for anything.
+///
+/// It does not keep its [`Client`] alive either. The subscription belongs to
+/// the client, so once the last `Client` clone is dropped every
+/// [`result`](RunHandle::result) call fails with [`Error::ResultStream`] and
+/// waiting again will not reconnect — keep a `Client` alive for as long as
+/// anything might wait on this handle. The run itself is unaffected and goes
+/// on in the engine.
 #[must_use = "a run handle waits for nothing until `result` is awaited"]
 pub struct RunHandle<O> {
     run_id: String,
@@ -283,6 +343,12 @@ impl<O: DeserializeOwned> RunHandle<O> {
     /// Awaiting it more than once waits again, and a run that has already
     /// finished is answered straight away.
     ///
+    /// **A handle does not keep its [`Client`] alive.** The subscription is
+    /// the client's, so once the last `Client` clone is dropped this fails
+    /// with [`Error::ResultStream`], and waiting again will not reconnect —
+    /// hold on to a `Client` for as long as you mean to wait. (The run is
+    /// unaffected: a later client can wait for the same id.)
+    ///
     /// ```no_run
     /// # use std::time::Duration;
     /// # use hatchet_client::{Client, RunOpts, TaskBuilder};
@@ -319,6 +385,10 @@ impl<O: DeserializeOwned> RunHandle<O> {
 /// Its tasks have their own output types, so the result is handed back
 /// untyped and each output is deserialized on the way out; see
 /// [`WorkflowResult`].
+///
+/// Like [`RunHandle`], it does not keep its [`Client`] alive: after the last
+/// `Client` clone is dropped, [`result`](WorkflowRunHandle::result) only ever
+/// fails with [`Error::ResultStream`].
 #[must_use = "a run handle waits for nothing until `result` is awaited"]
 #[derive(Clone)]
 pub struct WorkflowRunHandle {
@@ -342,7 +412,10 @@ impl WorkflowRunHandle {
 
     /// Waits for every task of the run to finish.
     ///
-    /// Waits without a time limit, exactly like [`RunHandle::result`].
+    /// Waits without a time limit, exactly like [`RunHandle::result`], and
+    /// like it needs a live [`Client`]: once the last `Client` clone is
+    /// dropped this only fails, with [`Error::ResultStream`], however long it
+    /// is waited on.
     ///
     /// # Errors
     ///

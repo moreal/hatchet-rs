@@ -375,6 +375,29 @@ impl MockEngine {
         self.state.fail_after(rpc, skip, status);
     }
 
+    /// Makes the next `BulkTriggerWorkflow` call answer with `missing` fewer
+    /// run ids than it was sent requests, as an engine that half-answered
+    /// would.
+    ///
+    /// One-shot: the call after that answers in full again. The ids that *are*
+    /// returned are ordinary fresh run ids, because in a real engine a
+    /// short answer still names runs that were started — which is what the SDK
+    /// has to hold on to rather than discard.
+    ///
+    /// `missing` larger than the chunk simply empties the answer.
+    ///
+    /// ```
+    /// # use hatchet_testkit::MockEngine;
+    /// # async fn example() {
+    /// let engine = MockEngine::start().await;
+    /// // The next bulk trigger of n requests comes back with n - 1 ids.
+    /// engine.short_change_next_bulk_trigger(1);
+    /// # }
+    /// ```
+    pub fn short_change_next_bulk_trigger(&self, missing: usize) {
+        self.state.short_change_next_bulk_trigger(missing);
+    }
+
     /// Sends `event` to every `SubscribeToWorkflowRuns` stream open right now.
     ///
     /// Nobody listening means nobody hears it: unlike
