@@ -1,8 +1,8 @@
 //! Rust SDK for [Hatchet](https://hatchet.run): run workers and trigger tasks.
 //!
 //! Pre-alpha: configuration, connection, task/workflow declaration, the
-//! worker that runs them, and the [`Context`] a handler gets. Triggering runs
-//! from the client side comes later.
+//! worker that runs them, the [`Context`] a handler gets, and triggering runs
+//! from the client side.
 //!
 //! Declare a task, register it on a worker, and let the engine hand it work.
 //! The handler's [`Context`] is how it talks back: logging, asking for more
@@ -54,8 +54,31 @@
 //! # }
 //! ```
 //!
-//! From the other side, a client can push events that trigger workflows
-//! registered with a matching `on_events`:
+//! From the other side, a client triggers runs of the same declaration and
+//! waits for what they produced — every wait on one client shares a single
+//! subscription, which is opened when something waits and closed when nothing
+//! does:
+//!
+//! ```no_run
+//! # use hatchet_client::{Client, RunOpts, TaskBuilder};
+//! # use serde::{Deserialize, Serialize};
+//! # #[derive(Deserialize, Serialize)]
+//! # struct Review { repo: String }
+//! # #[derive(Deserialize, Serialize)]
+//! # struct Verdict { approved: bool }
+//! # async fn triggering(client: &Client) -> hatchet_client::Result<()> {
+//! # let review = TaskBuilder::<Review, Verdict>::new("review")
+//! #     .handler(|_ctx, input: Review| async move { Ok(Verdict { approved: input.repo == "hatchet-rs" }) });
+//! let verdict = review
+//!     .run(client, &Review { repo: "hatchet-rs".to_string() }, RunOpts::default())
+//!     .await?;
+//! println!("approved: {}", verdict.approved);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! …or pushes events that trigger every workflow registered with a matching
+//! `on_events`:
 //!
 //! ```no_run
 //! # use hatchet_client::{Client, PushOpts};
@@ -77,6 +100,7 @@ mod declare;
 mod error;
 mod events;
 mod retry;
+mod runs;
 mod task_error;
 mod transport;
 mod trigger;
@@ -90,7 +114,7 @@ pub use declare::{
     Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit, Register,
     Task, TaskBuilder, Workflow,
 };
-pub use error::{Error, Result};
+pub use error::{Error, Result, TaskFailure};
 pub use events::{EventInput, EventsClient, PushOpts, PushedEvent};
 /// Re-exported so users can name the generated gRPC types that appear in
 /// [`Error`].
@@ -98,6 +122,7 @@ pub use hatchet_proto;
 /// Re-exported so users can name tonic's types (e.g. `tonic::Status`,
 /// `tonic::Code`) that appear in [`Error`].
 pub use hatchet_proto::tonic;
+pub use runs::{RunHandle, WorkflowResult, WorkflowRunHandle};
 pub use task_error::TaskError;
 pub use trigger::RunOpts;
 pub use version::MIN_ENGINE_VERSION;

@@ -71,6 +71,52 @@ pub enum Error {
     /// run's input, or a metadata map.
     #[error("could not serialize to JSON: {0}")]
     Json(String),
+
+    /// A run that was waited for finished with at least one failed task.
+    #[error("workflow run {run_id} failed: {}", failures(.errors))]
+    RunFailed {
+        /// The run that failed.
+        run_id: String,
+        /// Every task of that run that reported an error.
+        errors: Vec<TaskFailure>,
+    },
+
+    /// A finished run's output is not there, or does not deserialize into the
+    /// type it was asked for. Deserializing is *reading* rather than sending,
+    /// which is why this is not [`Error::Json`].
+    #[error("the output of workflow run {run_id} could not be read: {reason}")]
+    RunOutput {
+        /// The run whose output was asked for.
+        run_id: String,
+        /// Why the output could not be handed back.
+        reason: String,
+    },
+
+    /// The stream a run's result would have arrived on was given up on: the
+    /// engine ended it in a way reconnecting cannot fix, or kept ending it.
+    /// The run itself is unaffected — it is still running, and waiting for it
+    /// again opens a new subscription.
+    #[error("the run result stream failed: {0}")]
+    ResultStream(Box<tonic::Status>),
+}
+
+/// One task's failure within a run, as the engine reported it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskFailure {
+    /// The task that failed, as declared.
+    pub task_name: String,
+    /// What the engine said went wrong.
+    pub message: String,
+}
+
+/// Joins the failed tasks of a run into one line: `task: why`, separated by
+/// `"; "`.
+fn failures(errors: &[TaskFailure]) -> String {
+    errors
+        .iter()
+        .map(|failure| format!("{}: {}", failure.task_name, failure.message))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Joins an error's message with the messages of its whole `source()` chain,
@@ -127,6 +173,27 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "could not serialize to JSON: key must be a string"
+        );
+    }
+
+    #[test]
+    fn a_failed_run_names_every_task_that_failed_and_why() {
+        let error = Error::RunFailed {
+            run_id: "run-1".to_string(),
+            errors: vec![
+                TaskFailure {
+                    task_name: "fetch".to_string(),
+                    message: "boom".to_string(),
+                },
+                TaskFailure {
+                    task_name: "report".to_string(),
+                    message: "no input".to_string(),
+                },
+            ],
+        };
+        assert_eq!(
+            error.to_string(),
+            "workflow run run-1 failed: fetch: boom; report: no input"
         );
     }
 

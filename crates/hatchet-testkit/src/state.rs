@@ -31,7 +31,8 @@ const LISTEN_BUFFER: usize = 1;
 ///
 /// [`MockEngine::send_run_event`](crate::MockEngine::send_run_event) is not
 /// async, so it cannot wait for room; a test that sends more than this to a
-/// subscriber it never reads loses the rest.
+/// subscriber it never reads loses the rest. The channel holds one slot more,
+/// reserved for the status a disconnect ends the subscription with.
 const RUN_EVENT_BUFFER: usize = 32;
 
 /// A disconnect generation and the status to end the current listeners with.
@@ -56,8 +57,19 @@ pub(crate) struct State {
     /// The `SubscribeToWorkflowRuns` streams open right now, by subscription
     /// number, so a departing subscriber removes its own entry and never one
     /// that opened after it.
-    run_subscribers: Mutex<HashMap<u64, mpsc::Sender<Result<WorkflowRunEvent, Status>>>>,
+    run_subscribers: Mutex<HashMap<u64, RunSubscriber>>,
     run_subscriptions: AtomicU64,
+}
+
+/// One open `SubscribeToWorkflowRuns` subscription.
+struct RunSubscriber {
+    events: mpsc::Sender<Result<WorkflowRunEvent, Status>>,
+    /// A slot reserved while the channel was still empty, so ending this
+    /// subscription with a status never has to wait for room. A client can be
+    /// subscribed without reading, and then nothing frees a slot: the status
+    /// would be dropped — leaving the client with a clean end of stream — for
+    /// exactly the subscribers a test is most likely to script a failure for.
+    ending: Option<mpsc::OwnedPermit<Result<WorkflowRunEvent, Status>>>,
 }
 
 impl State {
@@ -300,11 +312,22 @@ impl State {
         self: &Arc<Self>,
         requests: Streaming<SubscribeToWorkflowRunsRequest>,
     ) -> RunEventStream {
-        let (tx, rx) = mpsc::channel(RUN_EVENT_BUFFER);
-        let id = self.run_subscriptions.fetch_add(1, Ordering::SeqCst);
-        lock(&self.run_subscribers).insert(id, tx);
-        self.changed.notify_waiters();
         tokio::spawn(Arc::clone(self).record_run_requests(requests));
+        self.open_run_subscriber()
+    }
+
+    /// [`State::open_run_subscription`] without the client's request stream,
+    /// which only the recording half needs — so the delivery half can be
+    /// tested without a socket.
+    pub(crate) fn open_run_subscriber(self: &Arc<Self>) -> RunEventStream {
+        // One slot more than the buffer: the extra one is reserved below for
+        // the status a disconnect ends this subscription with.
+        let (tx, rx) = mpsc::channel(RUN_EVENT_BUFFER + 1);
+        // Reserved while the channel is still empty, so it cannot fail.
+        let ending = tx.clone().try_reserve_owned().ok();
+        let id = self.run_subscriptions.fetch_add(1, Ordering::SeqCst);
+        lock(&self.run_subscribers).insert(id, RunSubscriber { events: tx, ending });
+        self.changed.notify_waiters();
         RunEventStream {
             _subscribed: RunSubscriberGuard {
                 state: Arc::clone(self),
@@ -330,7 +353,10 @@ impl State {
 
     /// Sends `event` to every subscriber open right now.
     pub(crate) fn send_run_event(&self, event: WorkflowRunEvent) {
-        let subscribers: Vec<_> = lock(&self.run_subscribers).values().cloned().collect();
+        let subscribers: Vec<_> = lock(&self.run_subscribers)
+            .values()
+            .map(|subscriber| subscriber.events.clone())
+            .collect();
         for subscriber in subscribers {
             // Never waits: a subscriber that is not reading loses the event
             // rather than blocking the test that sent it.
@@ -339,12 +365,20 @@ impl State {
         self.changed.notify_waiters();
     }
 
-    /// Ends every subscription open right now with end-of-stream.
-    pub(crate) fn disconnect_run_subscribers(&self) {
-        // Taken out of the lock before the senders are dropped, so nothing
+    /// Ends every subscription open right now, with `status` if given and with
+    /// end-of-stream otherwise.
+    pub(crate) fn disconnect_run_subscribers(&self, status: Option<Status>) {
+        // Taken out of the lock before anything is sent or dropped, so nothing
         // this wakes can run while the map is locked.
         let subscribers = std::mem::take(&mut *lock(&self.run_subscribers));
-        drop(subscribers);
+        for subscriber in subscribers.into_values() {
+            if let (Some(status), Some(ending)) = (status.clone(), subscriber.ending) {
+                // Into the slot reserved when the subscription opened, so the
+                // status arrives behind whatever is already buffered however
+                // full that buffer is — and never goes missing.
+                drop(ending.send(Err(status)));
+            }
+        }
         self.changed.notify_waiters();
     }
 
@@ -490,6 +524,44 @@ mod tests {
             .expect_err("a disconnect with a status is an error");
         assert_eq!(status.code(), Code::Unauthenticated);
         assert!(stream.recv().await.is_none(), "and then the stream ends");
+    }
+
+    /// A subscriber that has stopped reading fills its buffer, and
+    /// [`State::send_run_event`] then drops what does not fit. The status a
+    /// disconnect ends it with is not allowed to be one of those: a test that
+    /// scripts a fatal stream error would otherwise see a clean end of stream
+    /// instead, which the SDK treats quite differently.
+    #[tokio::test]
+    async fn a_full_run_subscriber_still_gets_the_status_it_is_disconnected_with() {
+        use tokio_stream::StreamExt;
+
+        let state = Arc::new(State::new("v0.107.0"));
+        let mut events = state.open_run_subscriber();
+        for n in 0..RUN_EVENT_BUFFER + 5 {
+            state.send_run_event(WorkflowRunEvent {
+                workflow_run_id: format!("run-{n}"),
+                ..Default::default()
+            });
+        }
+
+        state.disconnect_run_subscribers(Some(Status::unauthenticated("token revoked")));
+
+        let mut delivered = 0;
+        loop {
+            match events.next().await {
+                Some(Ok(_)) => delivered += 1,
+                Some(Err(status)) => {
+                    assert_eq!(status.code(), Code::Unauthenticated);
+                    break;
+                }
+                None => panic!("the stream ended without the disconnect status"),
+            }
+        }
+        assert_eq!(
+            delivered, RUN_EVENT_BUFFER,
+            "the buffer was full when the disconnect arrived"
+        );
+        assert!(events.next().await.is_none(), "and then the stream ends");
     }
 
     /// An action the feeding task took out of the queue but could not hand

@@ -367,7 +367,17 @@ impl MockEngine {
     /// Ends every `SubscribeToWorkflowRuns` stream open right now with
     /// end-of-stream.
     pub fn disconnect_run_subscribers(&self) {
-        self.state.disconnect_run_subscribers();
+        self.state.disconnect_run_subscribers(None);
+    }
+
+    /// Ends every `SubscribeToWorkflowRuns` stream open right now with
+    /// `status`.
+    ///
+    /// The status is delivered even to a subscriber that has stopped reading
+    /// and filled its buffer, so a test can script a fatal stream error
+    /// without also having to drain the events it sent earlier.
+    pub fn disconnect_run_subscribers_with(&self, status: Status) {
+        self.state.disconnect_run_subscribers(Some(status));
     }
 
     /// Every call the engine received, in arrival order.

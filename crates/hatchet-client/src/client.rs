@@ -1,16 +1,21 @@
 //! The entry point: one shared connection, handed to every generated client.
 
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use hatchet_proto::root::GetVersionRequest;
 use hatchet_proto::root::dispatcher_client::DispatcherClient;
 use hatchet_proto::root::events_service_client::EventsServiceClient;
 use hatchet_proto::root::workflow_service_client::WorkflowServiceClient;
+use hatchet_proto::root::{GetVersionRequest, WorkflowRunEvent};
 use hatchet_proto::v1::admin_service_client::AdminServiceClient;
+use tokio_stream::Stream;
+use tokio_util::sync::{CancellationToken, DropGuard};
+use tonic::Status;
 use tonic::codec::CompressionEncoding;
 
 use crate::events::EventsClient;
+use crate::runs::listener::{RequestStream, RunListener};
 use crate::transport::{self, GrpcService};
 use crate::worker::WorkerBuilder;
 use crate::{ClientBuilder, ClientConfig, Result, retry, version};
@@ -25,6 +30,14 @@ pub struct Client {
 struct Inner {
     config: ClientConfig,
     service: GrpcService,
+    /// Waits for run results on one shared subscription. It holds only a
+    /// clone of the gRPC service, never a `Client`: a listener that kept its
+    /// client alive would be a cycle no drop could break.
+    runs: RunListener,
+    /// Cancelled when the last clone of this client is dropped, which is what
+    /// ends the listener's task. A clone of the service handle cannot tell
+    /// the listener that: the channel it wraps stays perfectly usable.
+    _stop: DropGuard,
 }
 
 impl fmt::Debug for Client {
@@ -56,13 +69,29 @@ impl Client {
     /// TLS misconfiguration fails at construction rather than on the first
     /// call.
     ///
+    /// The shared listener that waits for run results is built here but not
+    /// started: a client that never waits for a run spawns no task and opens
+    /// no stream.
+    ///
+    /// Nothing here checks the engine's version — a client that only triggers
+    /// runs makes no call of its own. Call
+    /// [`check_engine_version`](Client::check_engine_version) if you want that
+    /// checked.
+    ///
     /// # Panics
     ///
     /// Panics if called outside a tokio runtime.
     pub fn new(config: ClientConfig) -> Result<Self> {
         let service = transport::connect(&config)?;
+        let stop = CancellationToken::new();
+        let runs = RunListener::new(subscribing(service.clone()), stop.clone());
         Ok(Self {
-            inner: Arc::new(Inner { config, service }),
+            inner: Arc::new(Inner {
+                config,
+                service,
+                runs,
+                _stop: stop.drop_guard(),
+            }),
         })
     }
 
@@ -92,9 +121,13 @@ impl Client {
     }
 
     pub(crate) fn dispatcher_grpc(&self) -> DispatcherClient<GrpcService> {
-        DispatcherClient::new(self.inner.service.clone())
-            .send_compressed(CompressionEncoding::Gzip)
-            .accept_compressed(CompressionEncoding::Gzip)
+        dispatcher_grpc(self.inner.service.clone())
+    }
+
+    /// The listener every wait for a run result goes through. One per client,
+    /// however many runs are waited for.
+    pub(crate) fn runs(&self) -> &RunListener {
+        &self.inner.runs
     }
 
     pub(crate) fn admin_grpc(&self) -> AdminServiceClient<GrpcService> {
@@ -141,6 +174,39 @@ impl Client {
     /// [`Workflow::new`](crate::Workflow::new).
     pub fn workflow(&self, name: impl Into<String>) -> crate::Workflow {
         crate::Workflow::new(name)
+    }
+}
+
+fn dispatcher_grpc(service: GrpcService) -> DispatcherClient<GrpcService> {
+    DispatcherClient::new(service)
+        .send_compressed(CompressionEncoding::Gzip)
+        .accept_compressed(CompressionEncoding::Gzip)
+}
+
+/// The run events one subscription is answered with.
+type RunEventStream =
+    Pin<Box<dyn Stream<Item = std::result::Result<WorkflowRunEvent, Status>> + Send>>;
+
+/// The listener's connect function: opens one `SubscribeToWorkflowRuns`
+/// stream, with `requests` as the ids it is asked about.
+///
+/// No `set_timeout` and no [`retry::unary`], for the same reasons as the
+/// worker's action stream: a deadline would cut off a run that is simply
+/// taking its time, and reconnecting is the listener's own job.
+fn subscribing(
+    service: GrpcService,
+) -> impl FnMut(
+    RequestStream,
+) -> Pin<Box<dyn Future<Output = std::result::Result<RunEventStream, Status>> + Send>> {
+    move |requests| {
+        let mut dispatcher = dispatcher_grpc(service.clone());
+        Box::pin(async move {
+            let events = dispatcher
+                .subscribe_to_workflow_runs(requests)
+                .await?
+                .into_inner();
+            Ok(Box::pin(events) as RunEventStream)
+        })
     }
 }
 

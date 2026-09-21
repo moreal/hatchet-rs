@@ -494,6 +494,58 @@ impl Context {
             .await
     }
 
+    /// Triggers a run of `task` as a child of this one and waits for its
+    /// output.
+    ///
+    /// The child is recorded against this task run exactly as with
+    /// [`spawn`](Context::spawn) — same tree, same deduplication on the
+    /// child's index or [`RunOpts::child_key`] — and this handler then waits
+    /// for it on the client's shared result subscription.
+    ///
+    /// # Slots
+    ///
+    /// **A parent that waits for a child holds its slot while it waits.** On a
+    /// worker whose slots are all taken, and where the child can only run on
+    /// *this* worker, that is a deadlock: the child cannot start until a slot
+    /// frees up, and no slot frees up until the child finishes. Give the slot
+    /// back before waiting:
+    ///
+    /// ```no_run
+    /// # use hatchet_client::{Context, RunOpts, TaskBuilder, TaskError};
+    /// # async fn example(ctx: Context) -> Result<u32, TaskError> {
+    /// # let child = TaskBuilder::<(), u32>::new("child")
+    /// #     .handler(|_ctx, _input| async { Ok(1) });
+    /// // This handler is about to do nothing but wait, so the slot is of
+    /// // more use to the child than to it.
+    /// ctx.release_slot().await?;
+    /// let counted = ctx.run(&child, &(), RunOpts::default()).await?;
+    /// # Ok(counted)
+    /// # }
+    /// ```
+    ///
+    /// There is no time limit on the wait, just as with
+    /// [`RunHandle::result`](crate::RunHandle::result).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`spawn`](Context::spawn), plus
+    /// [`Error::RunFailed`](crate::Error::RunFailed) when the child failed,
+    /// [`Error::RunOutput`](crate::Error::RunOutput) when its output is not an
+    /// `O`, and [`Error::ResultStream`](crate::Error::ResultStream) when the
+    /// subscription the result would have arrived on was given up on.
+    pub async fn run<I, O>(&self, task: &Task<I, O>, input: &I, opts: RunOpts) -> crate::Result<O>
+    where
+        I: serde::Serialize,
+        O: serde::de::DeserializeOwned,
+    {
+        // Triggered first and subscribed to second, as everywhere else: the
+        // engine answers a subscription for a run that has already finished
+        // straight away.
+        let run_id = self.trigger_child("run", task.name(), input, &opts).await?;
+        let event = self.engine("run")?.runs().wait(run_id).await?;
+        crate::runs::output_of(&event, task.name())
+    }
+
     /// Triggers the workflow declared as `name` as a child of this run, on
     /// behalf of the public `method` that asked for it.
     async fn trigger_child<I: serde::Serialize>(
