@@ -409,6 +409,36 @@ async fn a_workflow_result_exposes_each_task_output() {
     assert_eq!(requests[0].name, "dev_pipeline");
 }
 
+#[tokio::test]
+async fn a_workflow_result_exposes_the_on_success_task_output_like_any_other() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let build =
+        TaskBuilder::<Value, u32>::new("build").handler(|_ctx, _input| async move { Ok(7) });
+    let announce = TaskBuilder::<Value, String>::new("announce")
+        .handler(|_ctx, _input| async move { Ok("shipped".to_string()) });
+    let workflow = Workflow::new("pipeline").task(&build).on_success(&announce);
+
+    let (result, ()) = together(
+        workflow.run(&client, &json!({}), RunOpts::default()),
+        async {
+            let run_id = subscribed_run(&engine).await;
+            engine.send_run_event(finished(
+                &run_id,
+                vec![
+                    result("build", Some("7"), None),
+                    result("announce", Some(r#""shipped""#), None),
+                ],
+            ));
+        },
+    )
+    .await;
+
+    let result = result.unwrap();
+    assert_eq!(result.output(&build).unwrap(), 7);
+    assert_eq!(result.output(&announce).unwrap(), "shipped");
+}
+
 /// A `StartStepRun` action, as the engine hands one to a worker.
 fn start(run_id: &str, action_id: &str, input: Value) -> AssignedAction {
     AssignedAction {
