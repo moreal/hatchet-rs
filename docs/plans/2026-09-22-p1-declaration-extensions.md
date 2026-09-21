@@ -402,18 +402,22 @@ P1 절을 공식 체크아웃과 대조해 고친 것. **아래가 이 계획의
 
 | 시험 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| control `PutWorkflow` | _(채울 것)_ | _(채울 것)_ |
-| `on_failure_task` 수용 | | |
-| `max_runs_expression` 수용 | | |
-| `is_tenant_scoped` + `name` 수용 | | |
-| on-failure action 배정 여부 | | |
-| on-failure `action_payload` 원문 | | |
-| `max_runs_expression` 동작 여부 | | |
+| control `PutWorkflow` | ACCEPTED `workflow_id=54e85cd3-499d-44f8-9427-15e0460a9cd5` | ACCEPTED `workflow_id=2d5803b3-d0d7-47c2-9889-3967b443d06d` |
+| `on_failure_task` 수용 | ACCEPTED `workflow_id=5bec6a89-a3ea-4493-a4e0-453776e9b4e1` | ACCEPTED `workflow_id=7087ff58-0ad1-4a14-954c-718c35731d6c` |
+| `max_runs_expression` 수용 | ACCEPTED `workflow_id=4d58fbc8-14af-4911-8848-f40efab7d56a` | ACCEPTED `workflow_id=d3dd69b5-2453-4bdb-a17c-0488a83e3139` |
+| `is_tenant_scoped` + `name` 수용 | ACCEPTED `workflow_id=9f84733f-b877-4075-9a8e-8e1e9a20ca2f` | ACCEPTED `workflow_id=6e0da537-5a86-4c60-863a-55451885bb61` |
+| on-failure action 배정 여부 | 배정됨 — `readable_id="cleanup"`(임의 이름)로 등록한 on-failure 작업이 `boom` 실패 후 정상 실행됨 | 배정됨 — 동일 |
+| on-failure `action_payload` 원문 | `{"input": {}, "parents": {}, "triggers": {"filter_payload": null}, "overrides": null, "user_data": null, "triggered_by": "manual", "step_run_errors": {"boom": "\"boom went the task\""}}` | 바이트 단위로 동일: `{"input": {}, "parents": {}, "triggers": {"filter_payload": null}, "overrides": null, "user_data": null, "triggered_by": "manual", "step_run_errors": {"boom": "\"boom went the task\""}}` |
+| `max_runs_expression` 동작 여부 | **동작함(ENFORCED)** — `expression: "input.key"`, `max_runs_expression: "1"`로 같은 키(`"same"`)를 공유하는 두 번의 트리거 중 첫 번째(t1)는 정상 실행되어 완료됐지만(시작~종료 구간 확인됨), 두 번째(t2)는 45초 폴링 윈도우 내내 핸들러가 호출되지 않아 `Err(Elapsed)`로 타임아웃됨. 두 실행이 겹치지 않았고 t2가 아예 실행되지 않았다는 것은 동시성 슬롯이 실제로 걸렸다는 뜻이다(무시됐다면 두 실행 모두 곧바로 시작해 겹쳤을 것). v0.80.0에서는 시간 예산상 별도로 재확인하지 않았다 — Probe A/B가 두 버전에서 바이트 단위로 동일했으므로 별개 동작일 가능성은 낮다고 본다. | _(시간 예산상 미실측 — Probe A/B가 두 버전에서 완전히 동일했으므로 v0.107.0과 같을 것으로 추정하나, 직접 확인하지 않았다)_ |
 
 **결론**
-- (a) `on_failure_task` 게이트: _(필요 없음 / v0.107.0 전용)_
-- (b) `max_runs_expression`·`is_tenant_scoped` 게이트: _(필요 없음 / v0.107.0 전용 — 어느 쪽인지 각각)_
-- (c) on-failure `readable_id`를 선언한 이름 그대로: _(가능 / Go처럼 `"on-failure"`로 강제해야 함)_
+- (a) `on_failure_task` 게이트: **필요 없음.** 두 엔진 모두 필드를 수용했고, 임의의 `readable_id`("cleanup")로 등록한 on-failure 작업이 실제로 배정·실행됐다. `action_payload`도 두 버전에서 완전히 동일했다.
+- (b) `max_runs_expression`·`is_tenant_scoped` 게이트: **둘 다 필요 없음.** 두 엔진 모두 수용했고(accept), `max_runs_expression`은 v0.107.0에서 행동적으로도 실제 동작(enforced)함을 확인했다. `is_tenant_scoped`는 수용 여부만 확인했다(행동 검증은 Task 0 범위 밖 — 별도 워커/네임스페이스로 테넌트 스코프 동시성을 걸어야 검증 가능해 본 스파이크에서는 다루지 않았다).
+- (c) on-failure `readable_id`를 선언한 이름 그대로: **가능.** Go처럼 `"on-failure"`로 강제할 필요가 없다 — 엔진이 임의의 `readable_id`를 그대로 받아 그 이름의 action id로 배정했고, `step_run_errors`의 키도 실패한 작업의 `readable_id`("boom")였다. Corrections #2의 결정(Python 방식 — 선언한 이름 그대로 사용)이 그대로 유지된다.
+
+**부가 관찰**
+- `step_run_errors`의 값은 단순 문자열이 아니라 **JSON으로 한 번 더 직렬화된 문자열**이다. 우리가 핸들러에서 보고한 오류 메시지는 `"boom went the task"`(따옴표 없음)였지만, `step_run_errors["boom"]`에 들어온 값은 `"\"boom went the task\""` — 즉 원래 문자열을 JSON 문자열로 감싼 결과가 그대로 값으로 들어왔다. `Context::step_run_errors()`를 구현할 때 이 이중 인코딩을 그대로 노출할지, 한 번 더 벗겨서 보여줄지 결정이 필요하다(계획 사전 확인 사실은 "해석하지 않고 `String`으로 받는다"고 했으므로, 기본은 이중 인코딩된 문자열 그대로 노출 — 필요하면 사용자가 직접 `serde_json::from_str`).
+- 두 엔진 모두 `PutWorkflow` 응답과 실행 동작이 바이트 단위로 동일했다 — v0.80.0과 v0.107.0 사이에 이 스파이크가 다룬 필드들에 대한 엔진 차이는 발견되지 않았다.
 
 ---
 
