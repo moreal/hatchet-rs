@@ -1,0 +1,18 @@
+[package]
+name = "hatchet-integration-tests"
+description = "End-to-end tests that run hatchet-client against a real Hatchet engine in Docker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dev-dependencies]
+hatchet-client = { path = "../hatchet-client" }
+libc.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+testcontainers.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
