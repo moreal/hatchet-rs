@@ -69,6 +69,9 @@ pub struct Workflow {
     name: String,
     options: WorkflowOptions,
     tasks: Vec<TaskDef>,
+    /// The task to run when the workflow fails. At most one; a second
+    /// declaration is reported by `validate`, not by a panic.
+    on_failure: Vec<TaskDef>,
     /// Tasks that carried standalone-only options; reported at registration.
     tasks_with_standalone_options: Vec<String>,
 }
@@ -105,6 +108,7 @@ impl Workflow {
             name: name.into(),
             options: WorkflowOptions::default(),
             tasks: Vec::new(),
+            on_failure: Vec::new(),
             tasks_with_standalone_options: Vec::new(),
         }
     }
@@ -178,6 +182,26 @@ impl Workflow {
         self.tasks.push(task.def.clone());
         self
     }
+
+    /// Runs `task` once if the workflow fails, whatever failed in it.
+    ///
+    /// The task receives the *workflow's* input, and its output is
+    /// discarded. It reads what went wrong with
+    /// [`Context::step_run_errors`](crate::Context::step_run_errors). It is
+    /// not one of the workflow's tasks — it has no parents, nothing depends
+    /// on it, and it never runs when the workflow succeeds.
+    ///
+    /// Declaring it twice, giving it a parent, passing a task that is
+    /// already one of the workflow's tasks, or setting standalone-only
+    /// options on it are all [`Error::InvalidDeclaration`] at registration.
+    pub fn on_failure<I, O>(mut self, task: &Task<I, O>) -> Self {
+        if !task.standalone.is_empty() {
+            self.tasks_with_standalone_options
+                .push(task.def.name.clone());
+        }
+        self.on_failure.push(task.def.clone());
+        self
+    }
 }
 
 impl sealed::Sealed for Workflow {}
@@ -188,6 +212,7 @@ impl Register for Workflow {
             name: self.name.clone(),
             options: self.options.clone(),
             tasks: self.tasks.clone(),
+            on_failure: self.on_failure.clone(),
             tasks_with_standalone_options: self.tasks_with_standalone_options.clone(),
             is_standalone: false,
         }
@@ -202,6 +227,7 @@ impl<I, O> Register for Task<I, O> {
             name: self.def.name.clone(),
             options: self.standalone.clone(),
             tasks: vec![self.def.clone()],
+            on_failure: Vec::new(),
             tasks_with_standalone_options: Vec::new(),
             is_standalone: true,
         }
@@ -214,6 +240,7 @@ pub struct WorkflowDef {
     name: String,
     options: WorkflowOptions,
     tasks: Vec<TaskDef>,
+    on_failure: Vec<TaskDef>,
     tasks_with_standalone_options: Vec<String>,
     /// Whether this declaration came from a standalone [`Task`] rather than
     /// a [`Workflow`]; standalone tasks may not have parents.
@@ -234,6 +261,7 @@ impl WorkflowDef {
         Ok(self
             .tasks
             .iter()
+            .chain(self.on_failure.iter())
             .map(|task| (action_id(&workflow, &task.name), task.handler.clone()))
             .collect())
     }
@@ -265,6 +293,10 @@ impl WorkflowDef {
                 .iter()
                 .map(Concurrency::to_proto)
                 .collect(),
+            on_failure_task: self
+                .on_failure
+                .first()
+                .map(|task| task_opts(&workflow, task)),
             name: workflow,
             ..Default::default()
         })
@@ -304,6 +336,42 @@ impl WorkflowDef {
                     "workflow `{name}` has more than one task named `{}` (names are compared case-insensitively)",
                     task.name
                 )));
+            }
+        }
+
+        if self.on_failure.len() > 1 {
+            return Err(Error::InvalidDeclaration(format!(
+                "workflow `{name}` declares on_failure more than once; there can be only one"
+            )));
+        }
+        for hook in &self.on_failure {
+            if let Some(reason) = invalid_name_reason(&hook.name) {
+                return Err(Error::InvalidDeclaration(format!(
+                    "the on-failure task `{}` of workflow `{name}` has an invalid name: {reason}",
+                    hook.name
+                )));
+            }
+            if !hook.parents.is_empty() {
+                return Err(Error::InvalidDeclaration(format!(
+                    "the on-failure task `{}` of workflow `{name}` has parents; it runs on its \
+                     own when the workflow fails, so it cannot depend on a task",
+                    hook.name
+                )));
+            }
+            if seen.contains(&hook.name.to_lowercase()) {
+                return Err(Error::InvalidDeclaration(format!(
+                    "task `{}` of workflow `{name}` is both one of its tasks and its on-failure \
+                     task (names are compared case-insensitively)",
+                    hook.name
+                )));
+            }
+            for concurrency in &hook.options.concurrency {
+                concurrency.validate().map_err(|reason| {
+                    Error::InvalidDeclaration(format!(
+                        "the on-failure task `{}` of workflow `{name}`: {reason}",
+                        hook.name
+                    ))
+                })?;
             }
         }
 
@@ -960,6 +1028,104 @@ mod tests {
             request.concurrency_arr.is_empty(),
             "task-level concurrency must not leak into the workflow-level field"
         );
+    }
+
+    #[test]
+    fn an_on_failure_task_maps_to_its_own_field_and_not_to_tasks() {
+        let build = task("build");
+        let cleanup = task("cleanup");
+        let definition = Workflow::new("pipeline")
+            .task(&build)
+            .on_failure(&cleanup)
+            .definition();
+
+        let request = definition.to_request("dev_").unwrap();
+        assert_eq!(
+            task_names(&definition.tasks),
+            ["build"],
+            "the on-failure task is not one of the workflow's tasks"
+        );
+        assert_eq!(request.tasks.len(), 1);
+        assert_eq!(request.tasks[0].readable_id, "build");
+        let on_failure = request
+            .on_failure_task
+            .expect("the on-failure task is sent in its own field");
+        assert_eq!(
+            on_failure,
+            v1::CreateTaskOpts {
+                readable_id: "cleanup".to_string(),
+                action: "dev_pipeline:cleanup".to_string(),
+                inputs: "{}".to_string(),
+                slot_requests: default_slots(),
+                ..Default::default()
+            }
+        );
+
+        let ids: Vec<String> = definition
+            .actions("dev_")
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["dev_pipeline:build", "dev_pipeline:cleanup"],
+            "the worker must register the on-failure action too"
+        );
+    }
+
+    #[test]
+    fn the_same_task_in_task_and_on_failure_is_an_error_not_a_panic() {
+        let build = task("build");
+        let err = Workflow::new("pipeline")
+            .task(&build)
+            .on_failure(&build)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("build"), "{err}");
+    }
+
+    #[test]
+    fn declaring_two_on_failure_tasks_is_an_error() {
+        let err = Workflow::new("pipeline")
+            .task(&task("build"))
+            .on_failure(&task("a"))
+            .on_failure(&task("b"))
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("on_failure"), "{err}");
+    }
+
+    #[test]
+    fn an_on_failure_task_with_a_parent_is_an_error() {
+        let build = task("build");
+        let err = Workflow::new("pipeline")
+            .task(&build)
+            .on_failure(&task("cleanup").parent(&build))
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("cleanup"), "{err}");
+    }
+
+    #[test]
+    fn standalone_only_options_on_an_on_failure_task_are_an_error() {
+        let triggered = TaskBuilder::<serde_json::Value, serde_json::Value>::new("cleanup")
+            .on_events(["push"])
+            .handler(|_ctx, input| async move { Ok(input) });
+        let err = Workflow::new("pipeline")
+            .task(&task("build"))
+            .on_failure(&triggered)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("cleanup"), "{err}");
     }
 
     #[test]

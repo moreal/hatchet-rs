@@ -8,6 +8,7 @@ use hatchet_client::hatchet_proto::root::{
     ActionType, AssignedAction, HeartbeatRequest, StepActionEvent, StepActionEventType,
     WorkerListenRequest, WorkerRegisterRequest, WorkerUnsubscribeRequest,
 };
+use hatchet_client::hatchet_proto::v1::CreateWorkflowVersionRequest;
 use hatchet_client::tonic::{Code, Status};
 use hatchet_client::{Client, Error, Task, TaskBuilder, TaskError, TlsStrategy, Worker};
 use hatchet_testkit::MockEngine;
@@ -252,6 +253,49 @@ async fn declaration_mistakes_fail_before_any_rpc() {
     assert!(
         engine.calls().is_empty(),
         "validation happens before the first RPC"
+    );
+}
+
+/// The on-failure task's action has to be in `Register.actions`, or the
+/// engine has nowhere to send it — the Go SDK registers it separately for
+/// the same reason (`sdks/go/client.go:332-341`). And the on-failure task
+/// must not show up in the `PutWorkflow` request's `tasks`.
+#[tokio::test]
+async fn a_workflow_registers_its_on_failure_action_but_not_as_a_task() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let build = echo("build");
+    let cleanup = echo("cleanup");
+
+    let _worker = client
+        .worker("agent")
+        .register(
+            &hatchet_client::Workflow::new("pipeline")
+                .task(&build)
+                .on_failure(&cleanup),
+        )
+        .build()
+        .await
+        .expect("the mock engine registers the worker");
+
+    let register = &engine.requests::<WorkerRegisterRequest>()[0];
+    let mut actions = register.actions.clone();
+    actions.sort();
+    assert_eq!(actions, ["dev_pipeline:build", "dev_pipeline:cleanup"]);
+
+    let put = &engine.requests::<CreateWorkflowVersionRequest>()[0];
+    assert_eq!(
+        put.tasks
+            .iter()
+            .map(|task| task.readable_id.as_str())
+            .collect::<Vec<_>>(),
+        ["build"]
+    );
+    assert_eq!(
+        put.on_failure_task
+            .as_ref()
+            .map(|task| task.action.as_str()),
+        Some("dev_pipeline:cleanup")
     );
 }
 

@@ -2,7 +2,7 @@
 
 mod wire;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -122,6 +122,32 @@ pub(crate) struct ActionPayload {
     pub(crate) input: Value,
     /// Outputs of the parent tasks, by task name.
     pub(crate) parents: HashMap<String, Value>,
+    /// Errors of the tasks that already failed in this run, by task name.
+    /// Only an on-failure task's payload carries these; the values are
+    /// whatever the SDK that ran the failing task reported, decoded once
+    /// here (see [`decode_step_run_errors`]).
+    #[serde(deserialize_with = "decode_step_run_errors")]
+    pub(crate) step_run_errors: BTreeMap<String, String>,
+}
+
+/// Decodes `step_run_errors` as the engine sends it. A real engine was
+/// observed sending each value JSON-string-encoded — e.g.
+/// `{"boom": "\"boom went the task\""}"` — because the worker that ran the
+/// failing task reports its failure message as a JSON string. A value that
+/// parses as a JSON string is decoded to that string; anything else (plain
+/// text, or JSON that is not a string) is kept verbatim.
+fn decode_step_run_errors<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: BTreeMap<String, String> = BTreeMap::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(task, value)| {
+            let decoded = serde_json::from_str::<String>(&value).unwrap_or(value);
+            (task, decoded)
+        })
+        .collect())
 }
 
 /// The worker slot one run occupies, shared between the run itself and every
@@ -235,6 +261,34 @@ impl Context {
             task: task_name.to_string(),
             reason: error.to_string(),
         })
+    }
+
+    /// The errors of the tasks that failed before this one, by task name.
+    ///
+    /// Only a task declared with [`Workflow::on_failure`] receives these; for
+    /// any other task the map is empty. The values are the failure messages
+    /// as the SDK that ran the failing task reported them, decoded once when
+    /// this SDK parses the payload: a value that a real engine sent
+    /// JSON-string-encoded (observed as e.g. `"\"boom went the task\""`,
+    /// because the worker reports a failure message as a JSON string) is
+    /// decoded to the plain string; anything else is kept verbatim.
+    ///
+    /// ```
+    /// # use hatchet_client::{Context, TaskBuilder, TaskError};
+    /// let cleanup = TaskBuilder::<(), String>::new("cleanup").handler(
+    ///     |ctx: Context, _input: ()| async move {
+    ///         let summary: Vec<String> = ctx
+    ///             .step_run_errors()
+    ///             .iter()
+    ///             .map(|(task, error)| format!("{task}: {error}"))
+    ///             .collect();
+    ///         Ok(summary.join("; "))
+    ///     },
+    /// );
+    /// # let _ = cleanup;
+    /// ```
+    pub fn step_run_errors(&self) -> &BTreeMap<String, String> {
+        &self.inner.payload.step_run_errors
     }
 
     /// Additional metadata attached to the workflow run, as a JSON object.
@@ -824,6 +878,64 @@ mod tests {
         let ctx = context_for("", CancellationToken::new()).unwrap();
         assert_eq!(ctx.input(), &serde_json::Value::Null);
         assert!(ctx.parents().is_empty());
+    }
+
+    #[test]
+    fn step_run_errors_are_read_from_the_payload() {
+        let payload = json!({
+            "input": {},
+            "step_run_errors": {"fetch": "boom", "build": "nope"}
+        })
+        .to_string();
+        let ctx = context_for(&payload, CancellationToken::new()).unwrap();
+        let errors = ctx.step_run_errors();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors.get("fetch").map(String::as_str), Some("boom"));
+        assert_eq!(errors.get("build").map(String::as_str), Some("nope"));
+    }
+
+    #[test]
+    fn a_payload_without_step_run_errors_reports_none() {
+        let ctx = context_for(r#"{"input":{}}"#, CancellationToken::new()).unwrap();
+        assert!(ctx.step_run_errors().is_empty());
+        let ctx = context_for("", CancellationToken::new()).unwrap();
+        assert!(ctx.step_run_errors().is_empty());
+    }
+
+    /// A real engine sends a failing task's error message JSON-string-encoded
+    /// (`crates/hatchet-client` spike: `{"boom": "\"boom went the task\""}"`)
+    /// because the worker that ran it reports the message as a JSON string.
+    /// `step_run_errors` decodes that once, here.
+    #[test]
+    fn a_json_string_encoded_step_run_error_is_decoded() {
+        let payload = json!({
+            "input": {},
+            "step_run_errors": {"boom": "\"boom went the task\""}
+        })
+        .to_string();
+        let ctx = context_for(&payload, CancellationToken::new()).unwrap();
+        assert_eq!(
+            ctx.step_run_errors().get("boom").map(String::as_str),
+            Some("boom went the task")
+        );
+    }
+
+    #[test]
+    fn a_step_run_error_that_is_not_a_json_string_is_kept_verbatim() {
+        let payload = json!({
+            "input": {},
+            "step_run_errors": {"plain": "boom", "structured": "{\"a\":1}"}
+        })
+        .to_string();
+        let ctx = context_for(&payload, CancellationToken::new()).unwrap();
+        assert_eq!(
+            ctx.step_run_errors().get("plain").map(String::as_str),
+            Some("boom")
+        );
+        assert_eq!(
+            ctx.step_run_errors().get("structured").map(String::as_str),
+            Some(r#"{"a":1}"#)
+        );
     }
 
     #[test]
