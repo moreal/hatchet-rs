@@ -219,7 +219,10 @@ impl<I, O> TaskBuilder<I, O> {
     /// A skipped task produces no output, and the engine skips everything
     /// downstream of it too, including the
     /// [`on_success`](crate::Workflow::on_success) task; the run itself
-    /// still succeeds.
+    /// still succeeds. A downstream handler tells a skipped parent apart
+    /// from one that ran with [`Context::was_skipped`](crate::Context::was_skipped);
+    /// a caller waiting on the run does the same with
+    /// [`WorkflowResult::was_skipped`](crate::WorkflowResult::was_skipped).
     ///
     /// A sleep or event condition here is weighed only while the task waits
     /// to be queued, so it must be paired with a

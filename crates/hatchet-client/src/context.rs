@@ -255,7 +255,10 @@ impl Context {
     ///
     /// [`Error::ParentOutput`], on the same terms as
     /// [`Context::parent_output`]: no output is recorded under `task_name`,
-    /// or it does not deserialize into `T`.
+    /// or it does not deserialize into `T`. A skipped parent (see
+    /// [`Context::was_skipped`]) is reported the same way, with a reason that
+    /// says so — check `was_skipped` first if that distinction matters to the
+    /// caller.
     pub fn parent_output_by_name<T>(&self, task_name: &str) -> crate::Result<T>
     where
         T: DeserializeOwned,
@@ -269,6 +272,14 @@ impl Context {
                          parent and has run"
                     .to_string(),
             })?;
+        if is_skipped(output) {
+            return Err(Error::ParentOutput {
+                task: task_name.to_string(),
+                reason: "the task was skipped, so it produced no output; check \
+                         `Context::was_skipped` before reading it"
+                    .to_string(),
+            });
+        }
         serde_json::from_value(output.clone()).map_err(|error| Error::ParentOutput {
             task: task_name.to_string(),
             reason: error.to_string(),
@@ -301,6 +312,47 @@ impl Context {
     /// ```
     pub fn step_run_errors(&self) -> &BTreeMap<String, String> {
         &self.inner.payload.step_run_errors
+    }
+
+    /// Whether `parent` was skipped by its own
+    /// [`skip_if`](crate::TaskBuilder::skip_if) conditions.
+    ///
+    /// A skipped parent does not fail the workflow and does not hold its
+    /// children back — they run, and see this. Reading its output with
+    /// [`parent_output`](Context::parent_output) is an [`Error::ParentOutput`]
+    /// that says it was skipped.
+    ///
+    /// A parent is read as skipped when its recorded value is the JSON object
+    /// `{"skipped": true}` — the marker the official Go
+    /// (`pkg/worker/context.go:395-406`) and Python (`context/context.py:298-304`)
+    /// SDKs also key on. A parent whose real output happens to be exactly
+    /// that object is, by construction, indistinguishable from a skip.
+    ///
+    /// ```
+    /// # use hatchet_client::{Context, TaskBuilder, TaskError};
+    /// # fn example(optional: hatchet_client::Task<(), u32>) {
+    /// let report = TaskBuilder::<(), u32>::new("report").handler(move |ctx: Context, _: ()| {
+    ///     let optional = optional.clone();
+    ///     async move {
+    ///         let extra = if ctx.was_skipped(&optional) {
+    ///             0
+    ///         } else {
+    ///             ctx.parent_output(&optional)?
+    ///         };
+    ///         Ok(extra)
+    ///     }
+    /// });
+    /// # let _ = report;
+    /// # }
+    /// ```
+    pub fn was_skipped<PI, O>(&self, parent: &Task<PI, O>) -> bool {
+        self.was_skipped_by_name(parent.name())
+    }
+
+    /// Like [`Context::was_skipped`], but by name — for a parent declared in
+    /// another crate, where no handle is available to borrow.
+    pub fn was_skipped_by_name(&self, task_name: &str) -> bool {
+        self.parents().get(task_name).is_some_and(is_skipped)
     }
 
     /// Additional metadata attached to the workflow run, as a JSON object.
@@ -836,6 +888,15 @@ impl Context {
     }
 }
 
+/// Whether a parent's recorded value is the engine's "this task was skipped"
+/// marker rather than an output: a JSON object with `"skipped": true`. This
+/// is how the official Go (`pkg/worker/context.go:395-406`) and Python
+/// (`context/context.py:298-304`) SDKs read it. A task whose own output is
+/// `{"skipped": true}` is indistinguishable from a skipped one.
+fn is_skipped(value: &Value) -> bool {
+    value.get("skipped") == Some(&Value::Bool(true))
+}
+
 /// An empty payload means an empty object: the engine sends `""` rather than
 /// `"{}"` for actions that carry nothing.
 fn parse_payload(raw: &str) -> Result<ActionPayload, String> {
@@ -1099,6 +1160,74 @@ mod tests {
         let ctx = context_with(full_action(&payload, None));
         let output: FetchOutput = ctx.parent_output_by_name("fetch").unwrap();
         assert_eq!(output, FetchOutput { n: 5 });
+    }
+
+    #[test]
+    fn a_skipped_parent_is_reported_as_skipped() {
+        let payload = json!({
+            "input": {},
+            "parents": {
+                "maybe": {"skipped": true},
+                "fetch": {"count": 3},
+            },
+        })
+        .to_string();
+        let ctx = context_for(&payload, CancellationToken::new()).unwrap();
+        assert!(ctx.was_skipped_by_name("maybe"));
+        assert!(!ctx.was_skipped_by_name("fetch"));
+        assert!(
+            !ctx.was_skipped_by_name("never-heard-of-it"),
+            "a task that is not a parent at all was not skipped either"
+        );
+    }
+
+    #[test]
+    fn was_skipped_matches_by_task_handle() {
+        let maybe: Task<(), ()> =
+            crate::TaskBuilder::new("maybe").handler(|_ctx, _input: ()| async { Ok(()) });
+        let payload = json!({"input": {}, "parents": {"maybe": {"skipped": true}}}).to_string();
+        let ctx = context_for(&payload, CancellationToken::new()).unwrap();
+        assert!(ctx.was_skipped(&maybe));
+    }
+
+    /// The trap this API exists to close: `{"skipped": true}` would
+    /// otherwise be handed to the caller's `DeserializeOwned` and come back
+    /// as a serde message about a missing field.
+    #[test]
+    fn reading_a_skipped_parents_output_says_it_was_skipped() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Count {
+            #[allow(dead_code)]
+            count: u32,
+        }
+
+        let payload = json!({"input": {}, "parents": {"maybe": {"skipped": true}}}).to_string();
+        let ctx = context_for(&payload, CancellationToken::new()).unwrap();
+        let error = ctx.parent_output_by_name::<Count>("maybe").unwrap_err();
+        let Error::ParentOutput { task, reason } = &error else {
+            panic!("expected ParentOutput: {error:?}");
+        };
+        assert_eq!(task, "maybe");
+        assert!(reason.contains("skipped"), "{reason}");
+        assert!(
+            !reason.contains("missing field"),
+            "the serde message must not be what the caller sees: {reason}"
+        );
+    }
+
+    /// A parent whose real output happens to look like a skip marker is
+    /// indistinguishable, and `()` output is not a skip.
+    #[test]
+    fn only_a_skipped_true_marker_counts_as_skipped() {
+        let payload = json!({
+            "input": {},
+            "parents": {"a": {"skipped": false}, "b": {"skipped": "yes"}, "c": null},
+        })
+        .to_string();
+        let ctx = context_for(&payload, CancellationToken::new()).unwrap();
+        assert!(!ctx.was_skipped_by_name("a"));
+        assert!(!ctx.was_skipped_by_name("b"));
+        assert!(!ctx.was_skipped_by_name("c"));
     }
 
     /// A placeholder context has nothing to call: every RPC says so, by name,

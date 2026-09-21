@@ -476,6 +476,23 @@ impl WorkflowResult {
         })?;
         decode(&self.run_id, result)
     }
+
+    /// Whether `task` was skipped by its
+    /// [`skip_if`](crate::TaskBuilder::skip_if) conditions rather than run.
+    ///
+    /// A skipped task does not fail the run; it simply produced nothing, so
+    /// [`output`](WorkflowResult::output) for it is an [`Error::RunOutput`]
+    /// that says it was skipped.
+    pub fn was_skipped<PI, O>(&self, task: &Task<PI, O>) -> bool {
+        self.was_skipped_by_name(task.name())
+    }
+
+    /// Like [`WorkflowResult::was_skipped`], but by name — matched the same
+    /// way [`output_by_name`](WorkflowResult::output_by_name) matches: as
+    /// declared first, then without regard to case.
+    pub fn was_skipped_by_name(&self, name: &str) -> bool {
+        named(&self.results, name).is_some_and(was_skipped)
+    }
 }
 
 /// The result `name` produced, matched as declared and then without regard to
@@ -555,8 +572,29 @@ pub(crate) fn output_of<O: DeserializeOwned>(
     decode(&event.workflow_run_id, result)
 }
 
+/// Whether one result records a task the engine skipped rather than ran: its
+/// output is the engine's `{"skipped": true}` marker, the same marker a
+/// child sees in its `parents` map (see `Context::was_skipped`).
+fn was_skipped(result: &StepRunResult) -> bool {
+    result.output.as_deref().is_some_and(|output| {
+        serde_json::from_str::<serde_json::Value>(output)
+            .ok()
+            .and_then(|value| value.get("skipped").cloned())
+            == Some(serde_json::Value::Bool(true))
+    })
+}
+
 /// Reads one task's output as a `T`.
 fn decode<T: DeserializeOwned>(run_id: &str, result: &StepRunResult) -> Result<T> {
+    if was_skipped(result) {
+        return Err(Error::RunOutput {
+            run_id: run_id.to_string(),
+            reason: format!(
+                "task {:?} was skipped, so it produced no output",
+                result.task_name
+            ),
+        });
+    }
     // An output the engine did not record at all is not the same as a task
     // that returned `null`, and only the first is a mistake worth reporting.
     let output = result.output.as_deref().ok_or_else(|| Error::RunOutput {
@@ -634,6 +672,31 @@ mod tests {
         let event = event(vec![result("agent-run", Some(r#"{"pr":null}"#), None)]);
         let out: Out = output_of(&event, "Agent-Run").unwrap();
         assert_eq!(out, Out { pr: None });
+    }
+
+    #[test]
+    fn a_skipped_task_is_reported_as_skipped_rather_than_as_a_missing_output() {
+        let event = event(vec![
+            result("fetch", Some(r#"{"pr":"ok"}"#), None),
+            result("maybe", Some(r#"{"skipped":true}"#), None),
+        ]);
+        let result = WorkflowResult {
+            run_id: event.workflow_run_id.clone(),
+            results: event.results.clone(),
+        };
+
+        assert!(result.was_skipped_by_name("maybe"));
+        assert!(!result.was_skipped_by_name("fetch"));
+        assert!(!result.was_skipped_by_name("never-ran"));
+
+        let error = result.output_by_name::<Out>("maybe").unwrap_err();
+        let Error::RunOutput { reason, .. } = &error else {
+            panic!("expected RunOutput: {error:?}");
+        };
+        assert!(reason.contains("skipped"), "{reason}");
+
+        // A skipped task is not a failed one.
+        assert!(succeeded(&event).is_ok());
     }
 
     #[test]
