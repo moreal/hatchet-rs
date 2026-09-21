@@ -23,6 +23,9 @@
 - `hatchet-client`의 `hatchet-testkit` dev-의존성은 **version 없는 path 의존성으로 유지**한다(cargo는 그런 dev-dep만 게시 때 제거한다; `version`을 붙이면 게시가 막힌다). 게시되는 `.crate`에 `tests/`가 들어가면 testkit 없이 컴파일되지 않으므로 `exclude = ["tests/**"]`를 검토한다.
 - `examples/` 위치 결정 (`crates/hatchet-client/examples/` 또는 워크스페이스 멤버).
 
+- README의 "Go SDK와의 차이"에: `run_many`는 실패한 묶음에서 멈추고 이미 시작된 ID를 `Error::PartialBulkTrigger`로 돌려준다(Go는 남은 묶음도 모두 보내고 오류를 합친다 — 대신 ID와 입력의 위치 대응이 깨진다).
+- `AGENTS.md` 또는 `hatchet-testkit` 크레이트 문서에 테스트 규칙을 남긴다: `start_paused` + `MockEngine`(실제 소켓) 테스트는 `hatchet_testkit::pin_paused_clock()`을 잡고, 소켓 없는 순수 타이머 테스트는 잡지 않는다.
+
 ## MVP 이후
 - 단독 작업에 워크플로 수준 동시성(`concurrency_arr`)을 지정하는 방법(Go의 `WithWorkflowConcurrency`에 해당). 지금은 `Task::concurrency`가 항상 작업 수준이다.
 - `/v1.V1Dispatcher/…` 경로 테스트를 `crates/hatchet-proto/tests/grpc_paths.rs`에 추가 — durable 작업에서 처음 그 서비스를 쓴다(MVP는 쓰지 않는다).

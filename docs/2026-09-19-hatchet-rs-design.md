@@ -135,7 +135,7 @@ client.events().push("approval.granted", &json!({"issue": "BLOG-12"}), PushOpts:
 - 제한 시간은 `"<초>s"` 문자열 (`task.go:354-360`), `RefreshTimeout` 증가분은 h·m·s 단위만 허용.
 - `slot_requests`: 일반 작업 `{"default": 1}` (MVP는 durable 없음).
 - `CreateWorkflowVersionRequest`: `name`, `description`, `version`, `event_triggers`(네임스페이스 적용), `cron_triggers`, `cron_input`(JSON), `concurrency_arr`(단수 `concurrency`는 쓰지 않음), `default_priority`. 작업(`CreateTaskOpts`): `readable_id`, `action`, `timeout`, `schedule_timeout`, `retries`, `backoff_factor`, `backoff_max_seconds`, `parents`, `rate_limits`, `concurrency[]{expression, max_runs, limit_strategy}`, `worker_labels`(map → `DesiredWorkerLabels{str_value|int_value, required, comparator, weight}`), `slot_requests`, `inputs="{}"` (Python과 동일) (`admin.go:300-314`, `declaration.go:715-813`, `task.go:143-387`, `sdks/python/hatchet_sdk/runnables/task.py:493-505`).
-- `Register`: `worker_name`(기본 호스트명), `actions`, `labels`(문자열·정수만), `slot_config`(`{"default": slots}`), `runtime_info{language=UNKNOWN(SDKS enum에 Rust 없음), language_version, os, sdk_version, extra="rust"}` → 응답 `worker_id` (`pkg/client/dispatcher.go:297-337`).
+- `Register`: `worker_name`(기본 호스트명), `actions`, `labels`(문자열·정수만), `slot_config`(`{"default": slots}`), `runtime_info{os, sdk_version, extra="rust"}` — `language`는 **보내지 않는다**(SDKS enum에 Rust가 없고, `UNKNOWN`을 보내면 엔진이 `invalid sdk: UNKNOWN`으로 `Register`를 거부한다 — 2026-09-21 hatchet-lite v0.107.0에서 확인), `language_version`도 생략(빌드 스크립트 없이 알 수 있는 정직한 값이 없다) → 응답 `worker_id` (`pkg/client/dispatcher.go:297-337`).
 
 ### 5.4 작업 수신 루프
 - `ListenV2(worker_id)` 서버 스트림. 끊기면 **같은 worker_id로 ListenV2만 다시 연다** (Register 재호출 없음) (`action_listener.go:179-205`).
