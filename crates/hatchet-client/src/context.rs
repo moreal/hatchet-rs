@@ -121,6 +121,7 @@ pub(crate) struct ActionPayload {
     /// The task's own input.
     pub(crate) input: Value,
     /// Outputs of the parent tasks, by task name.
+    #[serde(deserialize_with = "null_as_default")]
     pub(crate) parents: HashMap<String, Value>,
     /// Errors of the tasks that already failed in this run, by task name.
     /// Only an on-failure task's payload carries these; the values are
@@ -130,9 +131,20 @@ pub(crate) struct ActionPayload {
     pub(crate) step_run_errors: BTreeMap<String, String>,
 }
 
+/// Reads an explicit `null` as the type's default. The engine writes `null`
+/// for payload keys it has nothing for (`"overrides": null`), and the
+/// container's `#[serde(default)]` only covers a key that is absent.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Decodes `step_run_errors` as the engine sends it. A real engine was
 /// observed sending each value JSON-string-encoded — e.g.
-/// `{"boom": "\"boom went the task\""}"` — because the worker that ran the
+/// `{"boom": "\"boom went the task\""}` — because the worker that ran the
 /// failing task reports its failure message as a JSON string. A value that
 /// parses as a JSON string is decoded to that string; anything else (plain
 /// text, or JSON that is not a string) is kept verbatim.
@@ -140,7 +152,7 @@ fn decode_step_run_errors<'de, D>(deserializer: D) -> Result<BTreeMap<String, St
 where
     D: serde::Deserializer<'de>,
 {
-    let raw: BTreeMap<String, String> = BTreeMap::deserialize(deserializer)?;
+    let raw: BTreeMap<String, String> = null_as_default(deserializer)?;
     Ok(raw
         .into_iter()
         .map(|(task, value)| {
@@ -895,6 +907,14 @@ mod tests {
     }
 
     #[test]
+    fn null_parents_and_step_run_errors_read_as_empty() {
+        let payload = json!({"input": {}, "parents": null, "step_run_errors": null}).to_string();
+        let ctx = context_for(&payload, CancellationToken::new()).unwrap();
+        assert!(ctx.parents().is_empty());
+        assert!(ctx.step_run_errors().is_empty());
+    }
+
+    #[test]
     fn a_payload_without_step_run_errors_reports_none() {
         let ctx = context_for(r#"{"input":{}}"#, CancellationToken::new()).unwrap();
         assert!(ctx.step_run_errors().is_empty());
@@ -903,7 +923,7 @@ mod tests {
     }
 
     /// A real engine sends a failing task's error message JSON-string-encoded
-    /// (`crates/hatchet-client` spike: `{"boom": "\"boom went the task\""}"`)
+    /// (P1 real-engine spike: `{"boom": "\"boom went the task\""}`)
     /// because the worker that ran it reports the message as a JSON string.
     /// `step_run_errors` decodes that once, here.
     #[test]

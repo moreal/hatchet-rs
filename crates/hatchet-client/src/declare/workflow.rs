@@ -855,6 +855,23 @@ mod tests {
     }
 
     #[test]
+    fn a_hook_task_cannot_be_a_parent_of_an_ordinary_task() {
+        for hook_is_on_failure in [true, false] {
+            let hook = task("cleanup");
+            let build = task("build").parent(&hook);
+            let workflow = Workflow::new("pipeline").task(&task("fetch")).task(&build);
+            let workflow = if hook_is_on_failure {
+                workflow.on_failure(&hook)
+            } else {
+                workflow.on_success(&hook)
+            };
+            let err = workflow.definition().to_request("").unwrap_err();
+            assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+            assert!(err.to_string().contains("cleanup"), "{err}");
+        }
+    }
+
+    #[test]
     fn a_workflow_without_tasks_is_an_error() {
         let err = Workflow::new("empty")
             .definition()
