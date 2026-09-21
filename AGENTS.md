@@ -17,9 +17,11 @@ each crate's own README.
 - Minimum supported engine is v0.80.0; older engines get a clear error at connect time.
 - Wire behaviour follows design doc §5. Intentional differences from the Go SDK:
   graceful shutdown waits for in-flight tasks (Python behaviour); per-task
-  desired worker labels are supported (Go's v1 task options have them only per run); and registered workflow names are
+  desired worker labels are supported (Go's v1 task options have them only per run); registered workflow names are
   lowercased (Go and Python lowercase only the action id), so triggers must go
-  through the same name function.
+  through the same name function; and `Workflow::on_success` follows Python
+  (an ordinary task parented on every leaf), because the wire has no
+  `on_success_task` field and Go has no equivalent.
 - Documentation states only what the code does. Anything called "verified
   against a real engine" must have an integration test behind it; say so
   explicitly where something was *not* verified.

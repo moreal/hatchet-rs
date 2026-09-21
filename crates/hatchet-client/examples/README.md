@@ -97,6 +97,8 @@ Expected final line: `worker returned: Hello, Hatchet!`
 cargo run -p hatchet-client --example dag_workflow
 ```
 Expected final line: `fetch produced a total of 21; summarize said: order ord-42 has 3 item(s) worth 21`
+(the workflow also declares a `cleanup` task with `Workflow::on_failure`; this
+run succeeds, so it never runs and prints nothing)
 
 ```sh
 cargo run -p hatchet-client --example event_trigger

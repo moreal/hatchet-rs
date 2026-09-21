@@ -97,6 +97,13 @@ To be released.
     and the Go SDK: the expression overrides `max_runs` per group once it has
     priced that group.
 
+ -  `Concurrency` now documents what a real engine does with an entry that
+    sets no `strategy`: it does not queue. Observed against `hatchet-lite`
+    with `max_runs(1)` and two runs sharing a key, one of the two ended as
+    `Error::RunFailed` with an empty message — cancelled rather than made to
+    wait. Use `ConcurrencyLimitStrategy::GroupRoundRobin` for the second run
+    to wait for the first.
+
  -  `WorkerBuilder`/`Worker`: `Register` with worker labels, slot config and
     runtime info; a `ListenV2` loop that reconnects with full-jitter backoff and
     classifies stream errors; a 4-second heartbeat measured from the end of each
@@ -113,13 +120,16 @@ To be released.
  -  `ShutdownHandle`, for stopping a worker from anywhere.
 
  -  `Workflow::on_failure(&Task)`: runs a task once, with the workflow's own
-    input, when the workflow fails. It keeps its declared name (it is not one
-    of the workflow's tasks, it cannot have parents, and it maps to
-    `CreateWorkflowVersionRequest.on_failure_task` rather than to `tasks`),
-    and its action is registered on the worker like any other. Declaring it
-    twice, giving it a parent, reusing a task already in the workflow, or
-    setting standalone-only options on it are all `Error::InvalidDeclaration`
-    at registration.
+    input, when the workflow fails. It is not one of the workflow's tasks — it
+    cannot have parents, nothing depends on it, and it maps to
+    `CreateWorkflowVersionRequest.on_failure_task` rather than to `tasks` —
+    but its action is registered on the worker like any other. It keeps the
+    name it was declared with, where the official Go SDK renames the task to
+    `on-failure` and the official Python SDK appends `-on-failure` to the
+    declared name. Only a `Workflow` declares one; a standalone task cannot,
+    so wrap it in a one-task workflow. Declaring it twice, giving it a parent,
+    reusing a task already in the workflow, or setting standalone-only options
+    on it are all `Error::InvalidDeclaration` at registration.
 
  -  `Context::step_run_errors()`: the failure messages of the tasks that
     already failed in this run, by task name — populated only for a task
@@ -131,7 +141,9 @@ To be released.
     in the workflow has succeeded. The engine has no dedicated field for
     this, so it is registered as an ordinary task in `tasks` whose parents
     are set automatically to every leaf of the workflow (the tasks nothing
-    else depends on) — the same approach the official Python SDK uses.
+    else depends on) — the same approach the official Python SDK uses, while
+    the official Go SDK has no `on_success` at all. It keeps the name it was
+    declared with, where Python appends `-on-success` to it.
     Because it is an ordinary task, it can read its parents' outputs with
     `Context::parent_output`, and `WorkflowResult::output` reads its output
     like any other task's. Declaring it twice, giving it parents of its own,

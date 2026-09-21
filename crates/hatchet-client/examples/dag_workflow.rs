@@ -1,6 +1,11 @@
 //! A two-task DAG: `fetch` runs first, and `summarize` runs after it and
 //! reads what `fetch` produced with `Context::parent_output`.
 //!
+//! The workflow also declares an on-failure task: a task that is not part of
+//! the DAG and runs once, only when something in the workflow failed, to see
+//! what went wrong through `Context::step_run_errors`. This run succeeds, so
+//! it stays quiet.
+//!
 //! Run against a local hatchet-lite engine (see `examples/README.md`):
 //!
 //!     cargo run -p hatchet-client --example dag_workflow
@@ -56,9 +61,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .parent(&fetch);
 
+    // Runs once if anything in the workflow fails, with the workflow's own
+    // input, and can see what went wrong. Its own output is discarded.
+    let cleanup =
+        TaskBuilder::<Order, ()>::new("cleanup").handler(|ctx: Context, order: Order| async move {
+            for (task, error) in ctx.step_run_errors() {
+                eprintln!("order {}: task {task} failed: {error}", order.id);
+            }
+            Ok(())
+        });
+
     let workflow = Workflow::new("dag-workflow-example")
         .task(&fetch)
-        .task(&summarize);
+        .task(&summarize)
+        .on_failure(&cleanup);
 
     let worker = client
         .worker("dag-workflow-example")

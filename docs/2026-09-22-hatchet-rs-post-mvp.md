@@ -3,7 +3,7 @@
 > **실행하는 에이전트에게:** 이 문서는 단계(P1–P11)별 작업 분해다. 각 단계를 시작할 때 superpowers:writing-plans로 **코드 수준 계획**(파일·테스트 코드·구현 코드·명령)을 `docs/plans/`에 먼저 쓰고, superpowers:subagent-driven-development(권장) 또는 superpowers:executing-plans로 실행한다. 단계마다 합격 기준을 모두 통과하고 보고한 뒤 다음 단계로 간다. 단계 간 이월 사항은 `docs/plans/carryover.md`에 적고, 처리하면 지운다.
 
 - 작성일: 2026-09-22
-- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**)
+- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)** — 아래 P1 절 참조.
 - 기준선: MVP(H0–H9) 완료. `main`의 `8715526` (`chore(changelog): manage the changelog with Sacho`). 크레이트 `hatchet-client`, `hatchet-proto`, `hatchet-testkit`, `hatchet-integration-tests`, `xtask`.
 - 목표: README "Not yet supported / roadmap"의 **모든 항목**과 `docs/plans/carryover.md`의 `## MVP 이후` **모든 항목**을 마일스톤에 배정해 구현한다. 구현하지 않기로 하는 항목은 이유와 함께 "결정 필요/보류"로 남긴다.
 - 제약: `AGENTS.md`와 동일. 특히 **커뮤니티 Rust SDK(eswolinsky3241, jakubadamw) 코드 참조·복사 금지**, 참고는 공식 Hatchet 저장소 v0.107.0(proto·Go·Python·TypeScript SDK)뿐. proto는 `api-contracts/`에 수정 없이 두고 생성 코드는 커밋한다(사용자에게 `protoc` 불필요). 최소 엔진 v0.80.0. 라이선스 MIT OR Apache-2.0. 게시·태그 푸시·공개 설정 변경은 대표 승인 없이 하지 않는다.
@@ -42,7 +42,9 @@ HATCHET_LITE_VERSION=v0.80.0  cargo test -p hatchet-integration-tests --locked -
 
 ---
 
-## P1. 선언 확장 A — `on_failure`/`on_success`, 워크플로 수준 동시성, 선언 API 정리
+## P1. 선언 확장 A — `on_failure`/`on_success`, 워크플로 수준 동시성, 선언 API 정리 — **완료 (2026-09-22)**
+
+> 합격 기준 1–8 전부 통과(기준 5–8은 v0.80.0·v0.107.0 양쪽 실제 엔진). 계획과 달라진 점: 훅 작업은 **선언한 이름을 그대로** 쓴다(Go는 `on-failure`로 강제, Python은 `-on-failure`/`-on-success`를 덧붙인다 — 세 번째 동작이다). 기준 8은 공식 SDK 컨테이너 대신 원시 `PutWorkflow`로 확인했고, 결과는 **워크플로 이름은 대소문자를 구분한다**(두 이름 → 두 `workflow_id`). 버전 게이트는 필요 없었다(`max_runs_expression` 실제 적용은 v0.107.0에서만 관찰).
 
 ### 목표
 등록 와이어(`v1.AdminService/PutWorkflow`)에서 MVP가 비워 둔 필드 중 **다른 기능의 전제가 되는 것**을 먼저 채운다. 여기서 `Workflow`/`Task` 빌더의 모양을 한 번 정리하고 나면 P2·P3가 필드만 얹으면 된다.

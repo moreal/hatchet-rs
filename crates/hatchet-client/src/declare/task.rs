@@ -95,13 +95,17 @@ pub(crate) struct TaskDef {
 /// ```
 /// use std::time::Duration;
 ///
-/// use hatchet_client::{Concurrency, DesiredLabel, TaskBuilder};
+/// use hatchet_client::{Concurrency, ConcurrencyLimitStrategy, DesiredLabel, TaskBuilder};
 ///
 /// let agent_run = TaskBuilder::<String, String>::new("agent-run")
 ///     .retries(1)
 ///     .retry_backoff(2.0, 60)
 ///     .execution_timeout(Duration::from_secs(2 * 3600))
-///     .concurrency(Concurrency::expr("input.device_id").max_runs(1))
+///     .concurrency(
+///         Concurrency::expr("input.device_id")
+///             .max_runs(1)
+///             .strategy(ConcurrencyLimitStrategy::GroupRoundRobin),
+///     )
 ///     .worker_label("os", DesiredLabel::eq("macos").required())
 ///     .on_events(["approval.granted"])
 ///     .handler(|_ctx, repo: String| async move { Ok(format!("reviewed {repo}")) });
@@ -177,10 +181,15 @@ impl<I, O> TaskBuilder<I, O> {
     /// [`Workflow::concurrency`](crate::Workflow::concurrency).
     ///
     /// ```
-    /// use hatchet_client::{Concurrency, TaskBuilder};
+    /// use hatchet_client::{Concurrency, ConcurrencyLimitStrategy, TaskBuilder};
     ///
+    /// // One run per tenant at a time; the rest wait their turn.
     /// let agent_run = TaskBuilder::<(), ()>::new("agent-run")
-    ///     .workflow_concurrency(Concurrency::expr("input.tenant").max_runs(1))
+    ///     .workflow_concurrency(
+    ///         Concurrency::expr("input.tenant")
+    ///             .max_runs(1)
+    ///             .strategy(ConcurrencyLimitStrategy::GroupRoundRobin),
+    ///     )
     ///     .handler(|_ctx, _input| async move { Ok(()) });
     /// ```
     pub fn workflow_concurrency(mut self, concurrency: Concurrency) -> Self {

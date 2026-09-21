@@ -14,3 +14,9 @@
     `max_runs_expression` may be set alongside `max_runs`, matching the engine
     and the Go SDK: the expression overrides `max_runs` per group once it has
     priced that group.
+ -  `Concurrency` now documents what a real engine does with an entry that
+    sets no `strategy`: it does not queue. Observed against `hatchet-lite`
+    with `max_runs(1)` and two runs sharing a key, one of the two ended as
+    `Error::RunFailed` with an empty message — cancelled rather than made to
+    wait. Use `ConcurrencyLimitStrategy::GroupRoundRobin` for the second run
+    to wait for the first.

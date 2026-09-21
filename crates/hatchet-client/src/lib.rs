@@ -3,10 +3,11 @@
 //! Pre-release, and not yet published to crates.io. What is here:
 //! configuration, connection, task/workflow declaration, the worker that runs
 //! them, the [`Context`] a handler gets, and triggering runs and pushing
-//! events from the client side. Durable tasks, conditions, `on_failure`
-//! handlers, sticky workers and the REST management API are not implemented;
-//! the repository's README lists the whole roadmap and the differences from
-//! the official Go SDK.
+//! events from the client side, with [`Workflow::on_failure`] and
+//! [`Workflow::on_success`] handlers around a workflow. Durable tasks,
+//! conditions, sticky workers and the REST management API are not
+//! implemented; the repository's README lists the whole roadmap and the
+//! differences from the official Go SDK.
 //!
 //! The oldest engine this SDK works with is [`MIN_ENGINE_VERSION`].
 //!

@@ -165,9 +165,9 @@ both. CI checks `--no-default-features`, `tls-ring` alone, and
 | Area | What is there |
 |---|---|
 | Configuration and connection | Token claims, `HATCHET_CLIENT_*`, namespaces, TLS (`none`/`tls`/`mtls`), a tonic channel with keepalive, gzip and the auth header, unary retries |
-| Declaration and registration | Standalone tasks and workflows (DAGs via task parents), retries and backoff, execution and schedule timeouts, CEL concurrency keys, static rate limits, per-task desired worker labels, event and cron triggers, cron input, default priority |
+| Declaration and registration | Standalone tasks and workflows (DAGs via task parents), `on_failure` and `on_success` handlers, retries and backoff, execution and schedule timeouts, CEL concurrency keys (per task, per workflow, and on a standalone task's own workflow; named, tenant-scoped or limited by an expression), static rate limits, per-task desired worker labels, event and cron triggers, cron input, default priority |
 | Worker runtime | `Register` with labels, slot config and runtime info; a reconnecting `ListenV2` loop with error classification; a 4-second heartbeat; a slot semaphore; per-run cancellation; panic capture; STARTED/COMPLETED/FAILED reporting; non-retryable failures; graceful shutdown |
-| Task context | Input, parent outputs, additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream`, `upsert_labels`; spawning child runs and awaiting them |
+| Task context | Input, parent outputs, `step_run_errors` (in an on-failure handler), additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream`, `upsert_labels`; spawning child runs and awaiting them |
 | Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels |
 
 ### Not yet supported / roadmap
@@ -176,7 +176,6 @@ None of these exist today, and none of them are faked:
 
 - Durable tasks (the `V1Dispatcher.DurableTask` stream) and batch tasks.
 - Conditions: `wait_for`, `skip_if`, `cancel_if`.
-- `on_failure` / `on_success` handlers.
 - Idempotency keys for top-level runs, and sticky workers.
 - Rate-limit *expressions* (static rate limits are supported).
 - The REST management API — runs, crons, schedules, workers, filters,
@@ -199,7 +198,7 @@ None of these exist today, and none of them are faked:
 
 ### Intentional design differences
 
-Three, recorded in [`AGENTS.md`](AGENTS.md):
+Four, recorded in [`AGENTS.md`](AGENTS.md):
 
 1. **Graceful shutdown waits for the runs in flight.** Go does not; Python
    does, and this SDK follows Python. A worker asked to stop leaves the action
@@ -216,41 +215,61 @@ Three, recorded in [`AGENTS.md`](AGENTS.md):
    only the action id (`workflow:task`) and register the workflow name as
    declared. Triggering therefore goes through the same name function, so a
    name declared as `Agent-Run` in namespace `dev` registers *and* triggers as
-   `dev_agent-run`. **Not verified:** whether a workflow registered by a Go or
-   Python SDK under a differently-cased name is a different workflow to the
-   engine. Proving that needs an official SDK in the test harness, which this
-   one does not have — so do not rely on a Rust worker and a Go worker sharing
-   one workflow name that is not already lowercase.
+   `dev_agent-run`. Verified against real engines: **workflow names are
+   case-sensitive to the engine.** Registering `ns_agent-run` and
+   `ns_Agent-Run` produces two different workflows (two different
+   `workflow_id`s) on v0.80.0 and on v0.107.0 alike. So a Rust worker and a Go
+   or Python worker share one workflow only when the name declared there is
+   already all-lowercase; anything else registers a second workflow that the
+   Rust side will never trigger.
+4. **`on_success` follows Python, because Go has none.** The engine has no
+   `on_success_task` field — `CreateWorkflowVersionRequest` carries only
+   `on_failure_task`. The official Python SDK implements `on_success` as an
+   ordinary task parented on every leaf of the workflow, and this SDK does
+   the same. The official Go SDK has no equivalent at all, so a workflow
+   using `Workflow::on_success` looks, to a Go SDK reading the registration,
+   like a workflow with one more task.
 
 ### Other user-visible behavioural differences
 
 These are implementation choices, not design goals:
 
-4. **A namespace that already ends in `_` is not given another one.**
+5. **A namespace that already ends in `_` is not given another one.**
    `dev_` stays `dev_`; Go turns it into `dev__`. Python and TypeScript behave
    as this SDK does.
-5. **`run_many` stops at the chunk that failed** and returns the ids it
+6. **`run_many` stops at the chunk that failed** and returns the ids it
    already started as `Error::PartialBulkTrigger` (or the plain error, when
    nothing was started). Go sends every remaining chunk and joins the errors,
    which costs the positional correspondence between ids and inputs. Verified
    against real engines: on success, `run_many` pairs results with inputs by
    position.
-6. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
+7. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
    and the engine *rejects* `Register` with `UNKNOWN` (`invalid sdk: UNKNOWN`)
    — observed against a real engine during development. The SDK sends `extra = "rust"` instead,
    and omits `language_version` too.
-7. **The heartbeat interval starts when a beat completes**, not when it was
+8. **The heartbeat interval starts when a beat completes**, not when it was
    due — 4 seconds either way, and the same as Python. Go measures start to
    start, which follows a slow beat with one right behind it.
-8. **An engine below v0.80.0, or one whose version string will not parse, is
+9. **An engine below v0.80.0, or one whose version string will not parse, is
    an error at worker startup** (`Error::UnsupportedEngine` /
    `Error::InvalidEngineVersion`). Go treats a version it cannot parse as
    supported.
-9. **No fallback to the v1 action stream.** Stream errors are classified as
-   in Go (including `Unimplemented` as fatal), with one exception: Go's action
-   listener answers `Unimplemented` on `ListenV2` by falling back to the older
-   `Listen` stream, while this SDK requires `ListenV2` — every supported
-   engine (v0.80.0 and later) has it — and surfaces the error.
+10. **No fallback to the v1 action stream.** Stream errors are classified as
+    in Go (including `Unimplemented` as fatal), with one exception: Go's action
+    listener answers `Unimplemented` on `ListenV2` by falling back to the older
+    `Listen` stream, while this SDK requires `ListenV2` — every supported
+    engine (v0.80.0 and later) has it — and surfaces the error.
+11. **An on-failure or on-success task keeps the name it was declared with.**
+    All three SDKs differ here: Go overwrites the on-failure task's readable id
+    with `on-failure` and its action with `<workflow>:on-failure`, Python
+    appends `-on-failure` / `-on-success` to the declared name, and this SDK
+    sends the name as written. So the name in `Register.actions`, in the keys
+    of `Context::step_run_errors`, and in the dashboard is the one in the
+    source.
+12. **On-failure handlers are declared on a workflow, not on a task.**
+    `Workflow::on_failure` is the only way to declare one; Go additionally lets
+    a standalone task carry one (`StandaloneTask.OnFailure`). A standalone task
+    that needs one becomes a one-task `Workflow`.
 
 ### Known limitations
 

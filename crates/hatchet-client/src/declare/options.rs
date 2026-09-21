@@ -15,6 +15,30 @@ pub enum ConcurrencyLimitStrategy {
 }
 
 /// A concurrency limit keyed by a CEL expression over the run's input.
+///
+/// Set a [`strategy`](Concurrency::strategy) if runs beyond the limit should
+/// *wait*: without one the engine applies its own default, and that default
+/// does not queue. Observed against `hatchet-lite`: with
+/// [`max_runs(1)`](Concurrency::max_runs), no strategy and two runs sharing a
+/// key, one of the two ended as
+/// [`Error::RunFailed`](crate::Error::RunFailed) with an empty message —
+/// cancelled rather than queued (which of the two it was, was not
+/// determined). With
+/// [`ConcurrencyLimitStrategy::GroupRoundRobin`] the second run waits for the
+/// first and then runs.
+///
+/// ```
+/// use hatchet_client::{Concurrency, ConcurrencyLimitStrategy, TaskBuilder};
+///
+/// let sync = TaskBuilder::<(), ()>::new("sync")
+///     .workflow_concurrency(
+///         Concurrency::expr("input.account_id")
+///             .max_runs(1)
+///             .strategy(ConcurrencyLimitStrategy::GroupRoundRobin),
+///     )
+///     .handler(|_ctx, _input| async { Ok(()) });
+/// # let _ = sync;
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Concurrency {
     expression: String,
@@ -45,6 +69,12 @@ impl Concurrency {
     }
 
     /// What to do with runs beyond the limit.
+    ///
+    /// Leaving this unset leaves the choice to the engine, which cancels
+    /// rather than queues: observed against `hatchet-lite`, the run that lost
+    /// ended as [`Error::RunFailed`](crate::Error::RunFailed) with an empty
+    /// message. [`ConcurrencyLimitStrategy::GroupRoundRobin`] is the strategy
+    /// that makes a run wait its turn.
     pub fn strategy(mut self, strategy: ConcurrencyLimitStrategy) -> Self {
         self.strategy = Some(strategy);
         self

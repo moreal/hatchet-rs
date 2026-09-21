@@ -198,6 +198,30 @@ impl Workflow {
     /// Declaring it twice, giving it a parent, passing a task that is
     /// already one of the workflow's tasks, or setting standalone-only
     /// options on it are all [`Error::InvalidDeclaration`] at registration.
+    ///
+    /// It keeps the name it was declared with, which is a third behaviour:
+    /// the official Go SDK renames the on-failure task to `on-failure`, and
+    /// the official Python SDK appends `-on-failure` to the declared name.
+    /// Only a [`Workflow`] can have one — unlike Go, a standalone task
+    /// cannot; wrap it in a one-task workflow instead.
+    ///
+    /// ```
+    /// use hatchet_client::{Context, TaskBuilder, Workflow};
+    ///
+    /// let charge = TaskBuilder::<(), ()>::new("charge")
+    ///     .handler(|_ctx, _input| async { Ok(()) });
+    /// let alert = TaskBuilder::<(), ()>::new("alert").handler(|ctx: Context, _input: ()| async move {
+    ///     for (task, error) in ctx.step_run_errors() {
+    ///         eprintln!("{task} failed: {error}");
+    ///     }
+    ///     Ok(())
+    /// });
+    ///
+    /// let checkout = Workflow::new("checkout")
+    ///     .task(&charge)
+    ///     .on_failure(&alert);
+    /// # let _ = checkout;
+    /// ```
     pub fn on_failure<I, O>(mut self, task: &Task<I, O>) -> Self {
         if !task.standalone.is_empty() {
             self.tasks_with_standalone_options
@@ -224,6 +248,32 @@ impl Workflow {
     /// that is already one of the workflow's tasks or its on-failure task,
     /// or setting standalone-only options on it are all
     /// [`Error::InvalidDeclaration`] at registration.
+    ///
+    /// It keeps the name it was declared with, where the official Python SDK
+    /// appends `-on-success` to it.
+    ///
+    /// ```
+    /// use hatchet_client::{TaskBuilder, Workflow};
+    ///
+    /// let fetch = TaskBuilder::<(), u32>::new("fetch").handler(|_ctx, _input| async { Ok(1) });
+    /// let lint = TaskBuilder::<(), ()>::new("lint")
+    ///     .handler(|_ctx, _input| async { Ok(()) })
+    ///     .parent(&fetch);
+    /// let build = TaskBuilder::<(), ()>::new("build")
+    ///     .handler(|_ctx, _input| async { Ok(()) })
+    ///     .parent(&fetch);
+    /// let announce = TaskBuilder::<(), ()>::new("announce")
+    ///     .handler(|_ctx, _input| async { Ok(()) });
+    ///
+    /// // `announce` is registered with `lint` and `build` as its parents:
+    /// // they are the workflow's leaves, and `fetch` is not.
+    /// let pipeline = Workflow::new("pipeline")
+    ///     .task(&fetch)
+    ///     .task(&lint)
+    ///     .task(&build)
+    ///     .on_success(&announce);
+    /// # let _ = pipeline;
+    /// ```
     pub fn on_success<I, O>(mut self, task: &Task<I, O>) -> Self {
         if !task.standalone.is_empty() {
             self.tasks_with_standalone_options
