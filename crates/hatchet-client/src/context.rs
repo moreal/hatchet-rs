@@ -281,7 +281,9 @@ impl Context {
     /// Gives this run's slot back while the handler carries on: it tells the
     /// engine that the run no longer occupies a slot on this worker, and then
     /// frees the worker's own slot, so this process is free to start another
-    /// run rather than waiting for this handler to return.
+    /// run rather than waiting for this handler to return — see
+    /// "What the engine does with it" below for how much of that the engine
+    /// actually acts on.
     ///
     /// For a handler that is mostly waiting on something outside this process
     /// — a long-running job elsewhere, a child run, a human — and is not the
@@ -295,7 +297,8 @@ impl Context {
     /// loses nothing.
     ///
     /// After a release the worker may be running more handlers at once than
-    /// its `slots` — that is the point.
+    /// its `slots` — that is the point, when the engine assigns the freed
+    /// slot to another run; see below for when it does not.
     ///
     /// # What the engine does with it
     ///
@@ -306,6 +309,9 @@ impl Context {
     /// itself ends. The integration test
     /// `release_slot_is_accepted_but_does_not_free_the_worker` pins that
     /// behaviour and fails if a future engine starts honouring the release.
+    /// That observation is from `hatchet-lite` specifically, at those two
+    /// versions; slot accounting is an engine-side decision, so a different
+    /// deployment or configuration may assign the freed slot differently.
     ///
     /// So the *local* half is what you can count on today: this process stops
     /// holding a slot for a handler that is only waiting. A worker that must
@@ -525,23 +531,39 @@ impl Context {
     /// *this* worker, that is a deadlock: the child cannot start until a slot
     /// frees up, and no slot frees up until the child finishes.
     ///
-    /// Give the worker room for both, by declaring more slots than the
-    /// deepest chain of waiting parents, or let the child run on a worker of
-    /// its own. [`release_slot`](Context::release_slot) reads like the answer
-    /// and is worth calling for what it does locally, but it does not break
-    /// this deadlock on the engines this SDK supports — see its own
-    /// documentation for what they do with it:
+    /// [`release_slot`](Context::release_slot) reads like the answer and is
+    /// worth calling for what it does locally, but it does not break this
+    /// deadlock on the engines this SDK supports — see its own documentation
+    /// for what they do with it. What actually avoids the deadlock is giving
+    /// the worker room for both runs, by declaring more slots than the
+    /// deepest chain of waiting parents, or by letting the child run on a
+    /// worker of its own:
     ///
     /// ```no_run
-    /// # use hatchet_client::{Context, RunOpts, TaskBuilder, TaskError};
-    /// # async fn example(ctx: Context) -> Result<u32, TaskError> {
-    /// # let child = TaskBuilder::<(), u32>::new("child")
-    /// #     .handler(|_ctx, _input| async { Ok(1) });
-    /// // This handler is about to do nothing but wait, so it stops holding
-    /// // a slot in this process.
-    /// ctx.release_slot().await?;
-    /// let counted = ctx.run(&child, &(), RunOpts::default()).await?;
-    /// # Ok(counted)
+    /// # use hatchet_client::{Client, Context, RunOpts, TaskBuilder};
+    /// # async fn example(client: Client) -> hatchet_client::Result<()> {
+    /// let child = TaskBuilder::<(), u32>::new("child")
+    ///     .handler(|_ctx, _input| async { Ok(1) });
+    /// let child_for_parent = child.clone();
+    /// let parent = TaskBuilder::<(), u32>::new("parent").handler(move |ctx: Context, _input: ()| {
+    ///     let child = child_for_parent.clone();
+    ///     async move {
+    ///         let counted = ctx.run(&child, &(), RunOpts::default()).await?;
+    ///         Ok(counted)
+    ///     }
+    /// });
+    ///
+    /// // Two slots on one worker: room for the parent to wait while the
+    /// // child it started runs alongside it, so neither is stuck behind the
+    /// // other.
+    /// let worker = client
+    ///     .worker("example")
+    ///     .slots(2)
+    ///     .register(&parent)
+    ///     .register(&child)
+    ///     .build()
+    ///     .await?;
+    /// worker.run_until_shutdown().await
     /// # }
     /// ```
     ///

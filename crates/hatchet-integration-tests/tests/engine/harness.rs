@@ -14,9 +14,6 @@
 //! Tests share the engine, so each one takes its own lowercase namespace
 //! (see [`namespace`]) and its own worker name.
 
-// The later H8 tasks use more of this than the first one does.
-#![allow(dead_code)]
-
 use std::{
     error::Error,
     fmt::Write as _,
@@ -244,6 +241,11 @@ struct Containers {
 
 impl Engine {
     /// The version the engine reports over `Dispatcher/GetVersion`.
+    ///
+    /// No current test reads this, but a future one gating an assertion on
+    /// the engine version (v0.80.0 vs. v0.107.0 behave differently in a few
+    /// places already documented on the client) will need it.
+    #[allow(dead_code, reason = "kept for tests that branch on the engine version")]
     pub fn version(&self) -> &str {
         &self.reported_version
     }
@@ -256,16 +258,6 @@ impl Engine {
     /// where Docker has not published the port.
     pub fn grpc_host_port(&self) -> &str {
         &self.grpc_host_port
-    }
-
-    /// A tenant token for the engine's seeded tenant.
-    pub fn token(&self) -> &str {
-        &self.token
-    }
-
-    /// The tenant every token here belongs to.
-    pub fn tenant_id(&self) -> &str {
-        TENANT_ID
     }
 
     /// A client for `namespace`, built on the caller's runtime.

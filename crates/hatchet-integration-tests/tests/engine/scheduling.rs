@@ -174,19 +174,50 @@ struct RanOn {
     worker_id: String,
 }
 
-/// How many runs criterion 6 sends through. Enough that a worker chosen at
-/// random would have shown up by now: with two eligible workers the odds of
-/// six runs all landing on the same one by chance are one in 32.
-const LABEL_RUNS: u32 = 6;
+/// How many runs the probe phase sends through to find the engine's default
+/// pick. Cheap on purpose — its job is only to name a worker, not to prove
+/// anything by volume.
+const PROBE_RUNS: u32 = 4;
+
+/// How many runs the main assertion below sends through, once the label
+/// requirement names the worker the engine would *not* have picked on its
+/// own.
+const LABEL_RUNS: u32 = 10;
+
+/// How many runs the symmetric check the other way sends through.
+const REVERSE_LABEL_RUNS: u32 = 3;
 
 /// Criterion 6: a task that requires a worker label only ever runs on a
 /// worker that has it.
 ///
-/// Both workers are in one namespace and register the *same* task, so they
-/// listen on the same action id and the engine really does have a choice to
-/// make — a second namespace would prove nothing. Both have slots to spare
-/// too, so what keeps the runs away from the `macos` worker is the label and
-/// not a full queue.
+/// A colleague observed against a real `hatchet-lite` v0.107.0 that with two
+/// equally free workers and *no* label requirement, the engine does not
+/// spread runs across them — it keeps sending every run to whichever one it
+/// happens to prefer. That sinks the probabilistic argument a version of this
+/// test used to make ("a random scheduler would only pass by chance one time
+/// in 1024"): this scheduler is not random, so a test that only checks "every
+/// run landed on the linux worker" could pass for a reason that has nothing
+/// to do with the label — the engine might simply always have preferred that
+/// worker, label or no label.
+///
+/// So this test first finds out, on the engine under test, which worker is
+/// the *default* pick — call it the preferred worker — by triggering a few
+/// runs of an unlabelled "probe" task and recording which worker id ran them.
+/// (If the probes split across both workers, the engine is not deterministic
+/// here either way, so either one is a meaningful choice; the linux worker is
+/// picked in that case for definiteness.) Only then does it exercise the
+/// label: it triggers the variant that requires the label of the *other*,
+/// non-preferred worker, and asserts every one of those runs lands there —
+/// somewhere the engine's own default would not have sent them. That is what
+/// proves the label, and not the engine's baseline behaviour, did the
+/// routing. The reverse direction (requiring the preferred worker's label) is
+/// checked too, cheaply, so both directions are demonstrated.
+///
+/// Both workers are in one namespace and register all three task variants, so
+/// they listen on the same action ids and the engine really does have a
+/// choice to make — a second namespace would prove nothing. Both have slots
+/// to spare too, so what keeps runs off one worker is the label and not a
+/// full queue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Docker"]
 async fn desired_labels_route_runs_to_the_matching_worker() {
@@ -194,60 +225,133 @@ async fn desired_labels_route_runs_to_the_matching_worker() {
     let namespace = harness::namespace("worker-labels");
     let client = engine.client(&namespace);
 
-    let pinned = TaskBuilder::<Attempt, RanOn>::new("pinned")
+    let probe = TaskBuilder::<Attempt, RanOn>::new("probe").handler(
+        |ctx: Context, _input: Attempt| async move {
+            Ok(RanOn {
+                worker_id: ctx.worker_id().to_string(),
+            })
+        },
+    );
+    let needs_linux = TaskBuilder::<Attempt, RanOn>::new("needs-linux")
         .worker_label("os", DesiredLabel::eq("linux").required())
         .handler(|ctx: Context, _input: Attempt| async move {
             Ok(RanOn {
                 worker_id: ctx.worker_id().to_string(),
             })
         });
+    let needs_macos = TaskBuilder::<Attempt, RanOn>::new("needs-macos")
+        .worker_label("os", DesiredLabel::eq("macos").required())
+        .handler(|ctx: Context, _input: Attempt| async move {
+            Ok(RanOn {
+                worker_id: ctx.worker_id().to_string(),
+            })
+        });
 
-    let wanted = harness::within(
-        "registering the labelled worker",
+    let linux = harness::within(
+        "registering the linux worker",
         client
             .worker(format!("linux-{namespace}"))
             .slots(4)
             .label("os", "linux")
-            .register(&pinned)
+            .register(&probe)
+            .register(&needs_linux)
+            .register(&needs_macos)
             .build(),
     )
     .await
     .expect("the worker registers with the engine");
-    let unwanted = harness::within(
-        "registering the other worker",
+    let macos = harness::within(
+        "registering the macos worker",
         client
             .worker(format!("macos-{namespace}"))
             .slots(4)
             .label("os", "macos")
-            .register(&pinned)
+            .register(&probe)
+            .register(&needs_linux)
+            .register(&needs_macos)
             .build(),
     )
     .await
     .expect("the worker registers with the engine");
 
-    let wanted_id = wanted.id().to_string();
-    let unwanted_id = unwanted.id().to_string();
-    assert_ne!(wanted_id, unwanted_id, "two workers, two ids");
+    let linux_id = linux.id().to_string();
+    let macos_id = macos.id().to_string();
+    assert_ne!(linux_id, macos_id, "two workers, two ids");
 
-    let wanted = harness::spawn(wanted);
-    let unwanted = harness::spawn(unwanted);
+    let linux = harness::spawn(linux);
+    let macos = harness::spawn(macos);
 
+    // Phase 1: find the engine's default pick with the unlabelled probe.
+    let mut preferred_id = None;
+    for attempt in 0..PROBE_RUNS {
+        let ran = harness::within(
+            "a probe run with no label requirement",
+            probe.run(&client, &Attempt { attempt }, RunOpts::default()),
+        )
+        .await
+        .expect("the run succeeds");
+        assert!(
+            ran.worker_id == linux_id || ran.worker_id == macos_id,
+            "the probe ran on a worker other than the two it registered on: {}",
+            ran.worker_id
+        );
+        preferred_id.get_or_insert(ran.worker_id);
+    }
+    let preferred_id = preferred_id.expect("PROBE_RUNS is positive");
+    // A split vote leaves either worker as a meaningful "preferred" pick; the
+    // linux worker is chosen for definiteness.
+    let (preferred_task, preferred_id, other_task, other_id) = if preferred_id == macos_id {
+        (
+            &needs_macos,
+            macos_id.clone(),
+            &needs_linux,
+            linux_id.clone(),
+        )
+    } else {
+        (
+            &needs_linux,
+            linux_id.clone(),
+            &needs_macos,
+            macos_id.clone(),
+        )
+    };
+
+    // Phase 2: the label requiring the *non*-preferred worker must move every
+    // run there, away from the engine's own default.
     for attempt in 0..LABEL_RUNS {
         let ran = harness::within(
-            "a run that wants a linux worker",
-            pinned.run(&client, &Attempt { attempt }, RunOpts::default()),
+            "a run whose label requires the non-preferred worker",
+            other_task.run(&client, &Attempt { attempt }, RunOpts::default()),
         )
         .await
         .expect("the run succeeds");
         assert_eq!(
-            ran.worker_id, wanted_id,
-            "run {attempt} should have gone to the linux worker, not to {}",
+            ran.worker_id, other_id,
+            "run {attempt} should have gone to the non-preferred worker \
+             ({other_id}), not to {} — the engine's default pick was {preferred_id}",
             ran.worker_id
         );
     }
 
-    wanted.stop().await;
-    unwanted.stop().await;
+    // Phase 3, symmetric and cheap: a label requiring the preferred worker
+    // still routes there too.
+    for attempt in 0..REVERSE_LABEL_RUNS {
+        let ran = harness::within(
+            "a run whose label requires the preferred worker",
+            preferred_task.run(&client, &Attempt { attempt }, RunOpts::default()),
+        )
+        .await
+        .expect("the run succeeds");
+        assert_eq!(
+            ran.worker_id, preferred_id,
+            "run {attempt} should have gone to the preferred worker \
+             ({preferred_id}), not to {}",
+            ran.worker_id
+        );
+    }
+
+    linux.stop().await;
+    macos.stop().await;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,9 +369,10 @@ struct Handled {
 type Interval = (String, Instant, Instant);
 
 /// How long a concurrency-test handler occupies its group. Long enough that
-/// two runs the engine started together would visibly overlap, short enough
-/// that serialising them costs the suite four seconds.
-const HOLD: Duration = Duration::from_secs(2);
+/// two runs the engine started together would visibly overlap — and stay
+/// comfortably apart even on a slow, oversubscribed CI runner — at the cost
+/// of the serialising test taking ten seconds.
+const HOLD: Duration = Duration::from_secs(5);
 
 /// A task that holds its group for [`HOLD`] and reports the interval it held
 /// it for, with `concurrency` as declared.

@@ -43,8 +43,11 @@ They need Docker and pull `postgres:15` and
 `ghcr.io/hatchet-dev/hatchet/hatchet-lite:$HATCHET_LITE_VERSION`
 (default `v0.107.0`). The whole binary shares one engine, started on the first
 test and removed when the process exits; two runs may go on at once, since each
-one only ever sweeps containers left by a process that is gone. CI runs both
-versions in the `integration` matrix job.
+one only ever sweeps containers left by a process that is gone, or, past the
+30-minute pid-recycling window, by a still-live owner (its pid may since have
+been reused by an unrelated process). CI runs both versions in the
+`integration` matrix job. `hatchet-integration-tests` is Unix-only (it shells
+out to `libc::kill` to check whether an owner is still alive).
 
 Repo tasks run through `cargo xtask <subcommand>`:
 
