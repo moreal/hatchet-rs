@@ -43,8 +43,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 Once 0.1.0 is on crates.io this becomes `cargo add hatchet-client`, i.e.
-`hatchet-client = "0.1"`. `hatchet-proto` comes along as a dependency; add it
-explicitly only if you want to speak to the engine at the gRPC level yourself.
+`hatchet-client = "0.1"`. `hatchet-proto` comes along as a dependency and is re-exported as
+`hatchet_client::hatchet_proto`, so you rarely need to add it yourself.
 
 ## Quick start
 
@@ -206,10 +206,11 @@ Three, recorded in [`AGENTS.md`](AGENTS.md):
    stream, sends `Unsubscribe`, keeps heartbeating, and waits up to
    `WorkerBuilder::shutdown_grace` (default 30 s) for its runs to finish
    before cancelling the stragglers. Verified against real engines: the
-   in-flight run completed and was reported, and the engine did not reassign
-   it after `Unsubscribe`.
+   in-flight run completed and its result reached the caller after
+   `Unsubscribe`.
 2. **Per-task desired worker labels.** `TaskBuilder::worker_label` exists;
-   the Go SDK only has them per run. Verified against real engines: with the
+   the official Go SDK's v1 task options expose them only per run (its
+   deprecated v0 API had per-step labels). Verified against real engines: with the
    label requirement, runs go to the matching worker in both directions.
 3. **Registered workflow names are lowercased whole.** Go and Python lowercase
    only the action id (`workflow:task`) and register the workflow name as
@@ -236,7 +237,7 @@ These are implementation choices, not design goals:
    position.
 6. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
    and the engine *rejects* `Register` with `UNKNOWN` (`invalid sdk: UNKNOWN`)
-   — verified against a real engine. The SDK sends `extra = "rust"` instead,
+   — observed against a real engine during development. The SDK sends `extra = "rust"` instead,
    and omits `language_version` too.
 7. **The heartbeat interval starts when a beat completes**, not when it was
    due — 4 seconds either way, and the same as Python. Go measures start to
@@ -245,12 +246,11 @@ These are implementation choices, not design goals:
    an error at worker startup** (`Error::UnsupportedEngine` /
    `Error::InvalidEngineVersion`). Go treats a version it cannot parse as
    supported.
-9. **Stream error policy.** `Unimplemented` is fatal — the worker stops and
-   surfaces it — where Go leaves it among the "other" codes it keeps
-   reconnecting on until ten failures in a row. `Cancelled` ends the worker's
-   action stream cleanly rather than as an error, while on the run-result
-   subscription it is transient: the listener reopens the stream and the
-   runs waiting on it keep waiting.
+9. **No fallback to the v1 action stream.** Stream errors are classified as
+   in Go (including `Unimplemented` as fatal), with one exception: Go's action
+   listener answers `Unimplemented` on `ListenV2` by falling back to the older
+   `Listen` stream, while this SDK requires `ListenV2` — every supported
+   engine (v0.80.0 and later) has it — and surfaces the error.
 
 ### Known limitations
 

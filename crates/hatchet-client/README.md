@@ -102,7 +102,7 @@ feature that forwards to tonic's feature of the same name:
 
 With no crypto provider the crate still builds, and plaintext
 (`HATCHET_CLIENT_TLS_STRATEGY=none`) still works; `tls` and `mtls` then fail at
-`Client::new` with a `Error::Config` that names the features to enable. Native
+`Client::new` with an `Error::Config` that names the features to enable. Native
 roots win when both root stores are compiled in, and
 `HATCHET_CLIENT_TLS_ROOT_CA_FILE` overrides both.
 

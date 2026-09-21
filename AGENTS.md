@@ -17,7 +17,7 @@ each crate's own README.
 - Minimum supported engine is v0.80.0; older engines get a clear error at connect time.
 - Wire behaviour follows design doc §5. Intentional differences from the Go SDK:
   graceful shutdown waits for in-flight tasks (Python behaviour); per-task
-  desired worker labels are supported; and registered workflow names are
+  desired worker labels are supported (Go's v1 task options have them only per run); and registered workflow names are
   lowercased (Go and Python lowercase only the action id), so triggers must go
   through the same name function.
 - Documentation states only what the code does. Anything called "verified

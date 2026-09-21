@@ -14,7 +14,7 @@ Hatchet(셀프 호스팅 작업 큐·워크플로 엔진)에 Rust로 워커를 �
 | 영역 | 내용 |
 |---|---|
 | 설정·연결 | 토큰(JWT 클레임) 해석, `HATCHET_CLIENT_*` 환경변수, 네임스페이스, TLS(none·tls·mtls), keepalive·gzip·인증 헤더를 가진 tonic 채널 |
-| 선언·등록 | 단독 작업과 워크플로(부모 작업으로 DAG), 재시도·백오프, 실행·스케줄 제한 시간, CEL 동시성, 정적 속도 제한, **작업 단위 워커 라벨**(Go SDK에는 없음), cron·이벤트 트리거, cron 입력, 기본 우선순위, `v1.AdminService/PutWorkflow` 등록 |
+| 선언·등록 | 단독 작업과 워크플로(부모 작업으로 DAG), 재시도·백오프, 실행·스케줄 제한 시간, CEL 동시성, 정적 속도 제한, **작업 단위 워커 라벨**(Go SDK의 v1 작업 옵션에는 없음 — deprecated v0 API에는 단계별 라벨이 있었다), cron·이벤트 트리거, cron 입력, 기본 우선순위, `v1.AdminService/PutWorkflow` 등록 |
 | 워커 런타임 | `Register`(라벨·slot_config·runtime_info), `ListenV2` 재연결 루프(백오프·오류 분류), 4초 heartbeat, 슬롯 세마포어, 작업별 취소 토큰, 패닉 포착, STARTED·COMPLETED·FAILED 보고, 재시도 불가 오류, 정상 종료(수신 중단 → Unsubscribe → 진행 중 작업 대기) |
 | 작업 컨텍스트 | 입력·부모 결과·메타데이터·재시도 횟수·ID 조회, `refresh_timeout`, `release_slot`, `log`, `put_stream`, `upsert_labels`, 하위 실행 트리거 |
 | 클라이언트 | 이벤트 `push`·`bulk_push`, 실행 `run_no_wait`·`run`(결과 대기)·`run_many`, 실행별 원하는 워커 라벨 |
@@ -152,7 +152,7 @@ client.events().push("approval.granted", &json!({"issue": "BLOG-12"}), PushOpts:
 | 분류 | 코드 | 동작 |
 |---|---|---|
 | 일시적 | 스트림 종료(EOF), Unavailable, Internal, DeadlineExceeded, ResourceExhausted | 무한 재시도 |
-| 치명적 | Unauthenticated, PermissionDenied, InvalidArgument, FailedPrecondition, NotFound | 워커 종료, 오류 반환 |
+| 치명적 | Unauthenticated, PermissionDenied, InvalidArgument, FailedPrecondition, NotFound, Unimplemented | 워커 종료, 오류 반환 |
 | 그 밖 | 나머지 | 연속 10회 실패 시 종료 |
 
 - heartbeat: 즉시 한 번, 이후 4초마다 `{worker_id, heartbeat_at=now}`. 실패는 로그만 남기고 계속 (`action_listener.go:61-109`).

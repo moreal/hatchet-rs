@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Both crates in this workspace (`hatchet-client` and `hatchet-proto`) share one
 version number and are released together.
 
-## [Unreleased]
+## Unreleased
 
 The first release. Nothing is published yet, so everything below is new.
 
