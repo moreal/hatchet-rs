@@ -1,4 +1,5 @@
 mod codegen;
+mod package_files;
 mod vendor;
 
 use std::path::PathBuf;
@@ -8,7 +9,8 @@ const USAGE: &str = "usage: cargo xtask <subcommand>
 
 subcommands:
   vendor-protos <tag>   copy api-contracts/ protos from the official Hatchet repository
-  codegen               regenerate crates/hatchet-proto/src/gen/ from api-contracts/";
+  codegen               regenerate crates/hatchet-proto/src/gen/ from api-contracts/
+  sync-package-files    copy the licences each publishable crate must package";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -23,6 +25,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some((subcommand, rest)) => match subcommand.as_str() {
             "vendor-protos" => vendor::run(rest, &workspace_root()),
             "codegen" => codegen::run(rest, &workspace_root()),
+            "sync-package-files" => package_files::run(rest, &workspace_root()),
             other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
         },
     }

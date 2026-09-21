@@ -28,6 +28,47 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo check --workspace --locked
       - run: cargo test --workspace --all-features --locked
+      # The dry-run in `package` only verifies the libraries; examples have no
+      # other gate.
+      - run: cargo build -p hatchet-client --examples --locked
+
+  features:
+    # `check` covers the default features and `--all-features`; these are the
+    # combinations in between, including the one with no TLS at all.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - "--no-default-features"
+          - "--no-default-features --features tls-ring"
+          - "--no-default-features --features tls-aws-lc,tls-webpki-roots"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p hatchet-client ${{ matrix.features }} --locked
+      - run: cargo test -p hatchet-client ${{ matrix.features }} --lib --locked
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --workspace --no-deps --all-features --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  package:
+    # Proves both crates are publishable. Nothing is uploaded: `--dry-run`
+    # stops at "aborting upload due to dry run".
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo publish --dry-run --workspace --locked
 
   integration:
     # The real engine, on both the baseline and the minimum supported version.

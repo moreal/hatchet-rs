@@ -53,5 +53,17 @@ Repo tasks run through `cargo xtask <subcommand>`:
 
 - `cargo xtask vendor-protos <tag>` copies the protos from the official repository into `api-contracts/` (never edit them by hand).
 - `cargo xtask codegen` regenerates `crates/hatchet-proto/src/gen/` (never edit it by hand; a test fails if it is stale).
+- `cargo xtask sync-package-files` refreshes the licence copies each publishable crate must carry
+  (cargo packages only files under a crate root), from the root `LICENSE-*` and `api-contracts/LICENSE`;
+  a test fails if a copy drifts.
 
 Proto update procedure: `vendor-protos <tag>` → `codegen` → all tests → commit.
+When the proto tag changes, `hatchet_proto::HATCHET_VERSION` must change with it — a test checks it
+against `api-contracts/VERSION`.
+
+Release readiness (nothing is published without the owner's approval):
+
+```sh
+cargo build -p hatchet-client --examples --locked
+cargo publish --dry-run --workspace --locked
+```

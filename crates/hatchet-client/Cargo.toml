@@ -6,6 +6,26 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://github.com/moreal/hatchet-rs"
+documentation = "https://docs.rs/hatchet-client"
+readme = "README.md"
+keywords = ["hatchet", "workflow", "task-queue", "grpc", "worker"]
+categories = ["api-bindings", "asynchronous", "network-programming"]
+# The integration tests need `hatchet-testkit`, an unpublished path
+# dev-dependency that cargo strips from the published manifest. Without this,
+# the packaged manifest keeps `[[test]]` targets that cannot resolve it.
+exclude = ["tests/**"]
+
+[features]
+default = ["tls-ring", "tls-native-roots"]
+# Crypto providers. At least one is needed for `TlsStrategy::Tls`/`Mtls`;
+# without one the crate still builds and those strategies fail at
+# `Client::new` with `Error::Config`.
+tls-ring = ["tonic/tls-ring"]
+tls-aws-lc = ["tonic/tls-aws-lc"]
+# Root stores. Native roots win when both are enabled.
+tls-native-roots = ["tonic/tls-native-roots"]
+tls-webpki-roots = ["tonic/tls-webpki-roots"]
 
 [dependencies]
 base64.workspace = true
@@ -17,10 +37,15 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "time"] }
 tokio-stream.workspace = true
 tokio-util.workspace = true
-tonic = { workspace = true, features = ["channel", "codegen", "gzip", "tls-ring", "tls-native-roots"] }
+tonic = { workspace = true, features = ["channel", "codegen", "gzip"] }
 tracing.workspace = true
 
 [dev-dependencies]
 hatchet-testkit = { path = "../hatchet-testkit" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "test-util", "time"] }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
+
+# The default features: one crypto provider and one root store. `--all-features`
+# would pull in aws-lc-rs (a C/cmake build) for no documentation gain.
+[package.metadata.docs.rs]
+features = ["tls-ring", "tls-native-roots"]

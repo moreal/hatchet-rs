@@ -26,6 +26,16 @@ pub use prost;
 pub use prost_types;
 pub use tonic;
 
+/// The Hatchet release whose protos this crate was generated from, as the git
+/// tag of the official repository — for example `"v0.107.0"`.
+///
+/// This is not the version of the engine you are talking to, and not this
+/// crate's own version: it says which `api-contracts/` snapshot the code under
+/// `src/gen/` came from. The exact commit is recorded in `api-contracts/VERSION`
+/// in the repository. For the oldest engine the SDK supports, see
+/// `hatchet_client::MIN_ENGINE_VERSION`.
+pub const HATCHET_VERSION: &str = "v0.107.0";
+
 /// Messages and services from the protos that declare no `package`.
 #[allow(missing_docs, clippy::all, rustdoc::all)]
 pub mod root {

@@ -18,6 +18,15 @@ pub const PROTO_FILES: [&str; 7] = [
     "v1/shared/trigger.proto",
 ];
 
+/// The `tag:` line of `api-contracts/VERSION`, which [`install`] wrote.
+#[cfg(test)]
+fn vendored_tag(version_file: &str) -> Option<&str> {
+    version_file
+        .lines()
+        .find_map(|line| line.strip_prefix("tag: "))
+        .map(str::trim)
+}
+
 pub fn run(args: &[String], workspace_root: &Path) -> Result<(), String> {
     let [tag] = args else {
         return Err("usage: cargo xtask vendor-protos <tag>".to_string());
@@ -180,5 +189,41 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let err = run(&[], root.path()).unwrap_err();
         assert!(err.contains("usage"), "{err}");
+    }
+
+    #[test]
+    fn vendored_tag_reads_the_tag_line() {
+        let version = "tag: v0.107.0\ncommit: 22e6fc9\nsource: x\n";
+        assert_eq!(vendored_tag(version), Some("v0.107.0"));
+        assert_eq!(vendored_tag("commit: 22e6fc9\n"), None);
+    }
+
+    /// `hatchet_proto::HATCHET_VERSION` states which upstream release the
+    /// committed protos came from, so it must agree with `VERSION`.
+    ///
+    /// The constant is read out of the source text rather than by depending on
+    /// `hatchet-proto`: a dev-dependency would make `cargo test -p xtask`
+    /// compile the whole generated prost/tonic crate to read one string.
+    #[test]
+    fn hatchet_version_constant_matches_the_vendored_tag() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let version = fs::read_to_string(root.join("api-contracts/VERSION")).unwrap();
+        let tag = vendored_tag(&version).expect("api-contracts/VERSION has a tag line");
+
+        let source = fs::read_to_string(root.join("crates/hatchet-proto/src/lib.rs")).unwrap();
+        let declared = source
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("pub const HATCHET_VERSION: &str = ")
+            })
+            .and_then(|rest| rest.trim_end_matches(';').trim().strip_prefix('"'))
+            .and_then(|rest| rest.strip_suffix('"'))
+            .expect("hatchet-proto declares HATCHET_VERSION as a string literal");
+
+        assert_eq!(
+            declared, tag,
+            "hatchet_proto::HATCHET_VERSION is stale; api-contracts/VERSION says {tag}"
+        );
     }
 }

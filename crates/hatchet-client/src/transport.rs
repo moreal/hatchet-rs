@@ -1,11 +1,24 @@
 //! The gRPC channel: TLS, keepalive, and the bearer-token interceptor.
+//!
+//! TLS is cfg-split in two layers, because tonic's own TLS items are behind
+//! its features and calling one that is not compiled in is a build error:
+//!
+//! 1. A crypto provider (`tls-ring` or `tls-aws-lc`) gates the whole TLS code
+//!    path. Without one, nothing from `tonic::transport`'s TLS module is named
+//!    here and [`TlsStrategy::Tls`]/[`TlsStrategy::Mtls`] fail with
+//!    [`Error::Config`].
+//! 2. Inside it, the root store follows `tls-native-roots` (preferred) or
+//!    `tls-webpki-roots`. With neither, the caller must supply a CA file.
 
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
 use std::path::Path;
 use std::time::Duration;
 
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+use tonic::transport::{Certificate, ClientTlsConfig, Identity};
+use tonic::transport::{Channel, Endpoint};
 
 use crate::config::strip_scheme;
 use crate::{ClientConfig, Error, Result, TlsStrategy};
@@ -55,28 +68,53 @@ impl tonic::service::Interceptor for AuthInterceptor {
 
 /// Builds the lazily-connecting channel. Must be called inside a tokio runtime.
 pub(crate) fn connect(config: &ClientConfig) -> Result<GrpcService> {
-    let transport_error = |source| Error::Transport {
-        address: config.host_port().to_string(),
-        source,
-    };
-
     warn_on_scheme_mismatch(config);
 
-    let mut endpoint = Endpoint::from_shared(endpoint_uri(config))
-        .map_err(transport_error)?
+    let endpoint = Endpoint::from_shared(endpoint_uri(config))
+        .map_err(|source| transport_error(config, source))?
         .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
         .keep_alive_timeout(KEEPALIVE_TIMEOUT)
         .keep_alive_while_idle(true)
         .connect_timeout(CONNECT_TIMEOUT);
-    if let Some(tls) = tls_config(config)? {
-        endpoint = endpoint.tls_config(tls).map_err(transport_error)?;
-    }
+    let endpoint = with_tls(endpoint, config)?;
 
     let interceptor = AuthInterceptor::new(config.token())?;
     Ok(InterceptedService::new(
         endpoint.connect_lazy(),
         interceptor,
     ))
+}
+
+fn transport_error(config: &ClientConfig, source: tonic::transport::Error) -> Error {
+    Error::Transport {
+        address: config.host_port().to_string(),
+        source,
+    }
+}
+
+/// Applies the TLS strategy to `endpoint`, when this build can.
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+fn with_tls(endpoint: Endpoint, config: &ClientConfig) -> Result<Endpoint> {
+    match tls_config(config)? {
+        Some(tls) => endpoint
+            .tls_config(tls)
+            .map_err(|source| transport_error(config, source)),
+        None => Ok(endpoint),
+    }
+}
+
+/// Without a crypto provider there is no TLS to apply: plaintext passes
+/// through and anything else is a configuration error.
+#[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc")))]
+fn with_tls(endpoint: Endpoint, config: &ClientConfig) -> Result<Endpoint> {
+    match config.tls_strategy() {
+        TlsStrategy::None => Ok(endpoint),
+        TlsStrategy::Tls | TlsStrategy::Mtls => Err(Error::Config(
+            "this hatchet-client was built without a TLS feature; enable the `tls-ring` or \
+             `tls-aws-lc` feature, or set HATCHET_CLIENT_TLS_STRATEGY=none"
+                .to_string(),
+        )),
+    }
 }
 
 fn endpoint_uri(config: &ClientConfig) -> String {
@@ -109,6 +147,7 @@ fn warn_on_scheme_mismatch(config: &ClientConfig) {
     }
 }
 
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
 fn tls_config(config: &ClientConfig) -> Result<Option<ClientTlsConfig>> {
     if config.tls_strategy() == TlsStrategy::None {
         return Ok(None);
@@ -117,7 +156,7 @@ fn tls_config(config: &ClientConfig) -> Result<Option<ClientTlsConfig>> {
     let mut tls = ClientTlsConfig::new().domain_name(config.tls_server_name());
     tls = match config.tls_root_ca_file() {
         Some(path) => tls.ca_certificate(Certificate::from_pem(read(path)?)),
-        None => tls.with_native_roots(),
+        None => with_default_roots(tls)?,
     };
 
     if config.tls_strategy() == TlsStrategy::Mtls {
@@ -131,6 +170,40 @@ fn tls_config(config: &ClientConfig) -> Result<Option<ClientTlsConfig>> {
     Ok(Some(tls))
 }
 
+/// The root store to verify the engine against when no CA file is given.
+/// Native roots are preferred; webpki roots are the fallback.
+#[cfg(all(
+    any(feature = "tls-ring", feature = "tls-aws-lc"),
+    feature = "tls-native-roots"
+))]
+fn with_default_roots(tls: ClientTlsConfig) -> Result<ClientTlsConfig> {
+    Ok(tls.with_native_roots())
+}
+
+#[cfg(all(
+    any(feature = "tls-ring", feature = "tls-aws-lc"),
+    not(feature = "tls-native-roots"),
+    feature = "tls-webpki-roots"
+))]
+fn with_default_roots(tls: ClientTlsConfig) -> Result<ClientTlsConfig> {
+    Ok(tls.with_webpki_roots())
+}
+
+#[cfg(all(
+    any(feature = "tls-ring", feature = "tls-aws-lc"),
+    not(feature = "tls-native-roots"),
+    not(feature = "tls-webpki-roots")
+))]
+fn with_default_roots(_tls: ClientTlsConfig) -> Result<ClientTlsConfig> {
+    Err(Error::Config(
+        "this hatchet-client was built without a TLS root store; enable the \
+         `tls-native-roots` or `tls-webpki-roots` feature, or set \
+         HATCHET_CLIENT_TLS_ROOT_CA_FILE"
+            .to_string(),
+    ))
+}
+
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
 fn read(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| Error::Config(format!("reading {}: {e}", path.display())))
 }
@@ -191,44 +264,95 @@ mod tests {
         assert_eq!(endpoint_uri(&config), "http://engine:7077");
     }
 
-    #[test]
-    fn no_tls_config_for_plaintext() {
-        assert!(
-            tls_config(&resolve(config(TlsStrategy::None)))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn tls_uses_system_roots_when_no_ca_is_given() {
-        let tls = tls_config(&resolve(config(TlsStrategy::Tls)))
-            .unwrap()
-            .unwrap();
-        let debug = format!("{tls:?}");
-        assert!(debug.contains("with_native_roots: true"), "{debug}");
-        assert!(debug.contains(r#"domain: Some("localhost")"#), "{debug}");
-    }
-
-    #[test]
-    fn mtls_without_a_client_certificate_is_a_config_error() {
-        let err = tls_config(&resolve(config(TlsStrategy::Mtls))).unwrap_err();
-        assert!(matches!(err, Error::Config(_)), "{err:?}");
-        assert!(
-            err.to_string().contains("HATCHET_CLIENT_TLS_CERT_FILE"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn an_unreadable_ca_file_is_a_config_error_naming_the_file() {
-        let config = resolve(config(TlsStrategy::Tls).tls_root_ca_file("/nonexistent/ca.pem"));
-        let err = tls_config(&config).unwrap_err();
-        assert!(err.to_string().contains("/nonexistent/ca.pem"), "{err}");
-    }
-
     #[tokio::test]
     async fn connect_is_lazy_and_succeeds_without_an_engine() {
         connect(&resolve(config(TlsStrategy::None))).unwrap();
+    }
+
+    /// Everything that names [`tls_config`], which exists only when a crypto
+    /// provider is compiled in.
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+    mod with_a_crypto_provider {
+        use super::*;
+
+        #[test]
+        fn no_tls_config_for_plaintext() {
+            assert!(
+                tls_config(&resolve(config(TlsStrategy::None)))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[cfg(feature = "tls-native-roots")]
+        #[test]
+        fn tls_uses_system_roots_when_no_ca_is_given() {
+            let tls = tls_config(&resolve(config(TlsStrategy::Tls)))
+                .unwrap()
+                .unwrap();
+            let debug = format!("{tls:?}");
+            assert!(debug.contains("with_native_roots: true"), "{debug}");
+            assert!(debug.contains(r#"domain: Some("localhost")"#), "{debug}");
+        }
+
+        #[cfg(all(not(feature = "tls-native-roots"), feature = "tls-webpki-roots"))]
+        #[test]
+        fn tls_falls_back_to_webpki_roots_when_no_ca_is_given() {
+            let tls = tls_config(&resolve(config(TlsStrategy::Tls)))
+                .unwrap()
+                .unwrap();
+            let debug = format!("{tls:?}");
+            assert!(debug.contains("with_webpki_roots: true"), "{debug}");
+            assert!(debug.contains(r#"domain: Some("localhost")"#), "{debug}");
+        }
+
+        #[cfg(not(any(feature = "tls-native-roots", feature = "tls-webpki-roots")))]
+        #[test]
+        fn without_a_roots_feature_tls_needs_a_ca_file() {
+            let err = tls_config(&resolve(config(TlsStrategy::Tls))).unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{err:?}");
+            assert!(err.to_string().contains("tls-native-roots"), "{err}");
+            assert!(
+                err.to_string().contains("HATCHET_CLIENT_TLS_ROOT_CA_FILE"),
+                "{err}"
+            );
+        }
+
+        /// The roots are resolved before the client identity, so this needs a
+        /// build that has some default root store.
+        #[cfg(any(feature = "tls-native-roots", feature = "tls-webpki-roots"))]
+        #[test]
+        fn mtls_without_a_client_certificate_is_a_config_error() {
+            let err = tls_config(&resolve(config(TlsStrategy::Mtls))).unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{err:?}");
+            assert!(
+                err.to_string().contains("HATCHET_CLIENT_TLS_CERT_FILE"),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn an_unreadable_ca_file_is_a_config_error_naming_the_file() {
+            let config = resolve(config(TlsStrategy::Tls).tls_root_ca_file("/nonexistent/ca.pem"));
+            let err = tls_config(&config).unwrap_err();
+            assert!(err.to_string().contains("/nonexistent/ca.pem"), "{err}");
+        }
+    }
+
+    /// A build with no crypto provider still connects in plaintext, and says
+    /// why it cannot do TLS.
+    #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc")))]
+    mod without_a_crypto_provider {
+        use super::*;
+
+        #[test]
+        fn tls_is_a_config_error_naming_the_features() {
+            for strategy in [TlsStrategy::Tls, TlsStrategy::Mtls] {
+                let err = connect(&resolve(config(strategy))).unwrap_err();
+                assert!(matches!(err, Error::Config(_)), "{err:?}");
+                assert!(err.to_string().contains("tls-ring"), "{err}");
+                assert!(err.to_string().contains("tls-aws-lc"), "{err}");
+            }
+        }
     }
 }

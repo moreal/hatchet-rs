@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://github.com/moreal/hatchet-rs"
+documentation = "https://docs.rs/hatchet-proto"
+readme = "README.md"
+keywords = ["hatchet", "grpc", "protobuf", "prost", "tonic"]
+categories = ["api-bindings", "network-programming"]
 
 [features]
 # Generated tonic server traits, for building mock engines in tests.
@@ -21,3 +26,6 @@ tonic-prost.workspace = true
 http.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 tower.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
