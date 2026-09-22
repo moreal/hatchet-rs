@@ -21,7 +21,8 @@ use hatchet_client::hatchet_proto::v1::{
     durable_task_request, durable_task_response,
 };
 use hatchet_client::{
-    Client, Condition, RunOpts, ShutdownHandle, Task, TaskBuilder, TlsStrategy, any_of,
+    Client, Condition, EvictionPolicy, RunOpts, ShutdownHandle, Task, TaskBuilder, TlsStrategy,
+    any_of,
 };
 use hatchet_testkit::MockEngine;
 use serde_json::{Value, json};
@@ -42,7 +43,14 @@ fn client_for(engine: &MockEngine) -> Client {
 
 /// Awaits `future`, or fails the test rather than hanging the suite.
 async fn within<F: Future>(future: F) -> F::Output {
-    tokio::time::timeout(NEVER, future)
+    within_for(NEVER, future).await
+}
+
+/// [`within`] with a bound of its own, for the one wait that is *meant* to
+/// take longer than [`NEVER`]: the eviction manager's ten-second capacity
+/// floor, waited out on a paused clock.
+async fn within_for<F: Future>(limit: Duration, future: F) -> F::Output {
+    tokio::time::timeout(limit, future)
         .await
         .expect("timed out")
 }
@@ -1609,4 +1617,282 @@ async fn spawn_many_refuses_a_child_key_shared_by_every_child() {
     assert_eq!(sent[0].trigger_opts[0].child_index, Some(0));
 
     running.stop().await.expect("the worker stops cleanly");
+}
+
+/// Criterion 4: a durable run that sits in a wait past its TTL is handed back
+/// to the engine — and what that frees is a real slot, not just a number.
+#[tokio::test]
+async fn a_wait_past_its_ttl_is_evicted_the_run_is_dropped_and_the_slot_comes_back() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let (observed, mut observations) = mpsc::unbounded_channel();
+
+    let parked = TaskBuilder::<Value, Value>::new("parked")
+        // Well under the manager's one-second tick, so the first tick after
+        // the wait begins already finds it due.
+        .eviction_policy(EvictionPolicy::ttl(Duration::from_millis(200)))
+        .durable_handler(move |ctx, _input: Value| {
+            let observed = observed.clone();
+            async move {
+                let _ = observed.send(("started", ctx.task_run_id().to_string()));
+                // The wait ends with the run's cancellation rather than with
+                // an event: the error is reported here rather than with `?`
+                // so the test can read it.
+                let event = ctx.wait_for_event("approve").await;
+                let _ = observed.send((
+                    "woke",
+                    event.err().map_or_else(
+                        || "an event".to_string(),
+                        |error| error.message().to_string(),
+                    ),
+                ));
+                Ok(json!({}))
+            }
+        });
+
+    let worker = client
+        .worker("evicting")
+        // One slot, so "the slot came back" is observable: the second run
+        // cannot start until the first gives it up.
+        .durable_slots(1)
+        .register(&parked)
+        .build()
+        .await
+        .expect("the mock accepts the registration");
+    let running = spawn(worker);
+    engine.wait_for_durable_streams(1).await;
+    engine.push_action(AssignedAction {
+        durable_task_invocation_count: Some(1),
+        ..start_action("run-1", "dev_parked:parked")
+    });
+    assert_eq!(
+        within(observations.recv()).await.unwrap(),
+        ("started", "run-1".to_string()),
+    );
+
+    // 1. The worker asks the engine to take the invocation back, and says
+    //    what it was parked on.
+    let evict = within(engine.expect_evict_invocation()).await;
+    assert_eq!(evict.durable_task_external_id, "run-1");
+    assert_eq!(evict.invocation_count, 1);
+    let reason = evict.reason.unwrap_or_default();
+    assert!(reason.contains("TTL"), "{reason}");
+    assert!(
+        reason.contains("approve"),
+        "the reason names what it was waiting on: {reason}",
+    );
+
+    // 2. The handler really stopped: it woke out of its wait with the
+    //    cancellation, not with an event.
+    let (what, detail) = within(observations.recv()).await.unwrap();
+    assert_eq!(what, "woke");
+    assert!(detail.contains("cancelled"), "{detail}");
+
+    // 3. The slot is free again — which the second run proves by starting.
+    engine.push_action(AssignedAction {
+        durable_task_invocation_count: Some(1),
+        ..start_action("run-2", "dev_parked:parked")
+    });
+    assert_eq!(
+        within(observations.recv()).await.unwrap(),
+        ("started", "run-2".to_string()),
+    );
+
+    // 4. …and the evicted run said nothing on its way out: it belongs to the
+    //    engine now, exactly as a cancelled one does. The control is run-2,
+    //    whose own report *did* arrive in the same window.
+    within(wait_for_report(
+        &engine,
+        "run-2",
+        StepActionEventType::StepEventTypeStarted,
+    ))
+    .await;
+    assert!(
+        !reported(
+            &engine,
+            "run-1",
+            StepActionEventType::StepEventTypeCompleted
+        ),
+        "an evicted run reports no completion",
+    );
+    assert!(
+        !reported(&engine, "run-1", StepActionEventType::StepEventTypeFailed),
+        "an evicted run reports no failure either",
+    );
+
+    running.stop().await.expect("the worker stops cleanly");
+}
+
+/// The other half of the rule: a worker whose every durable slot is held by a
+/// waiting run hands one back even though nothing is near its TTL — but only
+/// after the run has waited out the floor that tells congestion from a burst.
+#[tokio::test(start_paused = true)]
+async fn a_full_worker_hands_back_a_waiting_run_so_the_next_one_can_start() {
+    let _pin = hatchet_testkit::pin_paused_clock();
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let (observed, mut observations) = mpsc::unbounded_channel();
+
+    let parked = TaskBuilder::<Value, Value>::new("parked")
+        // An hour: nothing here is ever evicted on time, so an eviction can
+        // only be the capacity rule.
+        .eviction_policy(
+            EvictionPolicy::ttl(Duration::from_secs(3600)).allow_capacity_eviction(true),
+        )
+        .durable_handler(move |ctx, _input: Value| {
+            let observed = observed.clone();
+            async move {
+                let _ = observed.send(ctx.task_run_id().to_string());
+                ctx.wait_for_event("approve").await?;
+                Ok(json!({}))
+            }
+        });
+
+    let worker = client
+        .worker("crowded")
+        .durable_slots(1)
+        .register(&parked)
+        .build()
+        .await
+        .expect("the mock accepts the registration");
+    let running = spawn(worker);
+    engine.wait_for_durable_streams(1).await;
+    engine.push_action(AssignedAction {
+        durable_task_invocation_count: Some(1),
+        ..start_action("run-1", "dev_parked:parked")
+    });
+    assert_eq!(within(observations.recv()).await.unwrap(), "run-1");
+    // The wait is what makes it a *waiting* run rather than a busy one.
+    wait_fors_reaching(&engine, 1).await;
+
+    // The second run has nowhere to go: one durable slot, and run-1 has it.
+    engine.push_action(AssignedAction {
+        durable_task_invocation_count: Some(1),
+        ..start_action("run-2", "dev_parked:parked")
+    });
+
+    // The floor is ten seconds, so this takes longer than `NEVER` — in
+    // virtual time, which the paused clock spends in milliseconds.
+    let evict = within_for(Duration::from_secs(120), engine.expect_evict_invocation()).await;
+    assert_eq!(evict.durable_task_external_id, "run-1");
+    let reason = evict.reason.unwrap_or_default();
+    assert!(reason.contains("capacity"), "{reason}");
+    assert!(reason.contains("approve"), "{reason}");
+    assert_eq!(
+        within_for(Duration::from_secs(120), observations.recv())
+            .await
+            .unwrap(),
+        "run-2",
+        "the run that was queued starts on the slot the eviction freed",
+    );
+
+    running.stop().await.expect("the worker stops cleanly");
+}
+
+/// The manager acts on policies and nothing else. The negative — a durable
+/// task with no policy is never handed back — is measured in the same window,
+/// on the same worker and the same manager, as one that is.
+#[tokio::test(start_paused = true)]
+async fn a_durable_task_with_no_eviction_policy_is_never_evicted() {
+    let _pin = hatchet_testkit::pin_paused_clock();
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let (observed, mut observations) = mpsc::unbounded_channel();
+
+    let park = |name: &str, policy: Option<EvictionPolicy>| {
+        let observed = observed.clone();
+        let builder = TaskBuilder::<Value, Value>::new(name);
+        let builder = match policy {
+            Some(policy) => builder.eviction_policy(policy),
+            None => builder,
+        };
+        builder.durable_handler(move |ctx, _input: Value| {
+            let observed = observed.clone();
+            async move {
+                let _ = observed.send(ctx.task_run_id().to_string());
+                ctx.wait_for_event("approve").await?;
+                Ok(json!({}))
+            }
+        })
+    };
+    let impatient = park(
+        "impatient",
+        Some(EvictionPolicy::ttl(Duration::from_millis(200))),
+    );
+    let patient = park("patient", None);
+
+    let worker = client
+        .worker("mixed")
+        .register(&impatient)
+        .register(&patient)
+        .build()
+        .await
+        .expect("the mock accepts the registration");
+    let running = spawn(worker);
+    engine.wait_for_durable_streams(1).await;
+    engine.push_action(AssignedAction {
+        durable_task_invocation_count: Some(1),
+        ..start_action("run-1", "dev_impatient:impatient")
+    });
+    engine.push_action(AssignedAction {
+        durable_task_invocation_count: Some(1),
+        ..start_action("run-2", "dev_patient:patient")
+    });
+    let mut started = vec![
+        within(observations.recv()).await.unwrap(),
+        within(observations.recv()).await.unwrap(),
+    ];
+    started.sort();
+    assert_eq!(started, ["run-1", "run-2"]);
+    // Both are parked on the engine, which is the only state either rule
+    // looks at.
+    wait_fors_reaching(&engine, 2).await;
+
+    // The one with a policy goes, which dates the window: everything from
+    // here on is time in which the other one could have gone too.
+    let evict = within(engine.expect_evict_invocation()).await;
+    assert_eq!(evict.durable_task_external_id, "run-1");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let evicted: Vec<String> = engine
+        .evict_invocations()
+        .into_iter()
+        .map(|evict| evict.durable_task_external_id)
+        .collect();
+    assert!(
+        evicted.iter().all(|id| id == "run-1"),
+        "only the run whose task declared a policy was handed back: {evicted:?}",
+    );
+    assert!(
+        !reported(&engine, "run-2", StepActionEventType::StepEventTypeFailed),
+        "and the run with no policy is still waiting, not failed",
+    );
+
+    running.stop().await.expect("the worker stops cleanly");
+}
+
+/// Criterion 5, as the plan rewrote it: this SDK's floor *is* the eviction
+/// minimum, so an engine too old to evict is refused outright rather than run
+/// with the policies quietly ignored — a stronger guarantee than a warning.
+#[tokio::test]
+async fn an_engine_below_the_sdks_floor_is_refused_rather_than_run_without_eviction() {
+    let engine = MockEngine::start().await;
+    engine.set_version("v0.79.0");
+    let client = client_for(&engine);
+    let parked = TaskBuilder::<Value, Value>::new("parked")
+        .eviction_policy(EvictionPolicy::default())
+        .durable_handler(|ctx, _input: Value| async move {
+            ctx.cancelled().await;
+            Ok(json!({}))
+        });
+
+    let error = client
+        .worker("old-engine")
+        .register(&parked)
+        .build()
+        .await
+        .expect_err("v0.79.0 is below the SDK's minimum");
+    assert!(
+        matches!(error, hatchet_client::Error::UnsupportedEngine { .. }),
+        "{error:?}",
+    );
 }

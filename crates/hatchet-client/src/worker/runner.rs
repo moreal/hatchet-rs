@@ -21,6 +21,7 @@ use super::events;
 use crate::context::Slot;
 use crate::declare::RegisteredAction;
 use crate::durable::DurableInvocation;
+use crate::durable::eviction::EvictionBook;
 use crate::durable::stream::DurableStream;
 use crate::{Client, Context, TaskError};
 
@@ -91,6 +92,10 @@ struct Run {
 pub(crate) struct DurableSetup {
     pub(crate) slots: usize,
     pub(crate) stream: DurableStream,
+    /// The worker's eviction ledger, when any registered durable task carries
+    /// a policy. `None` keeps the whole mechanism out of the way: no run is
+    /// recorded, no wait is counted, and no manager is running to read it.
+    pub(crate) eviction: Option<Arc<EvictionBook>>,
     /// What `Dispatcher/GetVersion` said when the worker was built, carried on
     /// to every durable invocation: the gate on
     /// [`DurableContext::spawn`](crate::DurableContext::spawn) can only be
@@ -106,6 +111,7 @@ struct DurableRuntime {
     slots: Arc<Semaphore>,
     stream: DurableStream,
     engine_version: Arc<str>,
+    eviction: Option<Arc<EvictionBook>>,
 }
 
 impl From<DurableSetup> for DurableRuntime {
@@ -114,6 +120,7 @@ impl From<DurableSetup> for DurableRuntime {
             slots: Arc::new(Semaphore::new(setup.slots)),
             stream: setup.stream,
             engine_version: setup.engine_version,
+            eviction: setup.eviction,
         }
     }
 }
@@ -242,10 +249,12 @@ impl Runner {
     /// Asks one run to stop, by `task_run_external_id`: the token fires and
     /// the run's terminal event is suppressed, because a cancelled run belongs
     /// to the engine. This is the path an engine-sent `CANCEL_STEP_RUN` takes,
-    /// and the one a `server_evict` on the durable stream takes too.
+    /// the one a `server_evict` on the durable stream takes, and the one the
+    /// worker's own eviction manager takes once the engine has acknowledged an
+    /// eviction it asked for.
     pub(crate) fn cancel(&self, id: &str) {
         if self.inner.cancel_run(id) {
-            tracing::debug!(task_run_external_id = %id, "the engine cancelled a run");
+            tracing::debug!(task_run_external_id = %id, "a run was asked to stop");
         } else {
             // Routine: the engine cancels a run this worker never had, or one
             // it has already finished.
@@ -496,7 +505,12 @@ async fn execute(
             action.action_id
         )));
     };
-    let durable = if registered.durable {
+    // The ledger entry is held in *this* frame, so the eviction book gives the
+    // run up however this frame ends — including the drop a killed run's
+    // future takes. Tying it to the durable invocation instead would leave a
+    // handler that leaked a `Context` clone counting towards capacity for
+    // ever, exactly as it once could have kept a slot.
+    let (durable, _registration) = if registered.durable {
         let Some(runtime) = inner.durable.as_ref() else {
             // A durable action on a worker with no durable stream: the handler
             // would stop for ever on its first wait, so fail it plainly.
@@ -508,14 +522,30 @@ async fn execute(
         // The engine leaves the count out on the first invocation
         // (`sdks/go/client.go:390-396`), and 0 means the same thing.
         let invocation_count = action.durable_task_invocation_count.unwrap_or(1).max(1);
-        Some(Arc::new(DurableInvocation::new(
-            runtime.stream.clone(),
-            action.task_run_external_id.clone(),
-            invocation_count,
-            Arc::clone(&runtime.engine_version),
-        )))
+        // On the books before the handler starts, and off them when this
+        // frame ends however it ends. Every durable run is recorded, policy
+        // or not: capacity pressure is measured in occupied durable slots,
+        // and a run with no policy occupies one just the same — it is simply
+        // never chosen (`durable::eviction::EvictionBook::candidate`).
+        let registration = runtime.eviction.as_ref().map(|book| {
+            book.take_on(
+                &action.task_run_external_id,
+                invocation_count,
+                registered.eviction_policy.clone(),
+            )
+        });
+        (
+            Some(Arc::new(DurableInvocation::new(
+                runtime.stream.clone(),
+                action.task_run_external_id.clone(),
+                invocation_count,
+                Arc::clone(&runtime.engine_version),
+                runtime.eviction.clone(),
+            ))),
+            registration,
+        )
     } else {
-        None
+        (None, None)
     };
     let handler = registered.handler;
     let context = match Context::new(

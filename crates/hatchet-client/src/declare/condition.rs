@@ -408,6 +408,38 @@ impl ConditionSet {
     fn conditions(&self) -> impl Iterator<Item = &Condition> {
         self.groups.iter().flatten()
     }
+
+    /// What a durable wait on this set is waiting on, as a kind and one
+    /// resource — `("user_event", "approve")`, `("sleep", "sleep:5000ms")`.
+    ///
+    /// It goes into the reason an eviction carries, which is what a dashboard
+    /// and the engine's log show, so the official SDKs' words are used:
+    /// `sleep`, `user_event`, `parent`, and `wait_for` for a set that mixes
+    /// them (`sdks/go/pkg/worker/context.go:1203`). The resource is the first
+    /// readable key in sorted order — a stable choice rather than an arbitrary
+    /// one, since a set has no order the handler chose.
+    pub(crate) fn wait_kind(&self) -> (&'static str, String) {
+        let mut kind: Option<&'static str> = None;
+        let mut keys: Vec<String> = Vec::new();
+        for condition in self.conditions() {
+            let this = match condition.kind {
+                Kind::Sleep(_) => "sleep",
+                Kind::Event(_) => "user_event",
+                Kind::Parent(_) => "parent",
+            };
+            kind = Some(match kind {
+                Some(seen) if seen != this => "wait_for",
+                Some(seen) => seen,
+                None => this,
+            });
+            keys.push(condition.readable_data_key());
+        }
+        keys.sort();
+        (
+            kind.unwrap_or("wait_for"),
+            keys.into_iter().next().unwrap_or_default(),
+        )
+    }
 }
 
 impl From<Condition> for ConditionSet {
@@ -1266,6 +1298,46 @@ mod tests {
             assert!(reason.contains(expected), "{reason} (expected {expected})");
             assert!(reason.contains("blank"), "{reason}");
         }
+    }
+
+    #[test]
+    fn a_wait_is_named_after_what_it_is_waiting_on() {
+        assert_eq!(
+            ConditionSet::from(Condition::on_event("approve")).wait_kind(),
+            ("user_event", "approve".to_string()),
+        );
+        assert_eq!(
+            ConditionSet::from(Condition::sleep(Duration::from_secs(5))).wait_kind(),
+            ("sleep", "sleep:5000ms".to_string()),
+        );
+        assert_eq!(
+            ConditionSet::from(Condition::parent_by_name("fetch")).wait_kind(),
+            ("parent", "fetch".to_string()),
+        );
+        // Two of a kind stay that kind, and the resource is the first key in
+        // sorted order however the set was written.
+        assert_eq!(
+            ConditionSet::from(any_of([
+                Condition::on_event("zebra"),
+                Condition::on_event("aardvark"),
+            ]))
+            .wait_kind(),
+            ("user_event", "aardvark".to_string()),
+        );
+        // A mixed set is neither.
+        assert_eq!(
+            ConditionSet::from(any_of([
+                Condition::on_event("approve"),
+                Condition::sleep(Duration::from_secs(5)),
+            ]))
+            .wait_kind()
+            .0,
+            "wait_for",
+        );
+        assert_eq!(
+            ConditionSet::default().wait_kind(),
+            ("wait_for", String::new()),
+        );
     }
 
     #[test]

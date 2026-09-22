@@ -1,7 +1,7 @@
 //! Controlling runs that already exist: cancelling, replaying, and asking
 //! what happened.
 
-use hatchet_proto::root::SubscribeToWorkflowEventsRequest;
+use hatchet_proto::root::{RestoreEvictedTaskRequest, SubscribeToWorkflowEventsRequest};
 use hatchet_proto::v1::{CancelTasksRequest, GetRunDetailsRequest, ReplayTasksRequest};
 use tonic::Code;
 
@@ -161,6 +161,75 @@ impl RunsClient {
         })
         .await?;
         Ok(response.into_inner().replayed_tasks)
+    }
+
+    /// Asks the engine to queue an **evicted** task run again, now.
+    ///
+    /// A task run is evicted when the worker holding it hands it back while it
+    /// waits, because of the
+    /// [`EvictionPolicy`](crate::EvictionPolicy) its task declared. The engine
+    /// queues such a run again by itself as soon as what it was waiting for
+    /// happens — measured at 40 to 60 milliseconds after the event — so this
+    /// is for the other case: an operator unsticking a run whose wait may
+    /// never end.
+    ///
+    /// **`task_run_id` is a task run id, not a workflow run id** — a
+    /// [`TaskRunDetail::id`](crate::TaskRunDetail::id), which
+    /// [`details`](RunsClient::details) hands back through
+    /// [`RunDetails::tasks`](crate::RunDetails::tasks). The same detail's
+    /// [`is_evicted`](crate::TaskRunDetail::is_evicted) is how to tell an
+    /// evicted task run from a running one: an evicted one's status stays
+    /// [`RunStatus::Running`](crate::RunStatus::Running).
+    ///
+    /// # The answer is not proof
+    ///
+    /// It is the engine's `requeued` flag, and both supported versions were
+    /// measured answering `true` **unconditionally** — including for a random
+    /// UUID naming no run at all. So a `true` says the call was accepted, not
+    /// that anything was queued; read
+    /// [`details`](RunsClient::details) to learn what actually happened. It is
+    /// returned rather than swallowed because the engine may one day mean
+    /// something by it.
+    ///
+    /// # Retries
+    ///
+    /// Like every unary call, one whose answer is lost to a transport error is
+    /// retried. Queueing a run that is already queued is what the engine was
+    /// measured doing anyway, so a repeat costs nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `task_run_id` is blank — checked before
+    /// any call — and [`Error::Grpc`] when the call fails.
+    ///
+    /// ```no_run
+    /// # async fn example(client: hatchet_client::Client) -> hatchet_client::Result<()> {
+    /// # let run_id = "d627fab0-385f-4eb4-98f9-59a783bc8631";
+    /// let details = client.runs().details(run_id).await?;
+    /// for (_name, task) in details.tasks() {
+    ///     if task.is_evicted() {
+    ///         client.runs().restore_evicted(task.id()).await?;
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn restore_evicted(&self, task_run_id: &str) -> Result<bool> {
+        if task_run_id.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "a task run id must not be blank".to_string(),
+            ));
+        }
+        let request = RestoreEvictedTaskRequest {
+            task_run_external_id: task_run_id.to_string(),
+        };
+        let response = retry::unary(|| {
+            let mut dispatcher = self.client.dispatcher_grpc();
+            let request = retry::timed(request.clone());
+            async move { dispatcher.restore_evicted_task(request).await }
+        })
+        .await?;
+        Ok(response.into_inner().requeued)
     }
 
     /// What the engine remembers about the run called `run_id`.

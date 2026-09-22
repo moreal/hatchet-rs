@@ -15,7 +15,7 @@ use serde_json::Value;
 use super::{
     Concurrency, ConditionSet, DesiredLabel, Idempotency, Priority, RateLimit, StickyStrategy,
 };
-use crate::{Context, DurableContext, TaskError};
+use crate::{Context, DurableContext, EvictionPolicy, TaskError};
 
 /// A handler with its input and output types erased at the JSON boundary,
 /// so the worker can run any task without knowing its types.
@@ -45,6 +45,9 @@ pub(crate) struct TaskOptions {
     pub(crate) wait_for: ConditionSet,
     pub(crate) skip_if: ConditionSet,
     pub(crate) cancel_if: ConditionSet,
+    /// When a waiting run of this task may be handed back to the engine.
+    /// Worker-side only: it is never sent anywhere.
+    pub(crate) eviction_policy: Option<EvictionPolicy>,
 }
 
 /// Options that belong to a workflow as a whole: how it is triggered and
@@ -95,6 +98,9 @@ pub(crate) struct TaskDef {
 pub(crate) struct RegisteredAction {
     pub(crate) handler: ErasedHandler,
     pub(crate) durable: bool,
+    /// The policy the task declared, if any: the worker's eviction book reads
+    /// it when this action is assigned.
+    pub(crate) eviction_policy: Option<EvictionPolicy>,
 }
 
 /// Configures a task before its handler is attached.
@@ -431,6 +437,42 @@ impl<I, O> TaskBuilder<I, O> {
     /// ```
     pub fn idempotency(mut self, idempotency: Idempotency) -> Self {
         self.standalone.idempotency = Some(idempotency);
+        self
+    }
+
+    /// Lets this task's runs be handed back to the engine while they wait.
+    ///
+    /// **Durable tasks only.** A policy on an ordinary
+    /// [`handler`](Self::handler) is an
+    /// [`Error::InvalidDeclaration`](crate::Error::InvalidDeclaration) at
+    /// registration rather than a policy that silently never fires: an
+    /// ordinary run is never parked on the engine, so a policy on one nearly
+    /// always means the handler was meant to be a
+    /// [`durable_handler`](Self::durable_handler).
+    ///
+    /// Nothing about the policy is sent anywhere — the registration request is
+    /// byte for byte the one this task would send without it. See
+    /// [`EvictionPolicy`] for what the worker does with it.
+    ///
+    /// A [`ttl`](EvictionPolicy::ttl) of [`Duration::ZERO`] is refused for the
+    /// same reason: it would leave a policy that can only ever fire under
+    /// capacity pressure, which is not what a zero usually means.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use hatchet_client::{EvictionPolicy, TaskBuilder};
+    ///
+    /// let approve = TaskBuilder::<(), ()>::new("approve")
+    ///     .eviction_policy(EvictionPolicy::ttl(Duration::from_secs(60)))
+    ///     .durable_handler(|ctx, _input| async move {
+    ///         ctx.wait_for_event("approved").await?;
+    ///         Ok(())
+    ///     });
+    /// # let _ = approve;
+    /// ```
+    pub fn eviction_policy(mut self, policy: EvictionPolicy) -> Self {
+        self.options.eviction_policy = Some(policy);
         self
     }
 

@@ -12,8 +12,9 @@
 use std::time::Duration;
 
 use hatchet_client::hatchet_proto::root::{
-    ActionType, AssignedAction, BulkTriggerWorkflowRequest, StepActionEvent, StepActionEventType,
-    StepRunResult, SubscribeToWorkflowRunsRequest, WorkflowRunEvent, WorkflowRunEventType,
+    ActionType, AssignedAction, BulkTriggerWorkflowRequest, RestoreEvictedTaskRequest,
+    StepActionEvent, StepActionEventType, StepRunResult, SubscribeToWorkflowRunsRequest,
+    WorkflowRunEvent, WorkflowRunEventType,
 };
 use hatchet_client::hatchet_proto::v1;
 use hatchet_client::tonic::{Code, Status};
@@ -1377,6 +1378,52 @@ async fn details_of_a_blank_run_id_is_an_invalid_argument_and_makes_no_call() {
     let error = client.runs().details("  ").await.unwrap_err();
     assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
     assert!(engine.calls_to("GetRunDetails").is_empty());
+}
+
+/// Restoring an evicted task run names that one task run and hands back what
+/// the engine said — which, measured, is always `true`.
+#[tokio::test]
+async fn restoring_an_evicted_task_run_asks_the_engine_to_queue_it_again() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+
+    assert!(
+        client
+            .runs()
+            .restore_evicted("task-run-1")
+            .await
+            .expect("the mock answers"),
+    );
+    let asked = engine.requests_to::<RestoreEvictedTaskRequest>("RestoreEvictedTask");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].task_run_external_id, "task-run-1");
+
+    // The flag is passed through rather than interpreted, whatever the
+    // engine says.
+    engine.set_restore_evicted(false);
+    assert!(
+        !client
+            .runs()
+            .restore_evicted("task-run-1")
+            .await
+            .expect("the mock answers"),
+    );
+    assert_eq!(
+        engine
+            .requests_to::<RestoreEvictedTaskRequest>("RestoreEvictedTask")
+            .len(),
+        2,
+    );
+}
+
+#[tokio::test]
+async fn restoring_a_blank_task_run_id_is_an_invalid_argument_and_makes_no_call() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+
+    let error = client.runs().restore_evicted("  ").await.unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+    assert!(engine.calls_to("RestoreEvictedTask").is_empty());
 }
 
 /// A handle cancels its own run with one call naming exactly that run, and a

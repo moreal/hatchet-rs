@@ -381,6 +381,7 @@ impl WorkflowDef {
                     RegisteredAction {
                         handler: task.handler.clone(),
                         durable: task.durable,
+                        eviction_policy: task.options.eviction_policy.clone(),
                     },
                 )
             })
@@ -598,6 +599,33 @@ impl WorkflowDef {
         }
 
         self.check_no_cycles(name)?;
+
+        // An eviction policy is worker-side only and never leaves this
+        // process, so nothing downstream would ever complain about one that
+        // cannot fire. Both of these are refused here rather than warned
+        // about, because both mean the declaration says something it cannot
+        // do.
+        for task in self.declared_tasks() {
+            let Some(policy) = &task.options.eviction_policy else {
+                continue;
+            };
+            if !task.durable {
+                return Err(Error::InvalidDeclaration(format!(
+                    "task `{}` in workflow `{name}` has an eviction policy but an ordinary \
+                     handler; only a durable task is ever parked on the engine, so only a \
+                     `durable_handler` can be evicted",
+                    task.name
+                )));
+            }
+            if !policy.has_ttl() {
+                return Err(Error::InvalidDeclaration(format!(
+                    "task `{}` in workflow `{name}` has an eviction policy with a TTL of zero, \
+                     which never evicts on time at all; give it the time a wait may last, or \
+                     leave the policy off",
+                    task.name
+                )));
+            }
+        }
 
         for concurrency in &self.options.concurrency {
             concurrency.validate().map_err(|reason| {
@@ -1221,6 +1249,72 @@ mod tests {
             !Arc::ptr_eq(&fetch_action.1.handler, &build_handler),
             "fetch's action must not be paired with build's handler"
         );
+    }
+
+    /// An eviction policy is worker-side only: the registration request must
+    /// be the very same bytes it would have been without one.
+    #[test]
+    fn an_eviction_policy_reaches_the_worker_and_never_the_wire() {
+        let plain = TaskBuilder::<serde_json::Value, serde_json::Value>::new("approve")
+            .durable_handler(|_ctx, input| async move { Ok(input) });
+        let policy = crate::EvictionPolicy::ttl(Duration::from_secs(30)).priority(-3);
+        let evictable = TaskBuilder::<serde_json::Value, serde_json::Value>::new("approve")
+            .eviction_policy(policy.clone())
+            .durable_handler(|_ctx, input| async move { Ok(input) });
+
+        assert_eq!(
+            evictable.definition().to_request("dev_").unwrap(),
+            plain.definition().to_request("dev_").unwrap(),
+        );
+        let actions = evictable.definition().actions("dev_").unwrap();
+        assert_eq!(actions[0].1.eviction_policy.as_ref(), Some(&policy));
+        assert!(actions[0].1.durable);
+        assert_eq!(
+            plain.definition().actions("dev_").unwrap()[0]
+                .1
+                .eviction_policy,
+            None,
+        );
+    }
+
+    #[test]
+    fn an_eviction_policy_on_an_ordinary_task_is_refused() {
+        let wrong = TaskBuilder::<serde_json::Value, serde_json::Value>::new("approve")
+            .eviction_policy(crate::EvictionPolicy::default())
+            .handler(|_ctx, input| async move { Ok(input) });
+        let err = wrong.definition().to_request("dev_").unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("durable_handler"), "{err}");
+        // The same declaration inside a workflow, and its on-failure hook.
+        let inside = Workflow::new("pipeline").task(&wrong).definition();
+        assert!(
+            matches!(inside.actions("dev_"), Err(Error::InvalidDeclaration(_))),
+            "a policy on an ordinary task in a workflow is refused too",
+        );
+        let err = Workflow::new("pipeline")
+            .task(&task("build"))
+            .on_failure(&wrong)
+            .definition()
+            .to_request("dev_")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+    }
+
+    #[test]
+    fn an_eviction_policy_with_no_ttl_at_all_is_refused() {
+        let never = TaskBuilder::<serde_json::Value, serde_json::Value>::new("approve")
+            .eviction_policy(crate::EvictionPolicy::ttl(Duration::ZERO))
+            .durable_handler(|_ctx, input| async move { Ok(input) });
+        let err = never.definition().to_request("dev_").unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("TTL"), "{err}");
+        // The control: one millisecond more and it is a policy.
+        TaskBuilder::<serde_json::Value, serde_json::Value>::new("approve")
+            .eviction_policy(crate::EvictionPolicy::ttl(Duration::from_millis(1)))
+            .durable_handler(|_ctx, input| async move { Ok(input) })
+            .definition()
+            .to_request("dev_")
+            .unwrap();
     }
 
     #[test]

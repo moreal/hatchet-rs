@@ -10,7 +10,10 @@
 //! [`Error::Nondeterminism`](crate::Error::Nondeterminism), and that failure is
 //! not retried.
 
+pub(crate) mod eviction;
 pub(crate) mod stream;
+
+pub use eviction::EvictionPolicy;
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -76,6 +79,10 @@ pub(crate) struct DurableInvocation {
     /// [`DurableContext::spawn`] — can only be checked when it is called:
     /// whether a handler ever spawns is not knowable from its declaration.
     engine_version: Arc<str>,
+    /// The worker's eviction ledger, when this worker keeps one. Every durable
+    /// wait tells it that this run has stopped working, so a run that is only
+    /// parked can be handed back.
+    book: Option<Arc<eviction::EvictionBook>>,
 }
 
 impl DurableInvocation {
@@ -84,6 +91,7 @@ impl DurableInvocation {
         task_id: String,
         invocation_count: i32,
         engine_version: Arc<str>,
+        book: Option<Arc<eviction::EvictionBook>>,
     ) -> Self {
         Self {
             stream,
@@ -92,7 +100,18 @@ impl DurableInvocation {
             sending: tokio::sync::Mutex::new(()),
             memos: Mutex::new(HashMap::new()),
             engine_version,
+            book,
         }
+    }
+
+    /// Marks this run as waiting for as long as the guard is held.
+    ///
+    /// `None` on a worker with no eviction policy anywhere, which keeps no
+    /// ledger at all: there would be nothing to read it.
+    fn mark_waiting(&self, kind: &'static str, resource: &str) -> Option<eviction::WaitingGuard> {
+        self.book
+            .as_ref()
+            .map(|book| book.mark_waiting(&self.task_id, kind, resource))
     }
 
     /// The value this attempt already has for `key`, if it has one.
@@ -702,6 +721,12 @@ impl DurableContext {
         label: Option<&str>,
     ) -> Result<Vec<DurableEvent>, TaskError> {
         let namespace = self.namespace()?;
+        // From here to the end of this call the run is waiting rather than
+        // working, which is the whole of what an eviction policy acts on. The
+        // guard covers the ack as well as the completion: a request that is
+        // on the wire is already a run that has stopped doing anything.
+        let (kind, resource) = conditions.wait_kind();
+        let _waiting = self.durable.mark_waiting(kind, &resource);
         let conditions =
             to_durable_proto(&namespace, &conditions).map_err(TaskError::non_retryable)?;
         // One durable request at a time per invocation: the engine's ack
@@ -824,6 +849,13 @@ impl<O: DeserializeOwned> DurableRunHandle<O> {
             context,
             _output,
         } = self;
+        // Waiting for a child is waiting, as far as an eviction policy is
+        // concerned — and it is named the way both official SDKs name it
+        // (`durable_child.go:216`, `context.py:1085-1086`), so the reason on
+        // an eviction reads the same whichever SDK sent it.
+        let _waiting = context
+            .durable()
+            .and_then(|durable| durable.mark_waiting("spawn_child", &task_name));
         // The same cancellation `select!` every durable wait takes, and for
         // the same reason: a cancelled run wakes out of its wait rather than
         // standing there until the worker's drain drops it.

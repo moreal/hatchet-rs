@@ -35,9 +35,13 @@
 //! [`spawn_many`](DurableContext::spawn_many)), so a replayed attempt is
 //! handed the runs the first one started rather than starting new ones — that
 //! one needs an engine of at least
-//! [`DURABLE_SPAWN_MIN_ENGINE_VERSION`]. Worker-initiated eviction is not
-//! implemented yet, and neither is the
-//! REST management API — but run control does not need it, since cancelling,
+//! [`DURABLE_SPAWN_MIN_ENGINE_VERSION`]. A durable task that is only *waiting*
+//! need not hold one of the worker's slots either: declare an
+//! [`EvictionPolicy`] ([`TaskBuilder::eviction_policy`]) and the worker hands
+//! such a run back to the engine, which assigns it again — replaying its log —
+//! when what it was waiting for happens, or at once on
+//! [`RunsClient::restore_evicted`]. The
+//! REST management API is not implemented — but run control does not need it, since cancelling,
 //! replaying and inspecting a run are all gRPC here; the repository's README
 //! lists the whole roadmap and the differences from the official Go SDK.
 //!
@@ -167,7 +171,7 @@ pub use declare::{
     IdempotencyMethod, LabelValue, OrGroup, Priority, RateLimit, RateLimitDuration, Register,
     StickyStrategy, Task, TaskBuilder, Workflow, any_of,
 };
-pub use durable::{DurableContext, DurableEvent, DurableRunHandle};
+pub use durable::{DurableContext, DurableEvent, DurableRunHandle, EvictionPolicy};
 pub use error::{Error, IdempotencyCollision, Result, TaskFailure};
 pub use events::{EventInput, EventsClient, PushOpts, PushedEvent};
 /// Re-exported so users can name the generated gRPC types that appear in

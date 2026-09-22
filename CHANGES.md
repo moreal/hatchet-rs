@@ -458,6 +458,19 @@ To be released.
     engine versions). No client-side guard against either case: neither one
     hangs.
 
+ -  `RunsClient::restore_evicted(task_run_id)` asks the engine to queue an
+    evicted task run again now, rather than waiting for what it was parked on
+    (`Dispatcher/RestoreEvictedTask`). Both supported engines were measured
+    re-assigning the task about twenty milliseconds later, even with a ten
+    minute sleep still outstanding. It takes a **task run** id — a
+    `TaskRunDetail::id` from `RunsClient::details` — not a workflow run id.
+
+    Its `bool` is the engine's `requeued` flag and is **not proof of
+    anything**: both versions answer `true` unconditionally, including for a
+    random UUID naming no run at all. Read `RunsClient::details` to learn what
+    actually happened; an evicted task run is the one whose
+    `TaskRunDetail::is_evicted` is set, and whose status stays `Running`.
+
  -  `StickyStrategy` (`Soft`/`Hard`), `Workflow::sticky` and
     `TaskBuilder::sticky` for a standalone task: pins a run's tasks to the
     worker that ran its first task (`CreateWorkflowVersionRequest.sticky`).
@@ -609,6 +622,51 @@ To be released.
     `Error::RunFailed` with an empty message — cancelled rather than made to
     wait. Use `ConcurrencyLimitStrategy::GroupRoundRobin` for the second run
     to wait for the first.
+
+ -  Worker-initiated eviction. A durable task can declare when a run of it that
+    is merely *waiting* may be handed back to the engine, so the worker's
+    `durable` slot it is holding can run something else:
+    `TaskBuilder::eviction_policy(EvictionPolicy::ttl(..))`, with
+    `.allow_capacity_eviction(bool)` and `.priority(i32)`. The defaults are the
+    official Go SDK's — fifteen minutes, capacity eviction allowed, priority
+    zero (lower goes first).
+
+    The worker looks at its waiting runs once a second and hands back at most
+    one at a time: it sends `evict_invocation`, waits for the engine's
+    `eviction_ack`, and only then cancels the run locally. Cancelling it is
+    what frees the slot, and it is the same cancellation an engine-sent
+    eviction takes — the handler wakes out of its wait and **no terminal event
+    is reported**, because a run handed back belongs to the engine. The engine
+    assigns the task again when what it was waiting for happens (measured at 40
+    to 60 ms after the event), with `invocation_count` one higher, and the
+    handler replays its durable log from the top. Eviction is therefore safe
+    exactly when a replay is.
+
+     -  Which run goes is the Go SDK's rule, behaviour for behaviour: a wait
+        past its TTL first; failing that, and only when as many runs are
+        waiting as the worker has durable slots, one that has been waiting at
+        least ten seconds and allows capacity eviction; and among equals the
+        lowest priority, then the longest wait.
+     -  The TTL is measured from **entering a wait**, not from the start of the
+        run: a busy run is never evicted, and a handler that waits, works and
+        waits again starts the clock over. Nested waits count once, dated from
+        the outermost.
+     -  A durable task with no policy is never handed back, but it does count
+        towards capacity pressure — it occupies a slot just the same.
+     -  Nothing about a policy reaches the engine: a task carrying one
+        registers byte for byte as it would without.
+     -  A policy on an ordinary (non-durable) handler, or one whose TTL is
+        zero, is an `Error::InvalidDeclaration` at registration rather than a
+        policy that quietly never fires.
+     -  There is deliberately **no** eviction at shutdown, unlike the Go SDK's
+        `EvictAllWaiting`: this SDK's graceful shutdown waits for the runs in
+        flight, and throwing the waiting ones off the worker would take back
+        the very time the drain is there to give them. The manager stops with
+        the durable stream, after the drain.
+     -  Eviction needs no version gate in practice: it works on every engine
+        this SDK supports, v0.80.0 included. The check exists so that a lower
+        floor one day would drop the policies with a warning rather than act on
+        them.
 
  -  `WorkerBuilder`/`Worker`: `Register` with worker labels, slot config and
     runtime info; a `ListenV2` loop that reconnects with full-jitter backoff and

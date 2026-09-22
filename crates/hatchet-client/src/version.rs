@@ -35,6 +35,24 @@ pub const IDEMPOTENCY_MIN_ENGINE_VERSION: &str = "v0.107.0";
 /// [`IDEMPOTENCY_MIN_ENGINE_VERSION`] does.
 pub const DURABLE_SPAWN_MIN_ENGINE_VERSION: &str = "v0.85.0";
 
+/// The oldest engine that takes a worker-initiated eviction.
+///
+/// The same version the official Go and Python SDKs gate durable eviction on
+/// (`sdks/go/engine_version.go:17`), and measured to be right: on v0.80.0 an
+/// `evict_invocation` is acknowledged in under five milliseconds and the
+/// engine assigns the task again about forty milliseconds after the wait it
+/// was parked on completes, exactly as v0.107.0 does.
+///
+/// It is deliberately **the same value** as [`MIN_ENGINE_VERSION`], which
+/// [`WorkerBuilder::build`](crate::WorkerBuilder::build) already refuses to go
+/// below — so no worker this SDK builds can ever fail this gate. The constant
+/// and the check
+/// ([`eviction::supported`](crate::durable::eviction::supported)) exist so
+/// that the day the floor moves down, a policy meets a warning and is dropped
+/// rather than being sent to an engine that cannot honour it. That is a
+/// deliberate difference from the official SDKs, which *can* reach the warning.
+pub(crate) const EVICTION_MIN_ENGINE_VERSION: &str = MIN_ENGINE_VERSION;
+
 /// Fails unless `reported` (as returned by `Dispatcher/GetVersion`, e.g.
 /// `"v0.107.0"`) is at least [`MIN_ENGINE_VERSION`].
 pub(crate) fn ensure_supported(reported: &str) -> Result<()> {

@@ -40,6 +40,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use hatchet_proto::v1::DurableTaskEvictInvocationRequest;
 use hatchet_proto::v1::v1_dispatcher_client::V1DispatcherClient;
 use hatchet_proto::v1::{
     DurableEventListenerConditions, DurableEventLogEntryRef, DurableTaskAwaitedCompletedEntry,
@@ -50,11 +51,6 @@ use hatchet_proto::v1::{
     DurableTaskTriggerRunsRequest, DurableTaskWaitForRequest, DurableTaskWorkerStatusRequest,
     TriggerWorkflowRequest, durable_task_request, durable_task_response,
 };
-// Only the tests reach `send_evict` until P7's eviction manager calls it; the
-// `eviction_ack` half of it is live either way, since the engine may send one
-// at any time.
-#[cfg(test)]
-use hatchet_proto::v1::DurableTaskEvictInvocationRequest;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
@@ -87,7 +83,6 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(60);
 /// slot occupied for a whole minute — the run it would have freed is still
 /// parked. Measured against both supported engines the ack comes back in under
 /// six milliseconds (P7 Task 0 probe C).
-#[cfg(test)]
 const EVICTION_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a completion nobody is waiting for is kept, in case its waiter is
@@ -339,12 +334,11 @@ impl DurableStream {
     /// so does this waiter: the engine may well answer it on the next
     /// connection.
     ///
-    /// Nothing in the worker reaches this yet: the *worker-initiated* eviction
-    /// is the eviction manager's, which a later P7 task adds (the official SDKs
-    /// call it from there alone — `sdks/go/client.go:294`,
-    /// `sdks/python/…/runner/runner.py:270`). Compiled for the tests until
-    /// then rather than left to rot untested.
-    #[cfg(test)]
+    /// Its one caller is the worker's eviction manager
+    /// ([`crate::durable::eviction::run`]), as in the official SDKs
+    /// (`sdks/go/client.go:294`, `sdks/python/…/runner/runner.py:270`): an
+    /// eviction is a decision about the *worker's* slots, so nothing a handler
+    /// can reach makes one.
     pub(crate) async fn send_evict(
         &self,
         task_id: &str,
@@ -933,13 +927,11 @@ impl Drop for WaitGuard {
 
 /// Keeps one pending eviction in its table for as long as its caller is
 /// waiting.
-#[cfg(test)]
 struct EvictionGuard {
     shared: Arc<Shared>,
     key: (String, i32),
 }
 
-#[cfg(test)]
 impl Drop for EvictionGuard {
     fn drop(&mut self) {
         self.shared.lock().evictions.remove(&self.key);
@@ -967,7 +959,6 @@ fn ack_timed_out(task_id: &str, invocation_count: i32) -> Error {
     ))))
 }
 
-#[cfg(test)]
 fn eviction_timed_out(task_id: &str, invocation_count: i32) -> Error {
     Error::Grpc(Box::new(Status::deadline_exceeded(format!(
         "the engine did not acknowledge the eviction of task run {task_id} (invocation \
@@ -976,7 +967,6 @@ fn eviction_timed_out(task_id: &str, invocation_count: i32) -> Error {
     ))))
 }
 
-#[cfg(test)]
 fn overlapping_eviction(task_id: &str, invocation_count: i32) -> Error {
     Error::Grpc(Box::new(Status::failed_precondition(format!(
         "an eviction of task run {task_id} (invocation {invocation_count}) is already waiting to \

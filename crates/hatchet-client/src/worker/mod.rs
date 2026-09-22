@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Status};
 
 use crate::declare::{Register, RegisteredAction, WorkflowDef};
+use crate::durable::eviction::{self, EvictionBook};
 use crate::durable::stream::DurableStream;
 use crate::worker::runner::{DurableSetup, Reporter, Runner};
 use crate::{Client, Error, LabelValue, Result, retry, version};
@@ -340,10 +341,39 @@ impl WorkerBuilder {
                 durable_stop.clone(),
             )
         });
+        // A ledger only when something can act on it: a worker whose durable
+        // tasks declare no policy keeps none, and nothing is recorded or
+        // counted.
+        let evictable: Vec<&str> = handlers
+            .iter()
+            .filter(|(_, action)| action.durable && action.eviction_policy.is_some())
+            .map(|(action_id, _)| action_id.as_str())
+            .collect();
+        let eviction = if evictable.is_empty() {
+            None
+        } else if eviction::supported(&engine_version) {
+            Some(Arc::new(EvictionBook::default()))
+        } else {
+            // Unreachable while `EVICTION_MIN_ENGINE_VERSION` is the SDK's own
+            // floor, which `ensure_supported` above has already enforced —
+            // written out so that the day the floor moves down, the policies
+            // are dropped with a word rather than acted on against an engine
+            // that cannot honour them. The official SDKs warn here too
+            // (`sdks/go/client.go:496-550`).
+            tracing::warn!(
+                %engine_version,
+                required = version::EVICTION_MIN_ENGINE_VERSION,
+                tasks = ?evictable,
+                "this engine does not support durable eviction; the eviction policies on these \
+                 tasks are ignored",
+            );
+            None
+        };
         let durable_setup = durable.clone().map(|stream| DurableSetup {
             slots: self.durable_slots as usize,
             stream,
             engine_version,
+            eviction: eviction.clone(),
         });
         let runner = Arc::new(Runner::new(
             worker_id.clone(),
@@ -376,11 +406,13 @@ impl WorkerBuilder {
             client: self.client,
             id: worker_id,
             slots: self.slots,
+            durable_slots: self.durable_slots,
             grace: self.grace,
             stream_error_drain: self.stream_error_drain,
             runner,
             durable,
             durable_stop,
+            eviction,
             shutdown: CancellationToken::new(),
         })
     }
@@ -458,14 +490,21 @@ pub struct Worker {
     client: Client,
     id: String,
     slots: u32,
+    /// How many durable runs this worker holds at once — what the eviction
+    /// manager measures capacity pressure against.
+    durable_slots: u32,
     grace: Duration,
     stream_error_drain: Duration,
     runner: Arc<Runner>,
     /// The `DurableTask` stream, when a durable task is registered.
     durable: Option<DurableStream>,
-    /// Ends that stream. Fired *after* the drain, because a durable handler
-    /// that is still winding down wakes up through it.
+    /// Ends that stream, and with it the eviction manager. Fired *after* the
+    /// drain, because a durable handler that is still winding down wakes up
+    /// through it — and because evicting a run the drain is waiting for would
+    /// take back the time the drain is there to give it.
     durable_stop: CancellationToken,
+    /// The eviction ledger, when a registered durable task carries a policy.
+    eviction: Option<Arc<EvictionBook>>,
     shutdown: CancellationToken,
 }
 
@@ -546,6 +585,28 @@ impl Worker {
         // worker is listening for durable completions from the outset.
         if let Some(durable) = &self.durable {
             durable.start();
+        }
+        // The eviction manager, for as long as the durable stream lives. A
+        // weak handle on the runner for the same reason the `server_evict`
+        // hook takes one: the runner owns the stream this manager talks on, so
+        // a strong one would be a cycle.
+        if let (Some(stream), Some(book)) = (&self.durable, &self.eviction) {
+            let runner = Arc::downgrade(&self.runner);
+            tokio::spawn(eviction::run(
+                Arc::clone(book),
+                stream.clone(),
+                move |task_id| {
+                    if let Some(runner) = runner.upgrade() {
+                        // The cancellation an engine-sent eviction takes: the
+                        // handler stops, no terminal event is reported, and
+                        // the durable slot comes back as the run unwinds.
+                        runner.cancel(task_id);
+                    }
+                },
+                self.durable_slots as usize,
+                eviction::CONFIG,
+                self.durable_stop.clone(),
+            ));
         }
 
         let runner = Arc::clone(&self.runner);
@@ -1322,7 +1383,9 @@ mod tests {
                 reporter(client.clone()),
             )),
             durable: None,
+            durable_slots: DEFAULT_DURABLE_SLOTS,
             durable_stop: CancellationToken::new(),
+            eviction: None,
             shutdown: CancellationToken::new(),
             client,
         };
