@@ -867,82 +867,97 @@ P1–P7의 교훈이 그대로 걸린다: **수용 ≠ 동작**, **부정 증명
 
 > **채우는 규칙:** 관찰만 적는다. 돌리지 못한 칸은 `미실측`. **수용(`등록이 거부되지 않았다`)과 동작(`START_BATCH가 왔다`)을 절대 한 줄에 섞지 않는다.** 결론 (a)–(g)는 뒤 태스크가 근거로 삼으므로 **관찰에서 곧바로 따라 나오는 것만** 적는다.
 
-> **실측 환경:** `crates/hatchet-integration-tests/tests/engine/spike_p8.rs`(태스크 끝에 삭제), 원시 `Dispatcher`·`v1.AdminService`·`v1.WorkflowService` 호출. 작업은 `CreateTaskOpts{batch: Some(...), slot_requests:{"default":1}}` 한 개짜리 워크플로, 워커는 `slot_config{"default":10}`. 두 버전을 각각 별도 프로세스(별도 엔진)로 돌렸다.
+> **실측 환경:** `crates/hatchet-integration-tests/tests/engine/spike_p8.rs`(태스크 끝에 삭제), 원시 `Dispatcher`·`v1.AdminService`·`v1.WorkflowService` 호출. 작업은 `CreateTaskOpts{batch: Some(...), slot_requests:{"default":1}}` 한 개짜리 워크플로, 워커는 `slot_config{"default":10}`. 각 버전을 별도 프로세스(별도 엔진)로 돌렸다. Probe A–F는 v0.107.0·v0.80.0에서 전수(각 6/6 통과), Probe G는 여덟 태그에서 Probe A만.
+
+> **스파이크를 쓰며 먼저 배운 것(테스트 지침에 넣을 것):** `ListenV2`는 **워커에게 줄 액션이 생기기 전에는 응답 헤더를 보내지 않는다.** 트리거 전에 `listen_v2(..).await`를 기다리면 교착한다(첫 시도가 `PutWorkflow` 뒤에서 무한 대기했다). 스트림은 **spawn한 태스크 안에서 열고** `start`는 요청이 나가자마자 돌아와야 한다.
 
 ### Probe A — 등록 수용과 배정
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| `batch`가 붙은 `PutWorkflow` | | |
-| 5건 트리거 뒤 온 액션 수 / 유형 분포 | | |
-| `START_BATCH`가 왔다면: 첫 액션까지 걸린 시간(트리거 기준) | | |
-| `START_BATCH`의 `batch_size` / `batch_index` / `batch_key` | | |
-| `batch_start_payload{triggerReason, expectedSize}` | | |
-| `task_run_external_id` / `workflow_run_id` / `job_id` / `job_run_id` / `task_id` / `retry_count` | | |
+| `batch`가 붙은 `PutWorkflow` | **수용됨(ACCEPTED)** | **수용됨(ACCEPTED)** |
+| 5건 트리거 뒤 온 액션 수 / 유형 분포 | **1건, 전부 `action_type=3`(START_BATCH), START_STEP_RUN 0건** | **5건, 전부 `action_type=0`(START_STEP_RUN), START_BATCH 0건** |
+| 첫 액션까지 걸린 시간(트리거 기준) | **+3.41 s** | +9.72 s |
+| `START_BATCH`의 `batch_size` / `batch_index` / `batch_key` | **`None` / `None` / `Some("default")`** (group key 미설정인데도 `"default"`) | `None` / `None` / `None` (START_BATCH 없음) |
+| `batch_start_payload{triggerReason, expectedSize}` | `Some({trigger_reason: "batch size threshold 5 reached", trigger_time: <ts>, expected_size: 5})` | `None` |
+| `task_run_external_id` / `workflow_run_id` / `job_id` / `job_run_id` / `task_id` / `retry_count` | **전부 빈 문자열**, `retry_count = 0`. `job_name`·`task_name`도 빈 문자열, `additional_metadata`·`workflow_id`는 `None` | 평범한 작업과 똑같이 **전부 채워짐**(`task_run == workflow_run == job_run`, `job_id == task_id`, `job_name == task_name == "run"`) |
+| 5개 실행의 상태 | 전부 `Running` | 전부 `Running` |
 
 ### Probe B — 항목 JSON의 원문
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| `action_payload` 원문(한 항목만 잘라서) | | |
-| 항목 값의 키 집합 | | |
-| `payload`의 키 집합(`input`뿐인가) | | |
-| 맵 키가 task run external id인가 / `workflow_run_id`가 트리거의 반환값과 같은가 | | |
-| 중첩 입력이 그대로 오는가 | | |
+| `action_payload` 원문(한 항목만) | `{"8179240d-…":{"workflow_run_id":"8179240d-…","payload":{"input":{"n":0,"nested":{"k":[1,2]},"tenant":"acme"},"parents":{},"triggers":{"filter_payload":null},"overrides":null,"user_data":null,"triggered_by":"manual"}}}` | 해당 없음(START_BATCH 없음). 평범한 액션의 payload는 `{"input": {...}, "parents": {}, "triggers": {"filter_payload": null}, "overrides": null, "user_data": null, "triggered_by": "manual"}` |
+| 항목 값의 키 집합 | **`["payload", "workflow_run_id"]`** | 해당 없음 |
+| `payload`의 키 집합(`input`뿐인가) | **아니다.** `["input", "overrides", "parents", "triggered_by", "triggers", "user_data"]` — **평범한 액션 payload 그대로** | 해당 없음 |
+| 맵 키가 task run external id인가 / `workflow_run_id`가 트리거의 반환값과 같은가 | 맵 키 == 항목의 `workflow_run_id` == 트리거가 돌려준 값(단일 작업 워크플로라 셋이 같다) | 해당 없음 |
+| 중첩 입력이 그대로 오는가 | **그대로** (`{"n":0,"nested":{"k":[1,2]},"tenant":"acme"}`) | 해당 없음 |
 
 ### Probe C — `max_interval` 플러시
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 3건 트리거 → 플러시까지 걸린 시간 | | |
-| `triggerReason` 원문 | | |
-| `expectedSize` | | |
-| 배치에 담긴 항목 수 | | |
+| 3건 트리거 → 플러시까지 걸린 시간 | **+6.03 s**(첫 트리거 기준, `batch_max_interval_ms = 5000`) | 배치 없음. 평범한 START_STEP_RUN 3건(`총 3 actions, 0 batches`) |
+| `triggerReason` 원문 | **`"batch max interval 5s elapsed"`** (크기로 찬 배치는 `"batch size threshold 5 reached"` / `"… 2 reached"` — 설정한 `batch_max_size`가 문자열에 들어간다) | 해당 없음 |
+| `expectedSize` | **3** — 실제로 모인 항목 수이지 `batch_max_size`(50)가 아니다 | 해당 없음 |
+| 배치에 담긴 항목 수 | 3 (`batch_size` 필드는 여전히 `None`) | 해당 없음 |
 
 ### Probe D — `batch_group_key`
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 배치가 몇 개로 갈렸는가 | | |
-| `batch_key` 원문 | | |
-| 한 배치에 한 테넌트의 입력만 담겼는가 | | |
+| 배치가 몇 개로 갈렸는가 | **2개**(둘 다 ~+0.94 s, `batch_id` 다름, 같은 워커에 동시 배정) | 0개 |
+| `batch_key` 원문 | **`Some("acme")`, `Some("globex")`** — CEL의 **평가 결과값**(식이 아니다). group key 미설정이면 리터럴 `"default"` | `None` |
+| 한 배치에 한 테넌트의 입력만 담겼는가 | **그렇다** — `acme` 배치는 `{"n":0,…}`+`{"n":1,…}`, `globex` 배치는 `{"n":2,…}`+`{"n":3,…}` | 해당 없음 |
 
 ### Probe E — 보고 한 바퀴
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| `SendBatchActionEvent` STARTED(빈 payload)의 응답 | | |
-| COMPLETED 한 항목 → 그 실행의 상태·출력 | | |
-| FAILED(`should_not_retry=true`) 한 항목 → 그 실행의 상태·오류 | | |
-| **보고에서 빠뜨린 항목**의 상태(90초 관찰) | | |
-| 보고 뒤 60초 동안 새로 온 액션 | | |
-| `job_id`를 비워 보냈을 때 | | |
+| `SendBatchActionEvent` STARTED(빈 payload)의 응답 | **`Ok(ActionEventResponse{tenant_id, worker_id})`** — 빈 `event_payload`와 **빈 `job_id`**(배정된 액션의 값 그대로)를 모두 받아들인다 | 해당 없음(START_BATCH 없음) |
+| COMPLETED 한 항목 → 그 실행의 상태·출력 | **`Completed`**, 출력 **`{"ok":"5d0cf64b-…"}`**(보낸 payload 그대로) | 해당 없음 |
+| FAILED(`should_not_retry=true`) 한 항목 → 그 실행의 상태·오류 | **`Failed`**, 오류 **`"\"item one said no\""`**(평범한 작업과 같이 따옴표가 남는다) | 해당 없음 |
+| **보고에서 빠뜨린 항목**의 상태 | **148초 관찰 내내 `Running`** — 타임아웃도, 오류도, 출력도 없다(작업 타임아웃은 `300s`라 소진까지 본 것은 아니다) | 해당 없음 |
+| 보고 뒤 60초 동안 새로 온 액션 | **0건** — 빠뜨린 항목은 **재배정되지 않는다** | 해당 없음 |
+| `job_id`를 비워 보냈을 때 | **`Ok`**(`grpc-status: 0`). 애초에 배정된 액션의 `job_id`가 `""`라 **이 프로브의 모든 보고가 이미 빈 `job_id`였다** | 해당 없음 |
 
-### Probe F — 항목의 재시도
+### Probe F — 항목의 재시도 (`batch_max_size=2`, `retries=1`)
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| `should_not_retry=false`로 실패시킨 항목이 돌아오는가 / 몇 초 뒤 | | |
-| 돌아온 액션의 `action_type` / `batch_id` / 항목 수 / `retry_count` | | |
-| 대조군: 성공 보고한 항목은 돌아오지 않았는가 | | |
+| `should_not_retry=false`로 실패시킨 항목이 돌아오는가 / 몇 초 뒤 | **돌아온다.** 보고 뒤 약 10초(트리거 기준 +16.9 s) | 해당 없음(START_BATCH 없음) |
+| 돌아온 액션의 `action_type` / `batch_id` / 항목 수 / `retry_count` | **`action_type=3`(새 `START_BATCH`)** / **새 `batch_id`**(`26e9a462-…` ≠ 원래 `2c09e7b1-…`) / **그 항목 하나뿐** / **`retry_count = 0`**. `batch_start_payload`는 `{trigger_reason: "batch max interval 1s elapsed", expected_size: 1}` — **`batch_max_interval_ms`를 설정하지 않았는데도** 1초 간격으로 플러시되었다(엔진의 기본 간격) | 해당 없음 |
+| 대조군: 성공 보고한 항목은 돌아오지 않았는가 | **돌아오지 않았다** — 재배정된 배치에는 실패한 id 하나뿐이고, 성공한 실행은 `Completed`(출력 `{"ok":true}`)로 남았다 | 해당 없음 |
 
-### Probe G — 게이트 임계값 (선택)
+### Probe G — 게이트 임계값 (여덟 태그 전수)
 
-| 태그 | 이미지 존재 | Probe A 결과 |
+**모든 태그가 `batch`가 붙은 `PutWorkflow`를 수용했다.** 갈리는 것은 그 뒤의 배정뿐이다.
+
+| 태그 | 이미지 | Probe A 결과 |
 |---|---|---|
-| v0.88.0 | | |
-| v0.88.1 | | |
-| v0.90.0 | | |
+| v0.80.0 | 로컬 | **0 START_BATCH, 5 START_STEP_RUN** |
+| v0.88.0 | pull(~1분) | **0 START_BATCH, 5 START_STEP_RUN** |
+| v0.88.1 | pull(~1분) | **0 START_BATCH, 5 START_STEP_RUN** |
+| v0.90.0 | 로컬 | **0 START_BATCH, 5 START_STEP_RUN** |
+| v0.95.0 | 로컬 | **0 START_BATCH, 5 START_STEP_RUN** |
+| v0.96.0 | pull | **0 START_BATCH, 5 START_STEP_RUN** |
+| **v0.97.0** | pull | **0 START_BATCH, 5 START_STEP_RUN** ← 배치가 **안 되는** 가장 높은 실측치 |
+| **v0.98.0** | pull | **1 START_BATCH, 0 START_STEP_RUN** ← 배치가 **되는** 가장 낮은 실측치 |
+| v0.101.0 | pull | **1 START_BATCH, 0 START_STEP_RUN** |
+| v0.105.0 | pull | **1 START_BATCH, 0 START_STEP_RUN** |
+| v0.107.0 | 로컬 | **1 START_BATCH, 0 START_STEP_RUN** |
+
+**임계값은 `v0.98.0`이다.** 단조롭다: v0.97.0 이하는 전부 무시, v0.98.0 이상은 전부 배치. (`v0.97.1`은 ghcr에 없다. `v0.96.1`은 있으나 v0.97.0 음성보다 아래라 경계를 움직일 수 없어 돌리지 않았다.) **파이썬의 `MinEngineVersion.BATCHING = "v0.88.1"`은 실측과 어긋난다** — v0.88.1은 등록을 받고 평범한 step run을 배정한다(파이썬 코드가 그 상수를 읽지 않는다는 「사전 확인한 사실」과 일관된다).
 
 ### 결론 (뒤 태스크가 이 줄들을 근거로 삼는다)
 
-- **(a) 낮은 엔진의 진짜 동작** — *(Probe A의 v0.80.0 열에서 곧바로 따라 나오는 한 문장. "등록은 받고 배치는 없다"인지 "배정 자체가 없다"인지에 따라 `BATCH_MIN_ENGINE_VERSION`의 rustdoc 문구와 합격 기준 9의 대조군이 갈린다.)*
-- **(b) 항목 JSON의 스키마** — *(Task 2의 목 payload와 Task 3의 `BatchItems` 파서가 이 줄을 그대로 구현한다. `payload`에 `input` 말고 무엇이 더 있든 **읽지 않고 무시한다**는 것도 여기 적는다.)*
-- **(c) `START_BATCH`가 나르는 식별자** — *(`task_run_external_id`·`workflow_run_id`가 비어 있는지, 한 항목의 것인지. 「Corrections」 14번(Context rustdoc)과 15번(장부 키)이 여기에 달려 있다.)*
-- **(d) 플러시 계기와 `triggerReason`** — *(`BatchInput::trigger_reason`/`expected_size`의 rustdoc이 실측한 문자열을 인용한다.)*
-- **(e) `batch_group_key`** — *(CEL이면 `group_key`의 rustdoc에 `"input.tenant"` 예제를 그대로 싣는다. 아니면 문구를 고친다.)*
-- **(f) 보고 한 바퀴와 빠뜨린 항목** — *(빠뜨린 항목이 매달리면 Task 4의 "빠진 항목 → FAILED"가 필수 기능이고, 그 사실을 rustdoc·README에 적는다. `job_id`·빈 STARTED payload의 수용 여부도 여기.)*
-- **(g) 재시도와 게이트 임계값** — *(항목이 `START_BATCH`로 돌아오면 러너는 아무것도 더 할 필요가 없다; 평범한 `START_STEP_RUN`으로 돌아오면 Task 3에 **단일 항목 경로**를 더한다. 그리고 실측으로 좁힌 게이트 값.)*
+- **(a) 낮은 엔진의 진짜 동작** — **등록은 수용되고 `batch`는 조용히 무시되며, 실행마다 평범한 `START_STEP_RUN`이 배정되어 `Running`이 된다.** 곧 실패 양상은 "배정이 영영 없다"(계획의 전제)가 **아니라** "배치 핸들러밖에 없는 액션 id로 단건 액션이 밀려든다"이다. 게이트는 여전히 필요하지만 — 없으면 SDK가 실행할 수 없는 액션을 받는다 — `BATCH_MIN_ENGINE_VERSION`의 rustdoc과 **합격 기준 9의 대조군**은 이 실측대로 적어야 한다. 기준 9의 대조군은 그대로 나온다: 낮은 엔진에서 트리거해 **평범한 `START_STEP_RUN`이 온다**(양성 대조)는 것과 **`START_BATCH`는 오지 않는다**를 같은 창에서 단언한다.
+- **(b) 항목 JSON의 스키마** — `action_payload`는 **항목의 task run external id를 키로 하는 JSON 객체**이고, 값은 `{"workflow_run_id": "<id>", "payload": { … }}`이다. **`payload`는 `{"input": …}` 한 겹이 아니라 평범한 액션 payload 전체**(`input`·`parents`·`triggers`·`overrides`·`user_data`·`triggered_by`)다 — Go·Python 리더가 `input`만 읽는 것은 **그들의 선택**이지 와이어가 그것뿐이어서가 아니다. 중첩 입력은 그대로 온다. 우리 파서도 `workflow_run_id`와 `payload.input`만 읽고 **나머지는 무시한다**(기존 `ActionPayload`의 `#[serde(default)]` + 미지 키 무시가 이미 그렇다). **목의 `push_batch_action`은 실측한 전체 모양을 만들어야 한다**(기본안 `{"payload":{"input":…},"workflow_run_id":…}`보다 넓다).
+- **(c) `START_BATCH`가 나르는 식별자** — `task_run_external_id`·`workflow_run_id`·`job_id`·`job_run_id`·`job_name`·`task_id`·`task_name`이 **전부 빈 문자열**, `retry_count`는 `0`, `additional_metadata`·`workflow_id`는 `None`. 뜻이 있는 것은 `action_id`·`batch_id`·`batch_key`·`batch_start_payload`뿐이다. ⇒ **「Corrections」 14번은 더 센 형태로 확정된다**: 배치 핸들러의 `Context::task_run_id`/`workflow_run_id`/`retry_count`는 **빈 문자열·0**이지 다른 항목의 값이 아니다(함정은 "틀린 값"이 아니라 "빈 값"이다). **15번도 확정**: 장부 키로 쓸 `task_run_external_id`가 아예 없으므로 `batch:<batch_id>`가 옳고, 관찰된 모든 배치에 `batch_id`가 `Some(..)`였다. 그리고 **`batch_size`·`batch_index`는 한 번도 채워지지 않았다**(`None`) — 크기로 가득 찬 배치에서도. 수는 `batch_start_payload.expected_size`에 있다. 따라서 「Corrections」 2번의 `BatchInput::batch_size`/`batch_index`는 **`Option`이어야 하고 "엔진이 채우지 않는다; `expected_size`/`len()`을 쓰라"고 적어야 한다**.
+- **(d) 플러시 계기와 `triggerReason`** — 실측한 문자열은 두 가지: **`"batch size threshold <batch_max_size> reached"`**, **`"batch max interval <n>s elapsed"`**. `expected_size`는 **실제로 모인 수**(최대 50짜리에서 3). **`batch_max_interval_ms`를 설정하지 않아도** 재배정된 단건 배치가 `"batch max interval 1s elapsed"`로 플러시되었으므로 **엔진에 ~1초의 기본 간격이 있다** — "가득 찰 때까지 기다린다"고 문서에 쓰면 안 된다. 두 값 모두 **그대로 노출하고 파싱하지 않는다**(rustdoc에는 실측 예시로 인용).
+- **(e) `batch_group_key`** — **CEL이 맞다.** `"input.tenant"`로 두 테넌트 4건이 **배치 둘로 갈렸고**, 각 배치는 자기 테넌트 입력만 담았으며 `batch_key`에는 **평가 결과값**(`"acme"`, `"globex"`)이 왔다. group key가 없으면 `batch_key`는 리터럴 `"default"`다. `BatchConfig::group_key`의 rustdoc에 `"input.tenant"` 예제를 그대로 싣는다.
+- **(f) 보고 한 바퀴와 빠뜨린 항목** — 와이어 한 바퀴가 **닫힌다**: 빈 `event_payload` + 빈 `job_id`의 STARTED → `Ok`; COMPLETED → 그 실행이 정확히 그 출력으로 `Completed`; `should_not_retry=true`의 FAILED → 그 실행이 `Failed`(오류는 따옴표 포함 문자열 그대로). **보고에서 빠뜨린 항목은 148초 내내 `Running`이고 재배정도 되지 않는다.** ⇒ 「Corrections」 3번·4번("빠진 항목/역직렬화 실패 항목을 그 항목만 FAILED로 보고한다")은 **선택이 아니라 필수 기능**이다 — 없으면 핸들러가 항목 하나를 빠뜨렸을 때 그 호출자의 실행이 작업 타임아웃까지 매달린다. rustdoc·README에 적는다. `job_id`는 비워 보내도 되고(배정된 값 자체가 비어 있다), STARTED의 빈 payload도 받아들여지므로 `events::started`의 모양을 **그대로 쓰면 된다**(6번의 "안 받으면 `"null"`로" 분기는 불필요).
+- **(g) 재시도와 게이트 임계값** — `should_not_retry=false`로 실패시킨 항목은 **새 `START_BATCH`로**, **새 `batch_id`**와 함께 **그 항목 하나만** 담겨 약 10초 뒤 돌아온다. 성공 보고한 항목은 돌아오지 않았다(대조군). ⇒ **러너에 단일 항목 `START_STEP_RUN` 경로는 필요 없다.** 재배정된 액션의 `retry_count`는 `0`이라 항목별 시도 횟수를 알려 주지 않으므로 **「Corrections」 5번(항목에 `retry_count`를 싣지 않는다)이 독립적으로 확정된다**. 게이트 값은 **`BATCH_MIN_ENGINE_VERSION = "v0.98.0"`** — 「Corrections」 8번이 제안한 v0.88.1이 **아니다**(실측으로 열 마이너 버전 차이). rustdoc에는 `IDEMPOTENCY_MIN_ENGINE_VERSION`처럼 **실측 경계(v0.97.0 음성 / v0.98.0 양성)** 와 **"임계값 아래에서도 엔진은 등록을 받아들이므로 SDK가 거절해야 한다"** 를 적는다. 또한 **엔진은 `retries: 1`을 그대로 존중해 재시도했다**(강제로 0으로 만들지 않는다) — 곧 「Corrections」 10번의 "0이 아닌 `retries`를 거절한다"는 **엔진 제약이 아니라 우리 정책**이고, 오류 메시지가 그렇게 말해야 한다.
 
 ---
 ### Task 1: 선언 — `BatchConfig`, `batch_handler`/`batch_broadcast_handler`, 검증, 버전 게이트 (합격 기준 1·7)
