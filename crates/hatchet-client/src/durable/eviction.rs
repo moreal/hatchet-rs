@@ -258,7 +258,7 @@ impl EvictionBook {
     /// next attempt can be on the books well before the last one has finished
     /// unwinding; this is what keeps the old one's guard from taking the new
     /// one off them.
-    fn unregister_matching(&self, task_id: &str, invocation_count: i32) {
+    pub(crate) fn unregister_matching(&self, task_id: &str, invocation_count: i32) {
         let mut runs = self.lock();
         if runs
             .get(task_id)
@@ -553,7 +553,11 @@ pub(crate) async fn run(
                 .await
             {
                 Ok(()) => {
-                    book.unregister(&candidate.task_id);
+                    // The engine has recorded the eviction. If the wait
+                    // completed in the few milliseconds since the candidate
+                    // was picked, the run is cancelled anyway — the engine's
+                    // view wins, exactly as in the official SDKs' manager.
+                    book.unregister_matching(&candidate.task_id, candidate.invocation_count);
                     cancel(&candidate.task_id);
                 }
                 Err(error) => {

@@ -500,8 +500,8 @@ pub struct Worker {
     durable: Option<DurableStream>,
     /// Ends that stream, and with it the eviction manager. Fired *after* the
     /// drain, because a durable handler that is still winding down wakes up
-    /// through it — and because evicting a run the drain is waiting for would
-    /// take back the time the drain is there to give it.
+    /// through it. The manager keeps its ordinary policy during the drain;
+    /// nothing is evicted just because the worker is stopping.
     durable_stop: CancellationToken,
     /// The eviction ledger, when a registered durable task carries a policy.
     eviction: Option<Arc<EvictionBook>>,

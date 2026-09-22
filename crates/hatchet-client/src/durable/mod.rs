@@ -578,7 +578,8 @@ impl DurableContext {
     /// # Errors
     ///
     /// Those of [`spawn`](Self::spawn), plus non-retryable when `inputs` is
-    /// empty, when `opts` carries a [`child_key`](crate::RunOpts::child_key) —
+    /// empty, when there is more than one input and `opts` carries a
+    /// [`child_key`](crate::RunOpts::child_key) —
     /// one key for several children is how the engine is asked to fold them
     /// into one run (`api-contracts/v1/shared/trigger.proto:56-63`), which is
     /// never what this method means — or when the engine answers with a
