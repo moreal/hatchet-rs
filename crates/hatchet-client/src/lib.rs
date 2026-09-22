@@ -148,5 +148,5 @@ pub use rate_limits::RateLimitsClient;
 pub use runs::{RunHandle, WorkflowResult, WorkflowRunHandle};
 pub use task_error::TaskError;
 pub use trigger::RunOpts;
-pub use version::MIN_ENGINE_VERSION;
+pub use version::{IDEMPOTENCY_MIN_ENGINE_VERSION, MIN_ENGINE_VERSION};
 pub use worker::{ShutdownHandle, Worker, WorkerBuilder};

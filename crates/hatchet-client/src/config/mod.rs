@@ -20,6 +20,7 @@ const ENV_TLS_CERT_FILE: &str = "HATCHET_CLIENT_TLS_CERT_FILE";
 const ENV_TLS_KEY_FILE: &str = "HATCHET_CLIENT_TLS_KEY_FILE";
 const ENV_TLS_ROOT_CA_FILE: &str = "HATCHET_CLIENT_TLS_ROOT_CA_FILE";
 const ENV_TLS_SERVER_NAME: &str = "HATCHET_CLIENT_TLS_SERVER_NAME";
+const ENV_DISABLE_GZIP: &str = "HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION";
 
 /// How the gRPC connection is secured.
 ///
@@ -73,6 +74,7 @@ pub struct ClientConfig {
     tls_key_file: Option<PathBuf>,
     tls_root_ca_file: Option<PathBuf>,
     tls_server_name: String,
+    gzip: bool,
 }
 
 impl fmt::Debug for ClientConfig {
@@ -88,6 +90,7 @@ impl fmt::Debug for ClientConfig {
             .field("tls_key_file", &self.tls_key_file)
             .field("tls_root_ca_file", &self.tls_root_ca_file)
             .field("tls_server_name", &self.tls_server_name)
+            .field("gzip", &self.gzip)
             .finish()
     }
 }
@@ -158,6 +161,12 @@ impl ClientConfig {
         &self.tls_server_name
     }
 
+    /// Whether requests are sent gzip-compressed. Responses are always
+    /// accepted compressed, whatever this says.
+    pub fn gzip(&self) -> bool {
+        self.gzip
+    }
+
     /// Prefixes a workflow name, event key, or run name with the namespace,
     /// unless it already carries it. Never apply this to cron expressions.
     pub fn apply_namespace(&self, name: &str) -> String {
@@ -196,6 +205,7 @@ pub struct ClientBuilder {
     tls_key_file: Option<PathBuf>,
     tls_root_ca_file: Option<PathBuf>,
     tls_server_name: Option<String>,
+    gzip: Option<bool>,
 }
 
 impl ClientBuilder {
@@ -257,6 +267,19 @@ impl ClientBuilder {
     /// (`HATCHET_CLIENT_TLS_SERVER_NAME`, default: the host of `host_port`).
     pub fn tls_server_name(mut self, name: impl Into<String>) -> Self {
         self.tls_server_name = Some(name.into());
+        self
+    }
+
+    /// Whether to gzip outgoing requests (`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION`
+    /// — note the negation — default: on).
+    ///
+    /// Turning it off stops this client *sending* compressed requests; it
+    /// still accepts compressed responses, which is exactly what the official
+    /// Go SDK's `DisableGzipCompression` does. **The official SDKs have no
+    /// environment variable for this at all** — the name above is this SDK's
+    /// own, chosen to match Go's configuration field.
+    pub fn gzip(mut self, enabled: bool) -> Self {
+        self.gzip = Some(enabled);
         self
     }
 
@@ -333,6 +356,13 @@ impl ClientBuilder {
         let path = |explicit: Option<PathBuf>, variable: &str| {
             explicit.or_else(|| env(variable).map(PathBuf::from))
         };
+        let gzip = match self.gzip {
+            Some(enabled) => enabled,
+            None => match env(ENV_DISABLE_GZIP) {
+                Some(value) => !parse_bool(&value, ENV_DISABLE_GZIP)?,
+                None => true,
+            },
+        };
 
         Ok(ClientConfig {
             namespace: namespace::normalize(
@@ -350,7 +380,20 @@ impl ClientBuilder {
             server_url,
             tls_strategy,
             tls_server_name,
+            gzip,
         })
+    }
+}
+
+/// The boolean spellings this SDK accepts in an environment variable.
+/// Deliberately narrow: a typo must be an error, not a silent `false`.
+fn parse_bool(value: &str, variable: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(Error::Config(format!(
+            "{variable} is {value:?}; expected true or false"
+        ))),
     }
 }
 
@@ -561,6 +604,72 @@ mod tests {
             .unwrap();
         assert_eq!(config.apply_namespace("agent-run"), "dev_agent-run");
         assert_eq!(config.apply_namespace("dev_agent-run"), "dev_agent-run");
+    }
+
+    #[test]
+    fn gzip_is_on_by_default() {
+        let config = ClientConfig::builder()
+            .token(full_token())
+            .resolve(&no_env)
+            .unwrap();
+        assert!(config.gzip());
+    }
+
+    #[test]
+    fn the_environment_can_turn_gzip_off() {
+        for value in ["true", "TRUE", "1", "yes", "on"] {
+            let env = env_of(&[("HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION", value)]);
+            let config = ClientConfig::builder()
+                .token(full_token())
+                .resolve(&env)
+                .unwrap();
+            assert!(!config.gzip(), "{value}");
+        }
+        for value in ["false", "0", "no", "off"] {
+            let env = env_of(&[("HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION", value)]);
+            let config = ClientConfig::builder()
+                .token(full_token())
+                .resolve(&env)
+                .unwrap();
+            assert!(config.gzip(), "{value}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_gzip_setting_overrides_the_environment() {
+        let env = env_of(&[("HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION", "true")]);
+        let config = ClientConfig::builder()
+            .token(full_token())
+            .gzip(true)
+            .resolve(&env)
+            .unwrap();
+        assert!(config.gzip());
+    }
+
+    #[test]
+    fn an_unparseable_gzip_value_is_a_config_error_naming_the_variable() {
+        let env = env_of(&[("HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION", "maybe")]);
+        let err = ClientConfig::builder()
+            .token(full_token())
+            .resolve(&env)
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("maybe"), "{err}");
+    }
+
+    #[test]
+    fn debug_output_shows_the_gzip_setting() {
+        let config = ClientConfig::builder()
+            .token(full_token())
+            .gzip(false)
+            .resolve(&no_env)
+            .unwrap();
+        assert!(format!("{config:?}").contains("gzip"), "{config:?}");
     }
 
     #[test]

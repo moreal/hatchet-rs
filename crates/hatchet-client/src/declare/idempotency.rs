@@ -29,9 +29,14 @@ pub enum IdempotencyMethod {
 /// Observed against `hatchet-lite`: enforced on v0.107.0 (the second
 /// trigger with the same key fails, and the key is released once the
 /// window elapses); **silently ignored on v0.80.0** (the second trigger
-/// just starts a new run). Registering a declaration with idempotency
-/// against an engine older than v0.107.0 is rejected at registration time
-/// rather than quietly doing nothing — see the crate's version gate.
+/// just starts a new run). The exact engine version where enforcement was
+/// introduced, between v0.80.0 and v0.107.0, was not measured.
+/// [`WorkerBuilder::build`](crate::WorkerBuilder::build) refuses to
+/// register a declaration with idempotency against an engine reporting a
+/// version below [`IDEMPOTENCY_MIN_ENGINE_VERSION`](crate::IDEMPOTENCY_MIN_ENGINE_VERSION)
+/// (currently v0.107.0) with
+/// [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature), rather
+/// than registering it and letting the engine quietly ignore it.
 ///
 /// ```
 /// use std::time::Duration;

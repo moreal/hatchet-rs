@@ -5,6 +5,16 @@ use crate::{Error, Result};
 /// The oldest Hatchet engine this SDK works with.
 pub const MIN_ENGINE_VERSION: &str = "v0.80.0";
 
+/// The oldest engine that honours a workflow's `idempotency` config.
+///
+/// Measured, not guessed: on v0.80.0 the field is accepted at `PutWorkflow`
+/// but idempotency does not apply — a duplicate trigger silently starts a
+/// second run instead of being refused. On v0.107.0 it is enforced (a
+/// colliding trigger is rejected with an `AlreadyExists`/collision error).
+/// The exact version in between where enforcement was introduced was not
+/// measured, so this gates at the newer, verified value.
+pub const IDEMPOTENCY_MIN_ENGINE_VERSION: &str = "v0.107.0";
+
 /// Fails unless `reported` (as returned by `Dispatcher/GetVersion`, e.g.
 /// `"v0.107.0"`) is at least [`MIN_ENGINE_VERSION`].
 pub(crate) fn ensure_supported(reported: &str) -> Result<()> {
@@ -14,6 +24,20 @@ pub(crate) fn ensure_supported(reported: &str) -> Result<()> {
         return Err(Error::UnsupportedEngine {
             found: reported.to_string(),
             minimum: MIN_ENGINE_VERSION.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Fails unless `reported` is at least `minimum`, naming `feature`.
+pub(crate) fn ensure_feature(feature: &str, minimum: &str, reported: &str) -> Result<()> {
+    let found = parse(reported)?;
+    let wanted = parse(minimum).expect("a feature minimum is valid");
+    if found < wanted {
+        return Err(Error::UnsupportedFeature {
+            feature: feature.to_string(),
+            found: reported.to_string(),
+            minimum: minimum.to_string(),
         });
     }
     Ok(())
@@ -73,5 +97,31 @@ mod tests {
                 "{version:?}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_feature_gate_names_the_feature_the_engine_and_the_minimum() {
+        let err =
+            ensure_feature("idempotency", IDEMPOTENCY_MIN_ENGINE_VERSION, "v0.80.0").unwrap_err();
+        assert!(matches!(err, Error::UnsupportedFeature { .. }), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains("idempotency"), "{message}");
+        assert!(message.contains("v0.80.0"), "{message}");
+        assert!(
+            message.contains(IDEMPOTENCY_MIN_ENGINE_VERSION),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_new_enough_engine_passes_the_gate() {
+        ensure_feature("idempotency", IDEMPOTENCY_MIN_ENGINE_VERSION, "v0.107.0").unwrap();
+    }
+
+    #[test]
+    fn an_unparseable_engine_version_is_its_own_error_at_the_gate_too() {
+        let err =
+            ensure_feature("idempotency", IDEMPOTENCY_MIN_ENGINE_VERSION, "latest").unwrap_err();
+        assert!(matches!(err, Error::InvalidEngineVersion(_)), "{err:?}");
     }
 }

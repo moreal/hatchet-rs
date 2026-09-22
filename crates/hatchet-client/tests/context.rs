@@ -436,6 +436,45 @@ async fn spawn_triggers_a_child_run_with_parent_references() {
     assert_ne!(spawned[0], spawned[1], "each spawn is its own run");
 }
 
+/// The path `RunOpts::sticky` relies on: `Context::spawn` fills
+/// `desired_worker_id` with *this* worker's id, without the handler having
+/// to look it up.
+#[tokio::test]
+async fn a_sticky_child_is_asked_for_this_worker() {
+    let engine = MockEngine::start().await;
+    let child =
+        TaskBuilder::<Value, Value>::new("child").handler(|_ctx, input| async move { Ok(input) });
+    let (tx, mut run_ids) = mpsc::unbounded_channel();
+    let parent =
+        TaskBuilder::<Value, Value>::new("agent-run").handler(move |ctx: Context, _input| {
+            let (tx, child) = (tx.clone(), child.clone());
+            async move {
+                let id = ctx
+                    .spawn(&child, &json!({}), RunOpts::default().sticky())
+                    .await?;
+                let _ = tx.send(id);
+                Ok(json!(null))
+            }
+        });
+    let (worker_id, _running) = worker_running(&engine, &parent).await;
+
+    engine.push_action(start("run-1", "dev_agent-run:agent-run", json!({})));
+    let _spawned = recv(&mut run_ids).await;
+    wait_for_event(
+        &engine,
+        "run-1",
+        StepActionEventType::StepEventTypeCompleted,
+    )
+    .await;
+
+    let triggers = engine.requests_to::<v1::TriggerWorkflowRequest>("TriggerWorkflow");
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(
+        triggers[0].desired_worker_id.as_deref(),
+        Some(worker_id.as_str())
+    );
+}
+
 /// `spawn_workflow` addresses the *workflow*, under the same wire name the
 /// worker registered it as, and hangs it off this run like any other child.
 #[tokio::test]

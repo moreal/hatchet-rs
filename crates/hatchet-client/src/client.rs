@@ -134,9 +134,10 @@ impl Client {
     ///
     /// Panics if called outside a tokio runtime.
     pub fn new(config: ClientConfig) -> Result<Self> {
+        let gzip = config.gzip();
         let service = transport::connect(&config)?;
         let stop = CancellationToken::new();
-        let runs = RunListener::new(subscribing(service.clone()), stop.clone());
+        let runs = RunListener::new(subscribing(service.clone(), gzip), stop.clone());
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
@@ -191,7 +192,7 @@ impl Client {
     }
 
     pub(crate) fn dispatcher_grpc(&self) -> DispatcherClient<GrpcService> {
-        dispatcher_grpc(self.inner.service.clone())
+        dispatcher_grpc(self.inner.service.clone(), self.inner.config.gzip())
     }
 
     /// The listener every wait for a run result goes through. One per client,
@@ -201,25 +202,37 @@ impl Client {
     }
 
     pub(crate) fn admin_grpc(&self) -> AdminServiceClient<GrpcService> {
-        AdminServiceClient::new(self.inner.service.clone())
-            .send_compressed(CompressionEncoding::Gzip)
-            .accept_compressed(CompressionEncoding::Gzip)
+        let client = AdminServiceClient::new(self.inner.service.clone())
+            .accept_compressed(CompressionEncoding::Gzip);
+        if self.inner.config.gzip() {
+            client.send_compressed(CompressionEncoding::Gzip)
+        } else {
+            client
+        }
     }
 
     /// The v0 `EventsService`: where a running task's logs and stream events
     /// go.
     pub(crate) fn events_grpc(&self) -> EventsServiceClient<GrpcService> {
-        EventsServiceClient::new(self.inner.service.clone())
-            .send_compressed(CompressionEncoding::Gzip)
-            .accept_compressed(CompressionEncoding::Gzip)
+        let client = EventsServiceClient::new(self.inner.service.clone())
+            .accept_compressed(CompressionEncoding::Gzip);
+        if self.inner.config.gzip() {
+            client.send_compressed(CompressionEncoding::Gzip)
+        } else {
+            client
+        }
     }
 
     /// The v0 `WorkflowService`: where runs are triggered. Its
     /// `TriggerWorkflow` takes the *v1* request message.
     pub(crate) fn workflows_grpc(&self) -> WorkflowServiceClient<GrpcService> {
-        WorkflowServiceClient::new(self.inner.service.clone())
-            .send_compressed(CompressionEncoding::Gzip)
-            .accept_compressed(CompressionEncoding::Gzip)
+        let client = WorkflowServiceClient::new(self.inner.service.clone())
+            .accept_compressed(CompressionEncoding::Gzip);
+        if self.inner.config.gzip() {
+            client.send_compressed(CompressionEncoding::Gzip)
+        } else {
+            client
+        }
     }
 
     /// Pushes events to the engine, one at a time or in bulk.
@@ -252,10 +265,13 @@ impl Client {
     }
 }
 
-fn dispatcher_grpc(service: GrpcService) -> DispatcherClient<GrpcService> {
-    DispatcherClient::new(service)
-        .send_compressed(CompressionEncoding::Gzip)
-        .accept_compressed(CompressionEncoding::Gzip)
+fn dispatcher_grpc(service: GrpcService, gzip: bool) -> DispatcherClient<GrpcService> {
+    let client = DispatcherClient::new(service).accept_compressed(CompressionEncoding::Gzip);
+    if gzip {
+        client.send_compressed(CompressionEncoding::Gzip)
+    } else {
+        client
+    }
 }
 
 /// The run events one subscription is answered with.
@@ -270,11 +286,12 @@ type RunEventStream =
 /// taking its time, and reconnecting is the listener's own job.
 fn subscribing(
     service: GrpcService,
+    gzip: bool,
 ) -> impl FnMut(
     RequestStream,
 ) -> Pin<Box<dyn Future<Output = std::result::Result<RunEventStream, Status>> + Send>> {
     move |requests| {
-        let mut dispatcher = dispatcher_grpc(service.clone());
+        let mut dispatcher = dispatcher_grpc(service.clone(), gzip);
         Box::pin(async move {
             let events = dispatcher
                 .subscribe_to_workflow_runs(requests)

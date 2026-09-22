@@ -31,6 +31,15 @@ To be released.
  -  `Client::engine_version()` and `Client::check_engine_version()`, against
     `MIN_ENGINE_VERSION` (`v0.80.0`).
 
+ -  `ClientBuilder::gzip(bool)` (default on) and
+    `HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` — an SDK-specific environment
+    variable; the official SDKs only have Go's `DisableGzipCompression`
+    configuration field, with no environment variable at all. Turning it off
+    stops the client *sending* gzip-compressed requests on all four gRPC
+    clients (admin, events, workflows, dispatcher); it still advertises and
+    accepts gzip-compressed responses, matching the Go SDK's behaviour.
+    Precedence: explicit `.gzip(..)` over the environment over the default.
+
  -  `Context`: the task's input, its parents' outputs (`parent_output`,
     `parent_output_by_name`), additional metadata, retry count, and the run,
     task, action and worker ids.
@@ -72,6 +81,15 @@ To be released.
     every trigger path: `Task::run`/`run_no_wait`,
     `Workflow::run`/`run_no_wait`, `run_many` (bulk), and a handler's
     `Context::spawn`/`run`.
+
+ -  `Error::UnsupportedFeature` and a version gate at `WorkerBuilder::build()`:
+    registering a declaration with `idempotency` against an engine reporting
+    a version below `IDEMPOTENCY_MIN_ENGINE_VERSION` (`v0.107.0`, the newest
+    version this SDK verified idempotency is silently ignored below — the
+    exact introduction point in between was not measured) now fails clearly
+    at registration, instead of registering and letting the engine quietly
+    ignore the field. No gate needed for sticky, dynamic rate limits or
+    `PutRateLimit`: both supported engine versions behave the same for those.
 
  -  First release. `hatchet-client` and `hatchet-proto` share one version
     number and are released together.
@@ -117,6 +135,21 @@ To be released.
     key nobody registered, the same rule the official Python SDK enforces
     (`RateLimit.validate_rate_limit`); the official Go SDK does not check
     it. An empty static key is also `Error::InvalidDeclaration`.
+
+ -  `RunOpts::sticky()` and `RunOpts::desired_worker_id(id)`
+    (`TriggerWorkflowRequest.desired_worker_id`, field 8): pin a child run
+    (started with `Context::spawn`, `Context::spawn_workflow` or
+    `Context::run`) to the worker running the parent task, or to a named
+    worker. An explicit `desired_worker_id` wins over `sticky`, and is kept
+    even alongside it (unlike the Python SDK, which drops it). `sticky`
+    without a parent context (i.e. from a client rather than a handler) is
+    `Error::InvalidArgument` rather than a silent no-op. Observed against
+    `hatchet-lite`: the child workflow itself needs a sticky strategy
+    (`Workflow::sticky`) for `desired_worker_id` to be honoured at all —
+    without one, v0.80.0 silently drops the pin, and a worker that does not
+    serve the pinned child at all is silently rerouted to one that does (both
+    engine versions). No client-side guard against either case: neither one
+    hangs.
 
  -  `StickyStrategy` (`Soft`/`Hard`), `Workflow::sticky` and
     `TaskBuilder::sticky` for a standalone task: pins a run's tasks to the

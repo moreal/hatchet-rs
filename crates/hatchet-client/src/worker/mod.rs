@@ -28,7 +28,7 @@ use tonic::{Request, Status};
 
 use crate::declare::{ErasedHandler, Register, WorkflowDef};
 use crate::worker::runner::{Reporter, Runner};
-use crate::{Client, Error, LabelValue, Result, retry};
+use crate::{Client, Error, LabelValue, Result, retry, version};
 
 /// How many runs a worker takes on at once unless it says otherwise. The same
 /// default as the official Go SDK.
@@ -183,7 +183,11 @@ impl WorkerBuilder {
         }
         let registration = self.registration(handlers.keys().cloned().collect());
 
-        self.client.check_engine_version().await?;
+        let engine_version = self.client.engine_version().await?;
+        version::ensure_supported(&engine_version)?;
+        for declaration in &self.declarations {
+            declaration.check_engine_features(&engine_version)?;
+        }
         for request in requests {
             put_workflow(&self.client, &request).await?;
         }

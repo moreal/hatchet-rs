@@ -427,6 +427,20 @@ impl WorkflowDef {
         })
     }
 
+    /// Fails when this declaration asks for something `engine_version` does
+    /// not do. Checked once, at registration, because the alternative is the
+    /// engine silently ignoring the field.
+    pub(crate) fn check_engine_features(&self, engine_version: &str) -> Result<()> {
+        if self.options.idempotency.is_some() {
+            crate::version::ensure_feature(
+                "idempotency",
+                crate::version::IDEMPOTENCY_MIN_ENGINE_VERSION,
+                engine_version,
+            )?;
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         let name = &self.name;
 

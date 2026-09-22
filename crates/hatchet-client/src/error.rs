@@ -40,6 +40,19 @@ pub enum Error {
         minimum: String,
     },
 
+    /// The engine is new enough for this SDK, but not for one thing a
+    /// declaration asked for. Reported when the worker registers, rather
+    /// than letting the engine quietly ignore the field.
+    #[error("this engine ({found}) does not support {feature}; it needs at least {minimum}")]
+    UnsupportedFeature {
+        /// What was asked for, e.g. `"idempotency"`.
+        feature: String,
+        /// The version the engine reported.
+        found: String,
+        /// The oldest version that supports it.
+        minimum: String,
+    },
+
     /// A task or workflow declaration is invalid (duplicate task names, an
     /// unknown parent, …). Reported when the declaration is registered.
     #[error("invalid declaration: {0}")]

@@ -256,6 +256,48 @@ async fn an_engine_that_is_too_old_is_rejected_before_anything_is_registered() {
 }
 
 #[tokio::test]
+async fn an_idempotent_declaration_is_refused_on_an_engine_that_ignores_it() {
+    let engine = MockEngine::start().await;
+    engine.set_version("v0.80.0");
+    let idempotent = TaskBuilder::<Value, Value>::new("charge")
+        .idempotency(Idempotency::ttl("input.id", Duration::from_secs(60)))
+        .handler(|_ctx, input| async move { Ok(input) });
+
+    let error = client_for(&engine)
+        .worker("w")
+        .register(&idempotent)
+        .build()
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, Error::UnsupportedFeature { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("idempotency"), "{error}");
+    assert!(engine.calls_to("PutWorkflow").is_empty());
+    assert!(engine.calls_to("Register").is_empty());
+}
+
+#[tokio::test]
+async fn an_idempotent_declaration_registers_on_an_engine_that_enforces_it() {
+    let engine = MockEngine::start().await;
+    engine.set_version("v0.107.0");
+    let idempotent = TaskBuilder::<Value, Value>::new("charge")
+        .idempotency(Idempotency::ttl("input.id", Duration::from_secs(60)))
+        .handler(|_ctx, input| async move { Ok(input) });
+
+    let _worker = client_for(&engine)
+        .worker("w")
+        .register(&idempotent)
+        .build()
+        .await
+        .unwrap();
+
+    assert_eq!(engine.calls_to("PutWorkflow").len(), 1);
+}
+
+#[tokio::test]
 async fn declaration_mistakes_fail_before_any_rpc() {
     let engine = MockEngine::start().await;
     let client = client_for(&engine);

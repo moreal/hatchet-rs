@@ -774,6 +774,7 @@ impl Context {
                 // As with a stream chunk's index, claimed once so the retries
                 // below all carry the index this child was first sent under.
                 child_index: self.inner.next_child_index.fetch_add(1, Ordering::Relaxed),
+                worker_id: self.worker_id(),
             }),
         )?;
         let response = send(request, |request| {

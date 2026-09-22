@@ -33,6 +33,8 @@ pub struct RunOpts {
     priority: Option<Priority>,
     worker_labels: BTreeMap<String, DesiredLabel>,
     child_key: Option<String>,
+    sticky: bool,
+    desired_worker_id: Option<String>,
 }
 
 impl RunOpts {
@@ -65,6 +67,40 @@ impl RunOpts {
         self.child_key = Some(child_key.into());
         self
     }
+
+    /// Asks for the triggered run to go to the worker running *this* task.
+    ///
+    /// Only meaningful for a child run — a run started from inside a handler
+    /// with [`Context::spawn`](crate::Context::spawn),
+    /// [`Context::spawn_workflow`](crate::Context::spawn_workflow) or
+    /// [`Context::run`](crate::Context::run). There is no worker to stick to
+    /// when a run is triggered from a plain client, and asking for one there
+    /// is an [`Error::InvalidArgument`](crate::Error::InvalidArgument) rather
+    /// than a request that quietly does nothing; name the worker with
+    /// [`desired_worker_id`](RunOpts::desired_worker_id) if you really have
+    /// its id.
+    ///
+    /// The engine's own note on the field says it "requires the workflow
+    /// definition to have a sticky strategy", so the workflow being triggered
+    /// should carry [`Workflow::sticky`](crate::Workflow::sticky). When it
+    /// does not, the engine silently drops the pin instead of erroring or
+    /// hanging: on v0.80.0 a child with no sticky strategy of its own was
+    /// never pinned to the requested worker, and on both v0.80.0 and
+    /// v0.107.0 pointing at a worker that does not serve the child workflow
+    /// at all is silently rerouted to one that does. This SDK does not guard
+    /// against either case client-side, since neither one hangs.
+    pub fn sticky(mut self) -> Self {
+        self.sticky = true;
+        self
+    }
+
+    /// Asks for the triggered run to go to one named worker, whatever is
+    /// running this code. [`sticky`](RunOpts::sticky) is the same thing
+    /// without having to carry the id around; an id given here wins over it.
+    pub fn desired_worker_id(mut self, worker_id: impl Into<String>) -> Self {
+        self.desired_worker_id = Some(worker_id.into());
+        self
+    }
 }
 
 /// Identifies the parent task run a triggered workflow is a child of, and
@@ -73,6 +109,7 @@ pub(crate) struct ParentRef<'a> {
     pub(crate) workflow_run_id: &'a str,
     pub(crate) task_run_external_id: &'a str,
     pub(crate) child_index: i32,
+    pub(crate) worker_id: &'a str,
 }
 
 /// Builds the `TriggerWorkflow` request for running `name` (declared in
@@ -104,14 +141,30 @@ pub(crate) fn request<I: Serialize>(
         .map(|(key, label)| (key.clone(), label.to_proto()))
         .collect();
 
-    let (parent_id, parent_task_run_external_id, child_index, child_key) = match parent {
-        Some(parent) => (
-            Some(parent.workflow_run_id.to_string()),
-            Some(parent.task_run_external_id.to_string()),
-            Some(parent.child_index),
-            opts.child_key.clone(),
-        ),
-        None => (None, None, None, None),
+    let (parent_id, parent_task_run_external_id, child_index, child_key, parent_worker_id) =
+        match parent {
+            Some(parent) => (
+                Some(parent.workflow_run_id.to_string()),
+                Some(parent.task_run_external_id.to_string()),
+                Some(parent.child_index),
+                opts.child_key.clone(),
+                Some(parent.worker_id),
+            ),
+            None => (None, None, None, None, None),
+        };
+
+    let desired_worker_id = match (&opts.desired_worker_id, opts.sticky, parent_worker_id) {
+        (Some(explicit), _, _) => Some(explicit.clone()),
+        (None, true, Some(worker_id)) => Some(worker_id.to_string()),
+        (None, true, None) => {
+            return Err(Error::InvalidArgument(
+                "`RunOpts::sticky` only means something for a run started from inside a \
+                 task handler, which is what knows the worker to stick to; from a client, \
+                 name the worker with `RunOpts::desired_worker_id` instead"
+                    .to_string(),
+            ));
+        }
+        (None, false, _) => None,
     };
 
     Ok(v1::TriggerWorkflowRequest {
@@ -122,7 +175,7 @@ pub(crate) fn request<I: Serialize>(
         child_index,
         child_key,
         additional_metadata,
-        desired_worker_id: None,
+        desired_worker_id,
         priority: opts.priority.map(Priority::to_proto),
         desired_worker_labels,
     })
@@ -192,6 +245,7 @@ mod tests {
             workflow_run_id: "run-1",
             task_run_external_id: "task-run-1",
             child_index: 2,
+            worker_id: "worker-7",
         };
         let request = request("dev_", "agent-run", &json!({}), &opts, Some(parent)).unwrap();
         assert_eq!(request.parent_id, Some("run-1".to_string()));
@@ -209,5 +263,68 @@ mod tests {
         let input: HashMap<(i32, i32), i32> = HashMap::from([((1, 2), 3)]);
         let error = request("dev_", "agent-run", &input, &RunOpts::default(), None).unwrap_err();
         assert!(matches!(error, Error::Json(_)), "{error:?}");
+    }
+
+    #[test]
+    fn sticky_takes_the_current_workers_id_from_the_parent() {
+        let opts = RunOpts::default().sticky();
+        let parent = ParentRef {
+            workflow_run_id: "run-1",
+            task_run_external_id: "task-run-1",
+            child_index: 0,
+            worker_id: "worker-7",
+        };
+        let request = request("dev_", "child", &json!({}), &opts, Some(parent)).unwrap();
+        assert_eq!(request.desired_worker_id, Some("worker-7".to_string()));
+    }
+
+    #[test]
+    fn an_explicit_worker_id_wins_over_sticky() {
+        let opts = RunOpts::default().sticky().desired_worker_id("worker-9");
+        let parent = ParentRef {
+            workflow_run_id: "run-1",
+            task_run_external_id: "task-run-1",
+            child_index: 0,
+            worker_id: "worker-7",
+        };
+        let request = request("dev_", "child", &json!({}), &opts, Some(parent)).unwrap();
+        assert_eq!(request.desired_worker_id, Some("worker-9".to_string()));
+    }
+
+    #[test]
+    fn an_explicit_worker_id_needs_no_parent() {
+        let opts = RunOpts::default().desired_worker_id("worker-9");
+        let request = request("dev_", "child", &json!({}), &opts, None).unwrap();
+        assert_eq!(request.desired_worker_id, Some("worker-9".to_string()));
+    }
+
+    /// A top-level trigger has no worker to stick to, and silently ignoring the
+    /// request would be the worst of both worlds: the caller believes the run is
+    /// pinned and it is not.
+    #[test]
+    fn sticky_without_a_parent_is_an_invalid_argument() {
+        let opts = RunOpts::default().sticky();
+        let error = request("dev_", "child", &json!({}), &opts, None).unwrap_err();
+        assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+        assert!(error.to_string().contains("desired_worker_id"), "{error}");
+    }
+
+    #[test]
+    fn without_either_option_the_field_stays_unset() {
+        let parent = ParentRef {
+            workflow_run_id: "run-1",
+            task_run_external_id: "task-run-1",
+            child_index: 0,
+            worker_id: "worker-7",
+        };
+        let request = request(
+            "dev_",
+            "child",
+            &json!({}),
+            &RunOpts::default(),
+            Some(parent),
+        )
+        .unwrap();
+        assert_eq!(request.desired_worker_id, None);
     }
 }
