@@ -69,3 +69,7 @@
     code in that SDK reads that constant and the measurement contradicts it.
     Refusing is the point: an engine below the gate does not fail, it succeeds
     differently — every run is handed to a handler that expects a whole batch.
+
+ -  A runnable `examples/batch.rs` triggers five runs with one `run_many` call
+    and shows the handler answering all of them in a single call, in
+    `crates/hatchet-client/examples/` (see its `README.md`).

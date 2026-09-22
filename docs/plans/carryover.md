@@ -37,6 +37,15 @@
 - **`spawn_workflow`의 durable 짝이 없다.** `Context::spawn_workflow`(워크플로 전체를 자식으로 띄우는 것)에 대응하는 `DurableContext::spawn_workflow`는 만들지 않았다 — 자식이 워크플로면(태스크가 아니라) 결과 타입 하나로 역직렬화할 대상이 없다(워크플로의 출력은 태스크별로 나뉜다). 필요해지면 `DurableWorkflowRunHandle`(태스크별 출력을 주는 핸들) 같은 것을 검토한다.
 - **`branch_id`는 여전히 1만 관찰되었다**(위 P6 이후 항목과 같음 — `BranchDurableTask`는 P7도 부르지 않았다).
 
+## P8 이후
+- **`run_control::cancel_matching_hits_the_tagged_run_and_spares_the_control` 플레이크(v0.80.0)**(P8 Task 5에서 관찰): 전체 스위트 첫 실행에서 필터가 한 번도 매치되지 않아 실패했고(`"the filter must have matched the tagged run's task"`), 같은 테스트를 격리해 재실행하니 통과했다(`run_control.rs:448`). P8이 건드리지 않은 파일이라 배치 작업과 무관한 기존 타이밍 플레이크로 보인다 — `TasksFilter::statuses`가 핸들러보다 늦게 따라오는 엔진 자신의 기록에 맞춰진다는 기존 관찰(`## MVP 이후`의 `TasksFilter::statuses` 항목)과 같은 종류일 가능성이 높다. **제안하는 고침:** `cancel_matching`을 걸기 전에 그 필터가 매치할 실행의 엔진 쪽 상태 기록이 따라잡을 때까지 기다리거나(짧은 폴링), 태그된 실행을 좁게 잡는 대신 `additional_metadata`만으로 단언을 좁힌다.
+- **배치 게이트 임계값을 v0.81.0–v0.97.0 전 구간에서 실측했다**(Task 0 스파이크: v0.80.0, v0.88.0, v0.88.1, v0.90, v0.95, v0.96, v0.97.0, v0.98.0, v0.101, v0.105, v0.107.0 — 열한 개 태그). v0.80.0부터 v0.97.0까지는 `batch` 등록 필드를 받아들이되 조용히 무시하고 실행을 하나씩 배정하며, v0.98.0부터 실제로 한 액션으로 묶는다. `BATCH_MIN_ENGINE_VERSION = "v0.98.0"`은 실측한 정확한 경계이지 상한 추정이 아니다 — 더 좁힐 미실측 구간이 남아 있지 않다.
+- **배치 항목의 재시도가 무엇으로 돌아오는지는 엔진 동작만 관찰했고 SDK는 그 경로를 쓰지 않는다**(Task 0 결론 (g)): `retries: 1`을 강제로 건 배치 작업에서 실패한 항목이 새 `batch_id`의 단일 항목짜리 `START_BATCH`로 돌아오는 것을 실측했지만, 이 SDK는 배치 작업에 `retries`를 선언하는 것 자체를 `Error::InvalidDeclaration`으로 거절하므로(README Differences #11) 이 경로는 실제 사용자 코드에서는 닿지 않는다. 정책을 바꾸게 되면(예: 배치 작업의 `retries`를 허용하기로 한다면) 이 실측을 다시 확인할 것.
+- **`batch_group_max_runs`의 효과는 관찰하지 않았다.** `BatchConfig::group_max_runs`는 등록해서 보내기만 했고, 그것이 그룹당 배치 크기를 실제로 제한하는지는 통합 테스트로 확인하지 않았다.
+- **배치 작업을 워크플로 안에 넣고 부모를 달았을 때의 동작은 실측하지 않았다.** P8의 모든 통합 테스트는 단독(`standalone`) 배치 작업만 썼다 — 부모 출력이 배치 항목의 입력에 어떻게 섞이는지, 부모가 있는 배치 작업의 `on_success`/`on_failure` 상호작용은 미확인.
+- **배치 핸들러의 `Context`에서 무의미한 메서드(`log`, `put_stream`, `refresh_timeout`, `release_slot`)를 지금은 문서로만 경고하고 런타임에 거절하지 않는다.** 실제로 호출하면 빈 식별자(`task_run_id`가 빈 문자열 등)로 엔진에 요청을 보내고 조용히 실패하거나 아무 효과가 없다 — 컴파일 타임에 막을 수 없는 한, 배치 컨텍스트를 별도 타입으로 좁히거나 런타임에 `Err`를 돌려주는 안을 검토할 것.
+- **한 배치의 항목 하나만 취소하는 경로가 없다.** 장부 키가 `batch:<batch_id>`이므로 개별 멤버의 실행 id로 취소를 걸어도 아무것도 매치하지 않는다(무시된다) — 배치 전체를 취소하거나(그 배치를 지원하는 워커를 종료하거나) 기다리는 수밖에 없다. 엔진이 항목 단위 취소를 지원하게 되면 다시 볼 것.
+
 ## 언제든 (유지보수자 전용 경로, 낮은 우선순위)
 - `xtask`의 `vendor::install`·`codegen::run`은 대상 디렉터리를 먼저 지운다. 중간 실패 시 부분 상태가 남는다(git으로 복구 가능). 고친다면 임시 디렉터리에 만든 뒤 교체.
 - `vendor-protos`의 PID 기반 임시 디렉터리 이름 → `tempfile::TempDir`.

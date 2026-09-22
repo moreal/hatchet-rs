@@ -38,11 +38,22 @@ each crate's own README.
   way Go's `EvictAllWaiting` does (`sdks/go/internal/eviction/manager.go:207-236`)
   — one more facet of the graceful-shutdown difference above, since evicting
   the waiting ones at that exact moment would undo what the drain is there
-  to give in-flight runs.
+  to give in-flight runs; a batch handler's missing member fails only that
+  member, where Go (`sdks/go/workflow.go:813-821`) and Python
+  (`sdks/python/hatchet_sdk/worker/runner/runner.py:556-569`) fail the whole
+  batch and throw away the outputs the handler did produce; and a batch task
+  cannot declare `retries` (`Error::InvalidDeclaration`), where both official
+  SDKs silently force it to `0` (`sdks/go/batch_task_test.go:75-87`,
+  `sdks/python/hatchet_sdk/runnables/workflow.py:1650`).
 - Testing note: the eviction integration tests bring up their own worker
   (separate from the other durable tests') and budget at least 30 seconds —
   capacity eviction waits out a 10-second floor before a candidate is even
   eligible, plus the manager's 1 Hz tick and the engine's own dispatch.
+- Testing note: batch tasks need an engine that batches
+  (`BATCH_MIN_ENGINE_VERSION`, v0.98.0) — run those integration tests only
+  against v0.98.0 and newer, and trigger the runs meant to land in one batch
+  with a single `Task::run_many` call, not a loop of individual triggers,
+  so they actually arrive together.
 - Documentation states only what the code does. Anything called "verified
   against a real engine" must have an integration test behind it; say so
   explicitly where something was *not* verified.

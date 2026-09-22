@@ -40,7 +40,13 @@
 //! [`EvictionPolicy`] ([`TaskBuilder::eviction_policy`]) and the worker hands
 //! such a run back to the engine, which assigns it again — replaying its log —
 //! when what it was waiting for happens, or at once on
-//! [`RunsClient::restore_evicted`]. The
+//! [`RunsClient::restore_evicted`]. Also here: batch tasks —
+//! [`TaskBuilder::batch_handler`] declares one whose concurrent runs the
+//! engine buffers and hands to one worker as a single call, answered with one
+//! output per member ([`BatchInput`], [`BatchOutput`]);
+//! [`TaskBuilder::batch_broadcast_handler`] is the shape where one value goes
+//! to every member instead. Needs an engine of at least
+//! [`BATCH_MIN_ENGINE_VERSION`]. The
 //! REST management API is not implemented — but run control does not need it, since cancelling,
 //! replaying and inspecting a run are all gRPC here; the repository's README
 //! lists the whole roadmap and the differences from the official Go SDK.

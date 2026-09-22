@@ -11,6 +11,16 @@
 //! [`TaskBuilder::batch_handler`](crate::TaskBuilder::batch_handler) or
 //! [`batch_broadcast_handler`](crate::TaskBuilder::batch_broadcast_handler) and
 //! a [`BatchConfig`](crate::BatchConfig).
+//!
+//! The rules a batch handler lives by:
+//!
+//! * it is called **once** per batch, with every buffered input;
+//! * every member needs an answer — one left out of the [`BatchOutput`] is
+//!   reported failed, because the run behind it is waiting;
+//! * a member's failure is that member's alone; an error or panic out of
+//!   the handler itself fails **all** of them;
+//! * the batch is one unit of work for the worker: it takes one slot, not
+//!   one per member.
 
 use std::collections::BTreeMap;
 

@@ -80,6 +80,10 @@ To be released.
     Refusing is the point: an engine below the gate does not fail, it succeeds
     differently — every run is handed to a handler that expects a whole batch.
 
+ -  A runnable `examples/batch.rs` triggers five runs with one `run_many` call
+    and shows the handler answering all of them in a single call, in
+    `crates/hatchet-client/examples/` (see its `README.md`).
+
  -  `Client`, `Client::from_env()` and `Client::builder()`, resolving every
     setting from an explicit call first, then a `HATCHET_CLIENT_*` environment
     variable, then a claim inside the API token. The token's payload is

@@ -171,6 +171,7 @@ both. CI checks `--no-default-features`, `tls-ring` alone, and
 | Task context | Input, parent outputs, `was_skipped`, `step_run_errors` (in an on-failure handler), additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream` (read back with `Client::runs().stream`), `upsert_labels`; spawning child runs and awaiting them |
 | Durable tasks | `TaskBuilder::durable_handler` and the `DurableContext` it hands the handler: `sleep_for`, `sleep_until`, `wait_for_event`, `wait_for`/`wait_for_labeled` over the same `Condition`/`any_of` as a task's gates, `memo` and `now`, `spawn`/`spawn_many` to start deterministic child runs and await their results (`DurableRunHandle`); a reconnecting `V1Dispatcher.DurableTask` stream with a 1 Hz `worker_status`; a `durable` slot pool of its own (`WorkerBuilder::durable_slots`, 1000 by default); a diverged run reported non-retryable (`Error::Nondeterminism`); an engine-sent eviction cancelling the invocation without reporting it; worker-initiated eviction of a waiting durable invocation (`TaskBuilder::eviction_policy`, `EvictionPolicy`) and `RunsClient::restore_evicted` to requeue one directly |
 | Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels; sticky child runs (`RunOpts::sticky`); `rate_limits().put` to upsert a tenant-wide rate limit; `WorkflowResult::was_skipped`; `runs().cancel`/`replay`/`cancel_matching`/`replay_matching`/`details` and `RunHandle::cancel`/`WorkflowRunHandle::cancel`; `runs().stream`/`stream_by_metadata` and `RunHandle::stream`/`WorkflowRunHandle::stream` to read a run's output chunks in order |
+| Batch tasks | `TaskBuilder::batch_handler`/`batch_broadcast_handler` with a `BatchConfig` (`max_size`, `max_interval`, `group_key`, `group_max_runs`); the engine buffers concurrent runs and hands them to one worker as a single `START_BATCH`, answered once with a `BatchInput`/`BatchOutput` pair reported per member over `SendBatchActionEvent`; needs an engine that batches (v0.98.0 and newer) — `WorkerBuilder::build` refuses an older one |
 
 ### Not yet supported / roadmap
 
@@ -179,7 +180,6 @@ None of these exist today, and none of them are faked:
 - Durable branching (`AdminService.BranchDurableTask`). Durable tasks
   themselves, deterministic child spawn from a durable handler and
   worker-initiated eviction are all supported — see the table above.
-- Batch tasks.
 - The REST management API — runs, crons, schedules, workers, filters,
   webhooks, logs, metrics. Cancelling, replaying and inspecting a run do not
   wait on this: `Client::runs()` (`cancel`, `replay`, `cancel_matching`,
@@ -195,7 +195,7 @@ None of these exist today, and none of them are faked:
 
 ### Intentional design differences
 
-Nine, recorded in [`AGENTS.md`](AGENTS.md):
+Eleven, recorded in [`AGENTS.md`](AGENTS.md):
 
 1. **Graceful shutdown waits for the runs in flight.** Go does not; Python
    does, and this SDK follows Python. A worker asked to stop leaves the action
@@ -278,12 +278,38 @@ Nine, recorded in [`AGENTS.md`](AGENTS.md):
    time the drain exists to give them. The worker-initiated eviction manager
    stops with the durable stream, after the drain, having evicted nothing
    itself.
+10. **A missing batch member fails only itself, not the whole batch.** Both
+    official SDKs fail every member when the handler's returned map omits
+    one: Go's `NewStandaloneBatchTask` wrapper returns an error for the whole
+    call the moment one id is missing (`sdks/go/workflow.go:813-821`,
+    "handler result missing entry for batch member"), and Python's runner
+    raises before sending anything back to the engine
+    (`sdks/python/hatchet_sdk/worker/runner/runner.py:556-569`, "must return
+    a dict of outputs" / "returned outputs for unknown step run ids") —
+    either way the members the handler *did* answer for lose their outputs
+    too. This SDK reports the answered members' outcomes and fails only the
+    member left out, because a member that is never reported is left
+    `Running` by the engine until it times out (see Known limitations), and
+    throwing away good outputs to make that point is worse than reporting
+    them.
+11. **A batch task cannot declare `retries`.** Both official SDKs silently
+    force `retries` to `0` on a batch task regardless of what was asked for
+    (Go's `NewStandaloneBatchTask` hardcodes `Retries: 0` in the task options
+    it builds, verified by `sdks/go/batch_task_test.go:75-87`
+    (`TestNewStandaloneBatchTask_RetriesOverridesAreIgnored`); Python's
+    `batch` decorator does the same via `ComputedTaskParameters(retries=0,
+    ...)`, `sdks/python/hatchet_sdk/runnables/workflow.py:1650`). This SDK
+    refuses the declaration instead (`Error::InvalidDeclaration`) — the
+    engine itself does honour a nonzero `retries` on a batch task (a failed
+    member came back as a new single-item `START_BATCH`, measured against
+    v0.107.0), so silently overwriting it would hide a setting that quietly
+    does nothing rather than one that never had a chance to.
 
 ### Other user-visible behavioural differences
 
 These are implementation choices, not design goals:
 
-10. **Cancelling, replaying and inspecting a run go over gRPC, not REST.**
+12. **Cancelling, replaying and inspecting a run go over gRPC, not REST.**
    The official Go SDK's `RunsClient.Cancel` and `.Replay` call the REST API
    (`V1TaskCancelWithBodyWithResponse`/`V1TaskReplayWithBodyWithResponse`,
    `sdks/go/features/runs.go:129-152`), and only `.GetDetails` uses gRPC
@@ -293,13 +319,13 @@ These are implementation choices, not design goals:
    and one fewer client to configure, at the cost of a `TasksFilter` that is
    this SDK's own encoding of a wire message neither official SDK's gRPC
    path fills in (see Known limitations).
-11. **A cancelled run is its own error, not an empty-message failure.** Both
+13. **A cancelled run is its own error, not an empty-message failure.** Both
    official SDKs report a cancelled run through the same path as a failed
    one, with nothing distinguishing the two beyond an empty message. This
    SDK reports it as `Error::RunCancelled` instead, matched against the wire
    shape described in Known limitations rather than a status field the
    result stream does not carry.
-12. **`cancel_matching`/`replay_matching` refuse a filter with no narrowing
+14. **`cancel_matching`/`replay_matching` refuse a filter with no narrowing
    criterion.** Neither official SDK does this in its own validation — the
    Python SDK's `BulkCancelReplayOpts` only checks that `ids` or `filters` is
    given, not that the filter itself narrows anything
@@ -307,49 +333,49 @@ These are implementation choices, not design goals:
    additionally requires at least one of `statuses`, `workflow_ids` or
    `additional_metadata`, because `since`/`until` alone still match every run
    of the whole tenant in the window — see Known limitations.
-13. **A run handle keeps its `Client` alive.** `RunHandle` and
+15. **A run handle keeps its `Client` alive.** `RunHandle` and
    `WorkflowRunHandle` now hold a clone of the `Client` they were started
    from (an `Arc`, so the cost is a reference) so they can cancel and wait on
    their own; the official SDKs' equivalents are not a design this SDK is
    diverging from so much as a consequence of adding `cancel()` to the
    handle itself.
-14. **A namespace that already ends in `_` is not given another one.**
+16. **A namespace that already ends in `_` is not given another one.**
    `dev_` stays `dev_`; Go turns it into `dev__`. Python and TypeScript behave
    as this SDK does.
-15. **`run_many` stops at the chunk that failed** and returns the ids it
+17. **`run_many` stops at the chunk that failed** and returns the ids it
    already started as `Error::PartialBulkTrigger` (or the plain error, when
    nothing was started). Go sends every remaining chunk and joins the errors,
    which costs the positional correspondence between ids and inputs. Verified
    against real engines: on success, `run_many` pairs results with inputs by
    position.
-16. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
+18. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
    and the engine *rejects* `Register` with `UNKNOWN` (`invalid sdk: UNKNOWN`)
    — observed against a real engine during development. The SDK sends `extra = "rust"` instead,
    and omits `language_version` too.
-17. **The heartbeat interval starts when a beat completes**, not when it was
+19. **The heartbeat interval starts when a beat completes**, not when it was
    due — 4 seconds either way, and the same as Python. Go measures start to
    start, which follows a slow beat with one right behind it.
-18. **An engine below v0.80.0, or one whose version string will not parse, is
+20. **An engine below v0.80.0, or one whose version string will not parse, is
    an error at worker startup** (`Error::UnsupportedEngine` /
    `Error::InvalidEngineVersion`). Go treats a version it cannot parse as
    supported.
-19. **No fallback to the v1 action stream.** Stream errors are classified as
+21. **No fallback to the v1 action stream.** Stream errors are classified as
     in Go (including `Unimplemented` as fatal), with one exception: Go's action
     listener answers `Unimplemented` on `ListenV2` by falling back to the older
     `Listen` stream, while this SDK requires `ListenV2` — every supported
     engine (v0.80.0 and later) has it — and surfaces the error.
-20. **An on-failure or on-success task keeps the name it was declared with.**
+22. **An on-failure or on-success task keeps the name it was declared with.**
     All three SDKs differ here: Go overwrites the on-failure task's readable id
     with `on-failure` and its action with `<workflow>:on-failure`, Python
     appends `-on-failure` / `-on-success` to the declared name, and this SDK
     sends the name as written. So the name in `Register.actions`, in the keys
     of `Context::step_run_errors`, and in the dashboard is the one in the
     source.
-21. **On-failure handlers are declared on a workflow, not on a task.**
+23. **On-failure handlers are declared on a workflow, not on a task.**
     `Workflow::on_failure` is the only way to declare one; Go additionally lets
     a standalone task carry one (`StandaloneTask.OnFailure`). A standalone task
     that needs one becomes a one-task `Workflow`.
-22. **A condition's event key carries the namespace.** The official Go SDK
+24. **A condition's event key carries the namespace.** The official Go SDK
     sends it exactly as written (`pkg/worker/condition/condition.go:137`); the
     official Python SDK applies the namespace
     (`sdks/python/hatchet_sdk/conditions.py`,
@@ -358,13 +384,13 @@ These are implementation choices, not design goals:
     same treatment a namespaced client could never satisfy its own condition.
     A key that already starts with the namespace is left alone, so another
     namespace's events can still be waited on by their full key.
-23. **`cancel_if` exists, because Python has it and the current Go SDK does
+25. **`cancel_if` exists, because Python has it and the current Go SDK does
     not.** `sdks/go` exposes only `WithWaitFor` and `WithSkipIf`; there is no
     `WithCancelIf` anywhere in the official repository at v0.107.0, and the
     `CancelIf` field survives only on the deprecated `pkg/client/create` task
     struct. The official Python SDK exposes all three gates, and so does this
     SDK.
-24. **A sleep or event `skip_if`/`cancel_if` with no sleep or event `wait_for`
+26. **A sleep or event `skip_if`/`cancel_if` with no sleep or event `wait_for`
     beside it is rejected** as an `Error::InvalidDeclaration`, where both
     official SDKs accept the declaration (Python's only check over the three
     gates is that their readable keys are unique). Verified against real
@@ -373,18 +399,18 @@ These are implementation choices, not design goals:
     finishes — no error, anywhere. Having parents does not help, and neither
     does a `wait_for` made only of parent conditions, which an integration
     test pins on both versions against a control task that does run.
-25. **An or-group id is minted while the registration request is built**, not
+27. **An or-group id is minted while the registration request is built**, not
     when the condition is declared. Go and Python give each condition a fresh
     UUID at construction and overwrite it when it joins an or-group; a
     `Condition` here carries no id at all, so two identical declarations
     compare equal and what a declaration maps to can be tested by value.
-26. **A parent condition's default key includes its expression.** The engine
+28. **A parent condition's default key includes its expression.** The engine
     tells one task's conditions apart by a `readable_data_key`: Go uses the
     bare parent name, so two conditions reading the same parent collide, and
     Python appends the expression *and* the current time, so the same
     declaration never maps twice to the same request. This SDK uses the
     parent's name, plus `:<expression>` when there is one.
-27. **`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` is this SDK's own name.** The
+29. **`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` is this SDK's own name.** The
     official Go SDK has a configuration field `DisableGzipCompression`
     (`pkg/client/client.go:153`, v1 option `WithDisableGzipCompression`) and
     no environment variable at all; Python and TypeScript have neither.
@@ -392,28 +418,28 @@ These are implementation choices, not design goals:
     compressed answers, which is exactly what Go does (it registers the gzip
     codec unconditionally with `grpc.UseCompressor("gzip")` only skipped when
     disabled, `pkg/client/client.go:354-357`).
-28. **`RunOpts::desired_worker_id` is honoured on its own.** The official
+30. **`RunOpts::desired_worker_id` is honoured on its own.** The official
     Python SDK drops a `desired_worker_id` unless `sticky` is also set
     (`sdks/python/hatchet_sdk/clients/admin.py:388-390`); the official Go SDK
     has no explicit id at all, only `WithRunSticky`. Naming a worker here
     sends it, because an option that is silently dropped is worse than one
     that fails.
-29. **`RunOpts::sticky()` from a client is an error, not a no-op** — there is
+31. **`RunOpts::sticky()` from a client is an error, not a no-op** — there is
     no worker to stick to.
-30. **A static rate limit's wire is Go's, not Python's.** The official
+32. **A static rate limit's wire is Go's, not Python's.** The official
     Python SDK always sends `limit_values_expr = "-1"` and
     `duration = MINUTE` for a static limit
     (`sdks/python/hatchet_sdk/types/rate_limit.py`, `to_proto`); this SDK
     leaves both unset for `RateLimit::new`, as Go does
     (`pkg/client/admin.go:882-916`), unless `.limit_expr(..)` or
     `.duration(..)` is called explicitly.
-31. **`DurableContext::wait_for_labeled` exists, because Python has it and
+33. **`DurableContext::wait_for_labeled` exists, because Python has it and
     the current Go SDK does not.** The official Go SDK always sends an empty
     `label` on a durable `wait_for` (`pkg/worker/context.go:1207`); the
     official Python SDK lets the caller set one, and this SDK follows Python.
     Both supported engines accept a filled label; what the dashboard does
     with it was not measured from here.
-32. **A durable wait ends when its run is cancelled.** Neither official SDK
+34. **A durable wait ends when its run is cancelled.** Neither official SDK
     wakes a handler parked on a durable wait when the run is cancelled or
     evicted before the wait was registered — it stands there until the worker
     drops it. This SDK fails the wait instead, so the handler returns; the
@@ -435,7 +461,7 @@ These are implementation choices, not design goals:
   hang: the engine ran the child on a different worker in both directions
   (both engine versions). Naming a worker the child is not registered on is a
   silent no-op from the engine's side, even though this SDK still sends it
-  (see Differences #28).
+  (see Differences #30).
 - **Idempotency keys are only enforced on v0.107.0.** This SDK refuses to
   register a workflow that uses `Idempotency` against an older engine
   (`Error::UnsupportedFeature`, gated at `IDEMPOTENCY_MIN_ENGINE_VERSION`);
@@ -518,7 +544,7 @@ These are implementation choices, not design goals:
   UNIX_EPOCH` — and a filter with `since`/`until` as its only narrowing
   still matches every run of the whole tenant in that window, cancelled or
   replayed ones included; `cancel_matching`/`replay_matching` refuse such a
-  filter rather than send it (see Differences #12). `statuses` must be the
+  filter rather than send it (see Differences #14). `statuses` must be the
   engine's own enumerator names in upper case (`RunStatus::as_str`); anything
   else, including a lowercase name or a numeric code, comes back as a bare
   `Internal` error. A `statuses` filter also matches the engine's *own*
@@ -682,6 +708,34 @@ These are implementation choices, not design goals:
   diverged run's `Error::Nondeterminism` becomes a non-retryable `TaskError`
   and everything else (a stream that ended, an eviction, an ack that never
   arrived) becomes a retryable one.
+- **A `START_BATCH` carries no per-run identifiers.** Measured on every
+  engine that batches (v0.98.0 through v0.107.0): `task_run_external_id`,
+  `workflow_run_id`, `job_id`, `job_run_id`, `job_name`, `task_id` and
+  `task_name` all arrive as empty strings, and `retry_count` is `0`. Inside a
+  batch handler, `Context::task_run_id`, `Context::workflow_run_id` and
+  `Context::retry_count` are therefore always empty rather than naming some
+  arbitrary member — use `BatchInput::items` for a member's own
+  `workflow_run_id`. `Context::log`, `put_stream`, `refresh_timeout` and
+  `release_slot` are meaningless there for the same reason (there is no
+  single run behind the call) and are not refused, only documented.
+- **A batch flushes on a ~1-second default even when `max_interval` is left
+  unset.** Measured against v0.107.0: a batch below its `max_size` was still
+  handed to the worker after about a second, with `trigger_reason` naming
+  that default interval rather than the configured size. Do not read an
+  unset `max_interval` as "waits until full."
+- **A member omitted from a batch handler's answer is reported failed, not
+  left pending.** Measured against v0.107.0: a run behind a member the
+  handler never reports on stays `Running` for as long as the task's timeout
+  allows (observed 148 seconds, never reassigned) rather than being retried
+  or reassigned on its own — this is why the SDK reports it failed instead
+  of leaving it to the engine.
+- **One member of a batch cannot be cancelled on its own while the batch is
+  in flight.** The worker books a whole `START_BATCH` under one ledger key
+  (`batch:<batch_id>`), not one key per member, so a cancellation naming a
+  single member's run id matches nothing; only cancelling the batch's own
+  run (or shutting the worker down) reaches it.
+- **A batch task cannot declare `retries`.** Declaring one is
+  `Error::InvalidDeclaration` at registration — see Differences #11.
 
 ## Development
 

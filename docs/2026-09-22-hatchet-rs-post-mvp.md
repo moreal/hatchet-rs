@@ -3,7 +3,7 @@
 > **실행하는 에이전트에게:** 이 문서는 단계(P1–P11)별 작업 분해다. 각 단계를 시작할 때 superpowers:writing-plans로 **코드 수준 계획**(파일·테스트 코드·구현 코드·명령)을 `docs/plans/`에 먼저 쓰고, superpowers:subagent-driven-development(권장) 또는 superpowers:executing-plans로 실행한다. 단계마다 합격 기준을 모두 통과하고 보고한 뒤 다음 단계로 간다. 단계 간 이월 사항은 `docs/plans/carryover.md`에 적고, 처리하면 지운다.
 
 - 작성일: 2026-09-22
-- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)**, **P3 완료 (2026-09-22)**, **P4 완료 (2026-09-22)**, **P5 완료 (2026-09-22)**, **P6 완료 (2026-09-22)**, **P7 완료 (2026-09-22)** — 아래 각 절 참조.
+- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)**, **P3 완료 (2026-09-22)**, **P4 완료 (2026-09-22)**, **P5 완료 (2026-09-22)**, **P6 완료 (2026-09-22)**, **P7 완료 (2026-09-22)**, **P8 완료 (2026-09-23)** — 아래 각 절 참조.
 - 기준선: MVP(H0–H9) 완료. `main`의 `8715526` (`chore(changelog): manage the changelog with Sacho`). 크레이트 `hatchet-client`, `hatchet-proto`, `hatchet-testkit`, `hatchet-integration-tests`, `xtask`.
 - 목표: README "Not yet supported / roadmap"의 **모든 항목**과 `docs/plans/carryover.md`의 `## MVP 이후` **모든 항목**을 마일스톤에 배정해 구현한다. 구현하지 않기로 하는 항목은 이유와 함께 "결정 필요/보류"로 남긴다.
 - 제약: `AGENTS.md`와 동일. 특히 **커뮤니티 Rust SDK(eswolinsky3241, jakubadamw) 코드 참조·복사 금지**, 참고는 공식 Hatchet 저장소 v0.107.0(proto·Go·Python·TypeScript SDK)뿐. proto는 `api-contracts/`에 수정 없이 두고 생성 코드는 커밋한다(사용자에게 `protoc` 불필요). 최소 엔진 v0.80.0. 라이선스 MIT OR Apache-2.0. 게시·태그 푸시·공개 설정 변경은 대표 승인 없이 하지 않는다.
@@ -639,7 +639,9 @@ impl<I, O> TaskBuilder<I, O> { pub fn eviction_policy(self, p: EvictionPolicy) -
 
 ---
 
-## P8. 배치 작업
+## P8. 배치 작업 — **완료 (2026-09-23)**
+
+> **계획과 달라진 점(요약):** 최소 엔진 버전은 계획의 `v0.88.1`이 아니라 **`v0.98.0`**이다 — 실제로 열한 개 태그(v0.80.0부터 v0.107.0까지)를 실측해 보니 v0.80.0–v0.97.0은 `batch` 필드를 받아들이고도 조용히 무시하고 실행을 하나씩 배정했고, v0.98.0부터 실제로 묶었다; 공식 Python SDK가 적어 둔 `v0.88.1`은 어디서도 읽히지 않는 죽은 상수였다. 핸들러가 빠뜨린 항목은 **그 항목만** 실패로 보고하고 나머지는 그대로 성공시킨다 — Go·Python은 하나라도 빠지면 핸들러가 만든 출력까지 통째로 버리고 배치 전체를 실패시킨다. `retries`가 붙은 배치 작업은 등록 단계에서 `Error::InvalidDeclaration`으로 거절한다 — 두 공식 SDK는 말없이 0으로 덮어쓴다. `broadcast_output`에는 공개 손잡이를 두지 않았다: `batch_handler`/`batch_broadcast_handler` 중 어느 빌더 메서드를 썼는지가 그 값을 정하므로, 핸들러의 반환 타입과 등록이 어긋날 수 없다. 배치+durable은 애초에 타입으로 불가능하다(서로 다른 빌더 메서드). 항목에는 `retry_count`를 싣지 않는다 — 배치 항목의 재시도는 SDK가 거절하는 경로라 의미가 없다. 워커의 실행 장부 키는 `batch:<batch_id>`다(단일 실행의 `task_run_id`와 절대 충돌하지 않도록, 그리고 항목 하나만 취소하는 경로가 없다는 것을 그 자체로 드러내도록). CI 매트릭스는 계획대로 두 버전(v0.80.0, v0.107.0)만 쓴다 — v0.98.0 자체를 세 번째 버전으로 켤 필요는 없었다: 기준 8(배치가 되는 것)은 v0.107.0이, 기준 9(게이트)는 v0.80.0이 각각 증명한다. Task 0 스파이크 결론 (a)–(g) 요지: (a) 항목 스키마는 전체 액션 페이로드를 `payload` 아래 그대로 싣는다, (b) 항목은 `map<task run id, {payload, workflow_run_id}>`, (c) 배정된 액션의 모든 스칼라 식별자(태스크/워크플로/잡 run id 등)는 빈 문자열이고 `batch_size`/`batch_index`는 항상 `None`, (d) 그룹 키는 각 항목 입력에 대한 CEL이고 평가값이 `batch_key()`, (e) 트리거 사유는 사람이 읽는 문자열("batch size threshold N reached"/"batch max interval Ns elapsed")이다, (f) 핸들러가 보고하지 않은 항목은 엔진이 영원히 `Running`으로 남긴다(148초 관찰, 재배정 없음) — 그래서 SDK가 반드시 실패로 채워 보고해야 한다, (g) 엔진은 배치 항목에도 `retries`를 실제로 존중한다(재시도된 항목은 새 `batch_id`의 단일 항목 `START_BATCH`로 돌아온다), 하지만 SDK는 그 선언 자체를 정책으로 막는다.
 
 ### 목표
 같은 작업의 여러 실행을 엔진이 모아 한 번에 워커로 보내고, 워커가 한 핸들러 호출로 처리한 뒤 항목별로 결과를 보고한다.

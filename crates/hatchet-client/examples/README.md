@@ -1,6 +1,6 @@
 # Running the examples against hatchet-lite
 
-These ten examples are runnable `cargo` examples in `hatchet-client`. They
+These eleven examples are runnable `cargo` examples in `hatchet-client`. They
 need a real Hatchet engine to talk to; this walkthrough brings up
 `hatchet-lite` v0.107.0 in Docker, points the examples at it, runs each one,
 and cleans up afterwards.
@@ -176,6 +176,16 @@ finished — then awaits their results one at a time and sums them; a replay
 of the same spawn is handed the same three runs instead of starting three
 more, so restarting the worker mid-fan-out would not double-count anything.
 Verified against `hatchet-lite` v0.107.0)
+
+```sh
+cargo run -p hatchet-client --example batch
+```
+Expected final line: `batch of 5 run(s) completed with lengths: [7, 5, 4, 6, 6]`
+(the task declares `BatchConfig::max_size(5)`; the example triggers five runs
+together with one `run_many` call so the engine buffers them into a single
+`START_BATCH`, and the handler prints that it was called once with all five
+items before answering each one with its own output. Needs an engine that
+batches — v0.98.0 and newer; verified against `hatchet-lite` v0.107.0)
 
 ## 5. Clean up
 
