@@ -1021,6 +1021,11 @@ fn deliver(shared: &Shared, response: DurableTaskResponse) {
 /// What a `memo_ack` tells the caller: the entry it made, and the value an
 /// earlier invocation recorded under that key, if there is one.
 fn memo_ack(ack: &DurableTaskEventMemoAckResponse) -> Option<Ack> {
+    if ack.memo_already_existed && ack.memo_result_payload.is_none() {
+        // The engine knows the key but has no value for it; the caller will
+        // compute and record it again, which is worth noticing.
+        tracing::warn!(reference = ?ack.r#ref, "a memo exists on the engine but carries no payload");
+    }
     Some(Ack::Memo(MemoAck {
         reference: ack.r#ref.clone()?,
         existing: ack

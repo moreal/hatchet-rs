@@ -35,3 +35,5 @@
 - `vendor-protos`의 PID 기반 임시 디렉터리 이름 → `tempfile::TempDir`.
 - `cargo test --workspace`는 `protoc-bin-vendored`가 지원하는 호스트가 필요하다(신선도 테스트). musl/BSD 기여자가 생기면 AGENTS.md에 기록.
 - `Client::new`는 TLS 자료(시스템 루트·인증서 파일)를 동기 I/O로 읽는다. 비동기 생성자가 필요해지면 `spawn_blocking`.
+- **durable `wait_for`의 `or_group_id`가 재실행마다 새로 난수화된다**(P6 최종 리뷰): 재생된 `wait_for`는 로그의 것과 다른 group id를 싣는다. 두 엔진 모두 통과하지만(엔진이 group id를 결정성 비교에 쓰지 않는 것으로 보임) 확인되지 않은 가정이다. 결정적 group id(노드 순서 기반)로 바꿀지 검토.
+- **`DurableStream::send_pending`이 응답 읽기 `select!` 밖에서 `reserve()`를 기다린다**(P6 최종 리뷰 M1): 요청 큐(64)가 가득 차고 상대가 읽기를 멈추면 완료와 `worker_status`가 막힌다. 별도 전송 태스크로 분리 검토.

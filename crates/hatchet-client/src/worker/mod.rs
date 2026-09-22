@@ -333,14 +333,18 @@ impl WorkerBuilder {
             // an engine-sent cancellation does — the handler stops and **no
             // terminal event is reported**, because the run belongs to the
             // engine now.
-            let runner = Arc::clone(&runner);
+            // A weak handle: the runner owns the stream, so a strong one here
+            // would be a cycle that keeps both alive for ever.
+            let runner = Arc::downgrade(&runner);
             stream.on_server_evict(move |task_id, invocation_count| {
                 tracing::info!(
                     task_run_external_id = %task_id,
                     invocation_count,
                     "the engine evicted a durable invocation",
                 );
-                runner.cancel(task_id);
+                if let Some(runner) = runner.upgrade() {
+                    runner.cancel(task_id);
+                }
             });
         }
         Ok(Worker {
