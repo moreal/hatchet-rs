@@ -40,6 +40,25 @@
         `batch_index` and `batch_size` are `Option` because no engine measured
         has ever set them.
 
+ -  A worker runs an assigned `START_BATCH` as **one** run of its own, however
+    many task runs it answers for: one `default` slot, one handler call, and one
+    place in its ledger of runs in flight. Reports go out on
+    `Dispatcher/SendBatchActionEvent` — a STARTED naming every member before the
+    handler is called, and then at most two more, since one event type covers a
+    whole report: the members that succeeded, with each one's own output, and
+    the members that failed, with each one's message and its own
+    `should_not_retry`. Whatever the handler does, every member ends up in one
+    of them.
+
+     -  A handler that returns `Err`, panics, or is handed a payload whose items
+        cannot be read at all fails **every** member: nothing is known about any
+        one of them, and silence would leave them all running.
+     -  A cancelled batch reports no outcome for any member, exactly as a
+        cancelled ordinary run reports none — the engine owns it from then on. A
+        batch is booked under its `batch_id` rather than a task run id, so the
+        worker is asked to stop a batch as a whole (at shutdown); one member of
+        a batch that is already running cannot be cancelled on its own.
+
  -  `BATCH_MIN_ENGINE_VERSION` (`v0.98.0`) gates batch tasks, and a worker
     registering one on an older engine is refused by `WorkerBuilder::build` with
     `Error::UnsupportedFeature` before anything is registered. The value is

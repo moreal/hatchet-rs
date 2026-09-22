@@ -7,10 +7,13 @@
 use std::time::SystemTime;
 
 use hatchet_proto::prost_types::Timestamp;
-use hatchet_proto::root::{AssignedAction, StepActionEvent, StepActionEventType};
+use hatchet_proto::root::{
+    AssignedAction, BatchActionEvent, BatchActionEventItem, StepActionEvent, StepActionEventType,
+};
 use serde_json::Value;
 
 use crate::TaskError;
+use crate::batch::BatchMemberId;
 
 /// The run has begun. The engine wants no payload with it.
 pub(crate) fn started(action: &AssignedAction, worker_id: &str) -> StepActionEvent {
@@ -55,6 +58,112 @@ pub(crate) fn failed(
         Value::String(error.message().to_string()).to_string(),
         (!error.is_retryable()).then_some(true),
     )
+}
+
+/// Every member of a batch has begun.
+///
+/// One report for the whole batch, sent before the handler is called, exactly
+/// as both official SDKs do (`pkg/worker/worker.go:867-885`). The engine wants
+/// no payload with a STARTED (`dispatcher.proto`, "unused for
+/// STARTED/CANCELLED"), and this sends the same empty string an ordinary
+/// [`started`] report carries.
+pub(crate) fn batch_started(
+    action: &AssignedAction,
+    worker_id: &str,
+    members: &[BatchMemberId],
+) -> BatchActionEvent {
+    batch_event(
+        action,
+        worker_id,
+        StepActionEventType::StepEventTypeStarted,
+        members
+            .iter()
+            .map(|id| BatchActionEventItem {
+                task_run_external_id: id.clone(),
+                event_payload: String::new(),
+                retry_count: None,
+                should_not_retry: None,
+            })
+            .collect(),
+    )
+}
+
+/// These members of the batch succeeded; each payload is that member's own
+/// output as JSON.
+pub(crate) fn batch_completed(
+    action: &AssignedAction,
+    worker_id: &str,
+    items: &[(BatchMemberId, Value)],
+) -> BatchActionEvent {
+    batch_event(
+        action,
+        worker_id,
+        StepActionEventType::StepEventTypeCompleted,
+        items
+            .iter()
+            .map(|(id, output)| BatchActionEventItem {
+                task_run_external_id: id.clone(),
+                event_payload: output.to_string(),
+                retry_count: None,
+                should_not_retry: None,
+            })
+            .collect(),
+    )
+}
+
+/// These members of the batch failed; each payload is that member's message,
+/// encoded as a JSON string exactly as [`failed`] encodes an ordinary run's.
+///
+/// `should_not_retry` is per member and only ever `Some(true)`, for the same
+/// reason it is on an ordinary run: the absent flag means "retry as
+/// configured", and `Some(false)` would be a claim this SDK has no business
+/// making.
+pub(crate) fn batch_failed(
+    action: &AssignedAction,
+    worker_id: &str,
+    items: &[(BatchMemberId, TaskError)],
+) -> BatchActionEvent {
+    batch_event(
+        action,
+        worker_id,
+        StepActionEventType::StepEventTypeFailed,
+        items
+            .iter()
+            .map(|(id, error)| BatchActionEventItem {
+                task_run_external_id: id.clone(),
+                event_payload: Value::String(error.message().to_string()).to_string(),
+                retry_count: None,
+                should_not_retry: (!error.is_retryable()).then_some(true),
+            })
+            .collect(),
+    )
+}
+
+/// The half every batch report shares.
+///
+/// `job_id` is copied from the assignment, which the engine says is shared by
+/// every item in the batch and which the official Go SDK copies the same way
+/// (`pkg/worker/worker.go:940-951`). Measured against every engine that
+/// batches, it arrives **empty**, and the engine accepts the empty string back.
+///
+/// `retry_count` is deliberately left off every item: a batch action's own
+/// retry count is nobody's in particular, and the engine falls back to each
+/// task's current one when the field is unset.
+fn batch_event(
+    action: &AssignedAction,
+    worker_id: &str,
+    event_type: StepActionEventType,
+    items: Vec<BatchActionEventItem>,
+) -> BatchActionEvent {
+    BatchActionEvent {
+        worker_id: worker_id.to_string(),
+        job_id: action.job_id.clone(),
+        action_id: action.action_id.clone(),
+        batch_id: action.batch_id.clone(),
+        event_timestamp: Some(Timestamp::from(SystemTime::now())),
+        event_type: event_type as i32,
+        items,
+    }
 }
 
 fn event(
@@ -178,6 +287,87 @@ mod tests {
             failed(&action(), "worker-1", &TaskError::new("")).event_payload,
             "\"\"",
         );
+    }
+
+    /// A `START_BATCH` as an engine really sends one: a batch id, and nothing
+    /// in any of the per-run fields.
+    fn batch_action() -> AssignedAction {
+        AssignedAction {
+            action_id: "pipeline:embed".to_string(),
+            batch_id: Some("b-1".to_string()),
+            retry_count: 7,
+            ..AssignedAction::default()
+        }
+    }
+
+    #[test]
+    fn a_batch_started_report_names_every_member_and_carries_no_payload() {
+        let event = batch_started(
+            &batch_action(),
+            "worker-1",
+            &["a".to_string(), "b".to_string()],
+        );
+
+        assert_eq!(
+            event.event_type,
+            StepActionEventType::StepEventTypeStarted as i32
+        );
+        assert_eq!(event.items.len(), 2);
+        assert_eq!(event.items[0].task_run_external_id, "a");
+        assert_eq!(event.items[1].task_run_external_id, "b");
+        assert!(event.items.iter().all(|item| item.event_payload.is_empty()));
+        assert!(
+            event
+                .items
+                .iter()
+                .all(|item| item.should_not_retry.is_none())
+        );
+    }
+
+    #[test]
+    fn a_batch_report_carries_the_shared_ids_and_no_per_item_retry_count() {
+        let event = batch_completed(
+            &batch_action(),
+            "worker-1",
+            &[("a".to_string(), json!({"n": 1}))],
+        );
+
+        assert_eq!(
+            event.event_type,
+            StepActionEventType::StepEventTypeCompleted as i32
+        );
+        assert_eq!(event.worker_id, "worker-1");
+        assert_eq!(event.action_id, "pipeline:embed");
+        assert_eq!(event.batch_id.as_deref(), Some("b-1"));
+        // Empty on the assignment, and copied as it stands rather than invented.
+        assert_eq!(event.job_id, "");
+        assert!(event.event_timestamp.is_some());
+        assert_eq!(event.items[0].event_payload, r#"{"n":1}"#);
+        // The assignment's retry count is the batch's, not this member's: the
+        // engine falls back to each task's own when the field is unset.
+        assert_eq!(event.items[0].retry_count, None);
+        assert_eq!(event.items[0].should_not_retry, None);
+    }
+
+    #[test]
+    fn batch_failures_encode_the_message_as_a_json_string_per_member() {
+        let event = batch_failed(
+            &batch_action(),
+            "worker-1",
+            &[
+                ("a".to_string(), TaskError::new("bad \"thing\"")),
+                ("b".to_string(), TaskError::non_retryable("never again")),
+            ],
+        );
+
+        assert_eq!(
+            event.event_type,
+            StepActionEventType::StepEventTypeFailed as i32
+        );
+        assert_eq!(event.items[0].event_payload, "\"bad \\\"thing\\\"\"");
+        assert_eq!(event.items[0].should_not_retry, None);
+        assert_eq!(event.items[1].event_payload, "\"never again\"");
+        assert_eq!(event.items[1].should_not_retry, Some(true));
     }
 
     #[test]

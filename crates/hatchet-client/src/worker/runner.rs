@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use hatchet_proto::root::{ActionType, AssignedAction, StepActionEvent};
+use hatchet_proto::root::{ActionType, AssignedAction, BatchActionEvent, StepActionEvent};
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::events;
+use crate::batch::{self, BatchMemberId, BatchReport};
 use crate::context::Slot;
 use crate::declare::RegisteredAction;
 use crate::durable::DurableInvocation;
@@ -33,6 +34,15 @@ use crate::{Client, Context, TaskError};
 #[allow(clippy::type_complexity)]
 pub(crate) type Reporter =
     Arc<dyn Fn(StepActionEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// How a batch's reports reach the engine.
+///
+/// Separate from [`Reporter`] because the engine takes batch events on an RPC
+/// of their own (`/Dispatcher/SendBatchActionEvent`), not because a batch is
+/// reported any differently: the same "log it and move on" rule applies.
+#[allow(clippy::type_complexity)]
+pub(crate) type BatchReporter =
+    Arc<dyn Fn(BatchActionEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// How long a run that was asked to stop is given to wind down before the
 /// worker stops waiting for it and drops it where it stands.
@@ -66,8 +76,10 @@ struct Inner {
     /// registered.
     durable: Option<DurableRuntime>,
     report: Reporter,
-    /// The runs this worker has taken on, by `task_run_external_id`: those
-    /// waiting for a slot as well as those executing.
+    report_batch: BatchReporter,
+    /// The runs this worker has taken on, by `task_run_external_id` — or, for a
+    /// batch, by [`batch::run_key`]: those waiting for a slot as well as those
+    /// executing.
     runs: Mutex<HashMap<String, Run>>,
     /// Notified when the last run unregisters.
     idle: Notify,
@@ -135,6 +147,7 @@ impl Runner {
         slots: usize,
         durable: Option<DurableSetup>,
         report: Reporter,
+        report_batch: BatchReporter,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -144,6 +157,7 @@ impl Runner {
                 slots: Arc::new(Semaphore::new(slots)),
                 durable: durable.map(DurableRuntime::from),
                 report,
+                report_batch,
                 runs: Mutex::new(HashMap::new()),
                 idle: Notify::new(),
                 next_seq: AtomicU64::new(0),
@@ -157,6 +171,7 @@ impl Runner {
     pub(crate) fn dispatch(&self, action: AssignedAction) {
         match ActionType::try_from(action.action_type) {
             Ok(ActionType::StartStepRun) => self.start(action),
+            Ok(ActionType::StartBatch) => self.start_batch(action),
             Ok(ActionType::CancelStepRun) => self.cancel(&action.task_run_external_id),
             Ok(other) => tracing::warn!(
                 action_type = other.as_str_name(),
@@ -242,6 +257,34 @@ impl Runner {
                 // of its own.
                 () = kill.cancelled() => {}
                 () = run(&inner, action, cancel) => {}
+            }
+        });
+    }
+
+    /// Takes on one batch, which is **one** run of this worker however many
+    /// buffered task runs it answers for: one slot, one handler call, one
+    /// place in the ledger.
+    ///
+    /// Booked under [`batch::run_key`] rather than a `task_run_external_id`,
+    /// which a `START_BATCH` does not carry.
+    fn start_batch(&self, action: AssignedAction) {
+        let id = batch::run_key(&action);
+        let cancel = CancellationToken::new();
+        let kill = CancellationToken::new();
+        let seq = self.inner.register(&id, cancel.clone(), kill.clone());
+        // Owned by the future, for the reason `start` spells out.
+        let registration = Registration {
+            inner: Arc::clone(&self.inner),
+            id,
+            seq,
+        };
+
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let _registration = registration;
+            tokio::select! {
+                () = kill.cancelled() => {}
+                () = run_batch(&inner, action, cancel) => {}
             }
         });
     }
@@ -586,6 +629,212 @@ async fn execute(
     }
 }
 
+/// One batch, from its slot to its reports.
+///
+/// The shape of [`run`], with three differences that are all the same
+/// difference — a batch is one run standing in for many:
+///
+/// - what is reported is a list of members, not one run;
+/// - every way this can go wrong has to end in an outcome for **every** member,
+///   because a member the engine never hears about stays `Running` until it
+///   times out and is never assigned again;
+/// - a cancellation — the worker shutting down, since no single member can be
+///   cancelled — suppresses the terminal reports of the whole batch, exactly as
+///   it suppresses an ordinary run's.
+async fn run_batch(inner: &Inner, action: AssignedAction, cancel: CancellationToken) {
+    // Read before anything else can fail: these ids are who a failure would
+    // have to be reported to.
+    let members = batch::member_ids(&action);
+    if members.is_empty() {
+        // Nothing can be reported, because there is nobody to report about: an
+        // empty batch, or a payload that is not a map of items at all.
+        tracing::error!(
+            action_id = %action.action_id,
+            batch_id = ?action.batch_id,
+            "a batch arrived naming no members; dropping it",
+        );
+        return;
+    }
+
+    // One slot for the whole batch: it is one handler call, however many runs
+    // it answers for. Cancelled while it waits, and it never happened — no
+    // STARTED, no handler, nothing terminal.
+    let acquired = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            tracing::debug!(
+                batch_id = ?action.batch_id,
+                "a batch was cancelled while it waited for a slot; not starting it",
+            );
+            return;
+        }
+        permit = inner.slots_for(&action.action_id).acquire_owned() => permit,
+    };
+    let Ok(permit) = acquired else {
+        tracing::error!("the worker's slots were closed; dropping the batch");
+        return;
+    };
+    let slot = Slot::holding(permit);
+    let _slot_guard = SlotGuard(slot.clone());
+
+    if cancel.is_cancelled() {
+        tracing::debug!(
+            batch_id = ?action.batch_id,
+            "a batch was cancelled before it started; not starting it",
+        );
+        return;
+    }
+
+    // STARTED names every member and goes out before the handler is called,
+    // as both official SDKs do (`pkg/worker/worker.go:867-885`), from a task of
+    // its own so that a slow report does not delay the work.
+    let started = tokio::spawn({
+        let report = Arc::clone(&inner.report_batch);
+        let event = events::batch_started(&action, &inner.worker_id, &members);
+        async move { report(event).await }
+    });
+
+    let outcome = execute_batch(inner, &action, cancel.clone(), slot).await;
+
+    // ...but nothing terminal may overtake that STARTED.
+    if let Err(error) = started.await {
+        tracing::warn!(
+            %error,
+            batch_id = ?action.batch_id,
+            "reporting that a batch started did not finish",
+        );
+    }
+
+    if cancel.is_cancelled() {
+        tracing::debug!(
+            batch_id = ?action.batch_id,
+            "a cancelled batch finished; not reporting an outcome",
+        );
+        return;
+    }
+
+    let report = match outcome {
+        // Already one entry per member: the handler wrapper reconciles what the
+        // handler answered against what it was given.
+        BatchOutcome::Reported(report) => report,
+        BatchOutcome::FailedAll(error) => {
+            tracing::warn!(
+                batch_id = ?action.batch_id,
+                action_id = %action.action_id,
+                members = members.len(),
+                retryable = error.is_retryable(),
+                message = error.message(),
+                "a batch failed as a whole",
+            );
+            batch::fail_all(&members, &error)
+        }
+        BatchOutcome::Stopped => return,
+    };
+
+    let mut completed: Vec<(BatchMemberId, Value)> = Vec::new();
+    let mut failed: Vec<(BatchMemberId, TaskError)> = Vec::new();
+    for (id, result) in report {
+        match result {
+            Ok(output) => completed.push((id, output)),
+            Err(error) => failed.push((id, error)),
+        }
+    }
+
+    // Two reports at most, because one `event_type` covers a whole event.
+    // Completions first: if the second call never goes through, the members
+    // whose work is done are recorded as done.
+    if !completed.is_empty() {
+        (inner.report_batch)(events::batch_completed(
+            &action,
+            &inner.worker_id,
+            &completed,
+        ))
+        .await;
+    }
+    if !failed.is_empty() {
+        tracing::warn!(
+            batch_id = ?action.batch_id,
+            action_id = %action.action_id,
+            members = failed.len(),
+            "some members of a batch failed",
+        );
+        (inner.report_batch)(events::batch_failed(&action, &inner.worker_id, &failed)).await;
+    }
+}
+
+/// Runs the batch handler for one action, turning everything that can go wrong
+/// into something every member can be told.
+async fn execute_batch(
+    inner: &Inner,
+    action: &AssignedAction,
+    cancel: CancellationToken,
+    slot: Slot,
+) -> BatchOutcome {
+    let Some(handler) = inner
+        .handlers
+        .get(&action.action_id)
+        .and_then(|registered| registered.batch.clone())
+    else {
+        return BatchOutcome::FailedAll(TaskError::non_retryable(format!(
+            "this worker has no batch task registered for the action `{}`",
+            action.action_id
+        )));
+    };
+    // The batch's own context: its per-run accessors are empty, which
+    // `Context`'s rustdoc says in as many words. Cancellation and the slot are
+    // what a batch handler can really use, and both are the whole batch's.
+    let context = match Context::new(
+        action.clone(),
+        inner.worker_id.clone(),
+        inner.client.clone(),
+        cancel,
+        slot,
+        None,
+    ) {
+        Ok(context) => context,
+        Err(reason) => return BatchOutcome::FailedAll(TaskError::non_retryable(reason)),
+    };
+
+    // A task of its own, so a panic inside the handler fails the batch instead
+    // of unwinding the worker, and cannot outlive the batch that owns it.
+    let assignment = action.clone();
+    let mut handler_task = AbortOnDrop(tokio::spawn(
+        async move { handler(context, assignment).await },
+    ));
+    match (&mut handler_task.0).await {
+        Ok(Ok(report)) => BatchOutcome::Reported(report),
+        // The handler failed, or its items could not be read at all: either
+        // way nothing is known about any one member, so they all fail alike.
+        Ok(Err(error)) => BatchOutcome::FailedAll(error),
+        Err(error) if error.is_panic() => {
+            let message = panic_message(error.into_panic());
+            tracing::error!(
+                batch_id = ?action.batch_id,
+                action_id = %action.action_id,
+                message,
+                "a batch handler panicked",
+            );
+            // Retryable for the same reason an ordinary run's panic is: it
+            // might not happen again. A batch task has no retries of its own,
+            // so it is the engine that decides what that means.
+            BatchOutcome::FailedAll(TaskError::new(message))
+        }
+        Err(_) => BatchOutcome::Stopped,
+    }
+}
+
+/// What a batch has to say for itself.
+enum BatchOutcome {
+    /// One outcome per member, as the handler wrapper reconciled them.
+    Reported(BatchReport),
+    /// Every member fails the same way: the handler returned an error or
+    /// panicked, the payload could not be read, or there was no handler to
+    /// call.
+    FailedAll(TaskError),
+    /// Nothing to report: the batch was dropped before it produced anything.
+    Stopped,
+}
+
 /// What a run has to say for itself.
 enum Outcome {
     Completed(Value),
@@ -680,7 +929,8 @@ mod tests {
         actions.remove(0)
     }
 
-    /// A runner whose reports land in the returned channel.
+    /// A runner whose reports land in the returned channel. Its batch reports
+    /// go nowhere: [`runner_with_batch`] is for those.
     fn runner_with(
         handlers: Vec<(String, RegisteredAction)>,
         slots: usize,
@@ -699,8 +949,39 @@ mod tests {
             slots,
             None,
             report,
+            discarded_batch_reports(),
         );
         (runner, rx)
+    }
+
+    /// A runner whose **batch** reports land in the returned channel.
+    fn runner_with_batch(
+        handlers: Vec<(String, RegisteredAction)>,
+        slots: usize,
+    ) -> (Runner, mpsc::UnboundedReceiver<BatchActionEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let report_batch: BatchReporter = Arc::new(move |event: BatchActionEvent| {
+            let tx = tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(event);
+            })
+        });
+        let runner = Runner::new(
+            "worker-1".to_string(),
+            None,
+            handlers.into_iter().collect(),
+            slots,
+            None,
+            Arc::new(|_event| Box::pin(async {})),
+            report_batch,
+        );
+        (runner, rx)
+    }
+
+    /// Batch reports that go nowhere, for the tests that are about ordinary
+    /// runs.
+    fn discarded_batch_reports() -> BatchReporter {
+        Arc::new(|_event| Box::pin(async {}))
     }
 
     fn start_action(action_id: &str, run_id: &str, input: Value) -> AssignedAction {
@@ -1060,6 +1341,7 @@ mod tests {
             4,
             None,
             report,
+            discarded_batch_reports(),
         );
 
         runner.dispatch(start_action(&action_id, "run-1", json!("ok")));
@@ -1097,6 +1379,75 @@ mod tests {
             event_type(&next(&mut events).await),
             StepActionEventType::StepEventTypeCompleted
         );
+    }
+
+    fn batch_action(action_id: &str, payload: &str) -> AssignedAction {
+        AssignedAction {
+            action_type: ActionType::StartBatch as i32,
+            action_id: action_id.to_string(),
+            action_payload: payload.to_string(),
+            batch_id: Some("b-1".to_string()),
+            ..AssignedAction::default()
+        }
+    }
+
+    /// There is nobody to report to, so the batch is dropped rather than
+    /// reported about — the one case where silence is the only answer.
+    #[tokio::test]
+    async fn a_batch_naming_no_members_is_dropped_without_a_report() {
+        let task = TaskBuilder::<Value, Value>::new("t")
+            .batch_handler(crate::BatchConfig::max_size(2), |_ctx, _batch| async move {
+                Ok(crate::BatchOutput::new())
+            });
+        let (action_id, handler) = handler_of(&task);
+        let (runner, mut events) = runner_with_batch(vec![(action_id.clone(), handler)], 4);
+
+        for nobody in ["{}", "[1, 2]", "not json at all", ""] {
+            runner.dispatch(batch_action(&action_id, nobody));
+        }
+
+        wait_until_idle(&runner).await;
+        assert!(
+            matches!(events.try_recv(), Err(TryRecvError::Empty)),
+            "a batch with no members reported something",
+        );
+    }
+
+    /// The engine assigned a batch for an action this worker does not serve:
+    /// every member has to be told, or every one of them hangs.
+    #[tokio::test]
+    async fn a_batch_for_an_unknown_action_fails_every_member() {
+        let (runner, mut events) = runner_with_batch(Vec::new(), 4);
+
+        runner.dispatch(batch_action(
+            "ghost:step",
+            &json!({"run-a": {}, "run-b": {}}).to_string(),
+        ));
+
+        let started = next(&mut events).await;
+        assert_eq!(
+            started.event_type,
+            StepActionEventType::StepEventTypeStarted as i32
+        );
+        assert_eq!(started.items.len(), 2);
+        let failed = next(&mut events).await;
+        assert_eq!(
+            failed.event_type,
+            StepActionEventType::StepEventTypeFailed as i32
+        );
+        assert_eq!(failed.items.len(), 2);
+        assert!(
+            failed.items[0].event_payload.contains("ghost:step"),
+            "{:?}",
+            failed.items[0],
+        );
+        assert!(
+            failed
+                .items
+                .iter()
+                .all(|item| item.should_not_retry == Some(true))
+        );
+        wait_until_idle(&runner).await;
     }
 
     #[tokio::test]

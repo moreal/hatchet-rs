@@ -42,6 +42,34 @@ const LOG_LEVEL: &str = "INFO";
 ///
 /// A handler is handed one; there is no way to build one yourself.
 ///
+/// # In a batch handler
+///
+/// A batch task's handler is given a `Context` for the **batch**, not for any
+/// one of the runs buffered into it, and the engine's `START_BATCH` carries no
+/// per-run identifiers to build one from: measured on every engine that
+/// batches (v0.98.0 through v0.107.0), `task_run_external_id`,
+/// `workflow_run_id`, `job_id`, `job_run_id`, `job_name`, `task_id` and
+/// `task_name` all arrive as **empty strings**, and `retry_count` as `0`. So
+/// [`task_run_id`](Self::task_run_id),
+/// [`workflow_run_id`](Self::workflow_run_id),
+/// [`retry_count`](Self::retry_count), [`input_raw`](Self::input_raw),
+/// [`parent_output`](Self::parent_output) and everything else that describes
+/// one run are meaningless there — empty rather than some arbitrary member's —
+/// and the calls that name a run to the engine ([`log`](Self::log),
+/// [`put_stream`](Self::put_stream),
+/// [`refresh_timeout`](Self::refresh_timeout),
+/// [`release_slot`](Self::release_slot)) have no run to name. Everything about
+/// the batch is on [`BatchInput`](crate::BatchInput) instead: its members and
+/// their inputs, its id, its key, and why it was flushed.
+///
+/// What does work is what belongs to the batch as a whole:
+/// [`action_id`](Self::action_id), [`worker_id`](Self::worker_id),
+/// [`spawn`](Self::spawn) and the client accessors — and
+/// [`is_cancelled`](Self::is_cancelled) and [`cancelled`](Self::cancelled),
+/// which fire when the worker is shutting down. A cancelled batch reports no
+/// outcome for any member, and one member of a running batch cannot be
+/// cancelled on its own.
+///
 /// ```no_run
 /// use std::time::Duration;
 ///

@@ -663,7 +663,23 @@ impl<I, O> TaskBuilder<I, O> {
     ///
     /// Both official SDKs instead fail the whole batch when a member is
     /// missing, throwing away the outputs the handler did produce; this SDK
-    /// keeps them.
+    /// keeps them. A handler that panics fails every member the same way an
+    /// `Err` does.
+    ///
+    /// # How a batch runs on the worker
+    ///
+    /// A batch is **one** run of the worker, however many task runs it answers
+    /// for: it takes one `default` slot, and the STARTED naming every member is
+    /// reported before the handler is called. What comes back is at most two
+    /// reports — the members that succeeded, then the ones that failed —
+    /// because one event type covers a whole report.
+    ///
+    /// The [`Context`] the handler is given is the **batch's**: its per-run
+    /// accessors are empty, as [`Context`]'s own documentation sets out, and
+    /// everything about the batch is on [`BatchInput`]. Cancellation is the
+    /// batch's too: the worker shutting down cancels the whole batch and
+    /// nothing terminal is reported for any member, and there is no way to
+    /// cancel one member of a batch that is already running.
     ///
     /// # Rules a batch task is held to
     ///

@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime};
 
 use hatchet_proto::prost_types::Timestamp;
 use hatchet_proto::root::{
-    AssignedAction, HeartbeatRequest, RuntimeInfo, StepActionEvent, WorkerListenRequest,
-    WorkerRegisterRequest, WorkerUnsubscribeRequest,
+    AssignedAction, BatchActionEvent, HeartbeatRequest, RuntimeInfo, StepActionEvent,
+    WorkerListenRequest, WorkerRegisterRequest, WorkerUnsubscribeRequest,
 };
 use hatchet_proto::v1;
 use tokio::sync::mpsc;
@@ -29,7 +29,7 @@ use tonic::{Code, Request, Status};
 use crate::declare::{Register, RegisteredAction, WorkflowDef};
 use crate::durable::eviction::{self, EvictionBook};
 use crate::durable::stream::DurableStream;
-use crate::worker::runner::{DurableSetup, Reporter, Runner};
+use crate::worker::runner::{BatchReporter, DurableSetup, Reporter, Runner};
 use crate::{Client, Error, LabelValue, Result, retry, version};
 
 /// How many runs a worker takes on at once unless it says otherwise. The same
@@ -334,6 +334,7 @@ impl WorkerBuilder {
         );
 
         let report = reporter(self.client.clone());
+        let report_batch = batch_reporter(self.client.clone());
         // The stream is built here rather than on the first durable action
         // because the worker id — the first thing it must say — is already
         // known. The official SDKs open it lazily for want of that id.
@@ -389,6 +390,7 @@ impl WorkerBuilder {
             self.slots as usize,
             durable_setup,
             report,
+            report_batch,
         ));
         if let Some(stream) = &durable {
             // The engine says this invocation is stale: cancel the run the way
@@ -895,6 +897,37 @@ fn beating(
     }
 }
 
+/// Reports a batch's events to the engine, under the unary retry policy.
+///
+/// Dropped on failure for the same reason [`reporter`] drops one: a run must
+/// never be held up by a report. The cost is higher here — every member of the
+/// batch is in the report that was lost — which is why the log line names how
+/// many runs it was about.
+fn batch_reporter(client: Client) -> BatchReporter {
+    Arc::new(move |event: BatchActionEvent| {
+        let client = client.clone();
+        Box::pin(async move {
+            let sent = retry::unary(|| {
+                let mut dispatcher = client.dispatcher_grpc();
+                let request = retry::timed(event.clone());
+                async move { dispatcher.send_batch_action_event(request).await }
+            })
+            .await;
+            if let Err(status) = sent {
+                tracing::error!(
+                    batch_id = ?event.batch_id,
+                    action_id = %event.action_id,
+                    event_type = event.event_type,
+                    items = event.items.len(),
+                    code = ?status.code(),
+                    message = status.message(),
+                    "could not report a batch event to the engine",
+                );
+            }
+        })
+    })
+}
+
 /// Reports a run's events to the engine, under the unary retry policy.
 ///
 /// A report that will not go through is logged and dropped: a run must never
@@ -1388,6 +1421,7 @@ mod tests {
                 4,
                 None,
                 reporter(client.clone()),
+                batch_reporter(client.clone()),
             )),
             durable: None,
             durable_slots: DEFAULT_DURABLE_SLOTS,

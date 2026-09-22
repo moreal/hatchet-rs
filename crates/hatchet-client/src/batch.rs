@@ -418,6 +418,61 @@ pub(crate) fn reconcile<O: serde::Serialize>(
     }
 }
 
+/// Every member a `START_BATCH` names, in id order, whether or not its item can
+/// be read.
+///
+/// The worker needs the ids before it knows whether anything else about the
+/// batch makes sense: a handler that panics, or a payload whose items are of
+/// some shape this SDK cannot read, still has to be answered for — a member the
+/// engine never hears about is left `Running` until it times out. Only the keys
+/// are read here, so an item this SDK could not parse still yields the id of
+/// the run behind it.
+///
+/// A payload that is not a JSON object at all names nobody, and the batch has
+/// to be dropped: there is no run to report anything against.
+pub(crate) fn member_ids(action: &AssignedAction) -> Vec<BatchMemberId> {
+    let raw = action.action_payload.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<BTreeMap<BatchMemberId, serde::de::IgnoredAny>>(raw) {
+        Ok(items) => items.into_keys().collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Every member fails the same way: the handler returned an error or panicked,
+/// or the batch payload could not be read at all.
+pub(crate) fn fail_all(members: &[BatchMemberId], error: &TaskError) -> BatchReport {
+    members
+        .iter()
+        .map(|id| (id.clone(), Err(error.clone())))
+        .collect()
+}
+
+/// The key a batch is booked under in the runner's ledger of runs in flight.
+///
+/// A `START_BATCH` carries no `task_run_external_id` — every scalar identifier
+/// on it is an empty string — so the engine's batch id stands in, prefixed so
+/// that it can never collide with a run's own id. One consequence is
+/// deliberate: a cancellation naming a **single member** matches no entry and
+/// is ignored, because a member of a batch that is already running cannot be
+/// cancelled on its own. Shutdown still reaches the batch, which is cancelled
+/// as a whole like any other run.
+///
+/// The counter is only for the batch an engine sent without an id, which no
+/// measured engine does: two such batches must still be told apart, or the
+/// second would cancel the first.
+pub(crate) fn run_key(action: &AssignedAction) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    match action.batch_id.as_deref() {
+        Some(id) if !id.is_empty() => format!("batch:{id}"),
+        _ => format!("batch:anonymous:{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,6 +679,62 @@ mod tests {
 
         assert!(report["a"].as_ref().unwrap_err().is_retryable());
         assert_eq!(report["bad"].as_ref().unwrap(), &json!(1));
+    }
+
+    /// The ids come off the payload's keys alone, so a batch whose items this
+    /// SDK cannot read still has someone to report to.
+    #[test]
+    fn the_members_are_named_even_when_their_items_cannot_be_read() {
+        assert_eq!(
+            member_ids(&action(&[("b", json!(1)), ("a", json!(2))])),
+            vec!["a".to_string(), "b".to_string()],
+            "in id order, as the handler sees them",
+        );
+
+        let unreadable = AssignedAction {
+            action_payload: json!({"a": 1, "b": "not an item"}).to_string(),
+            ..AssignedAction::default()
+        };
+        assert_eq!(
+            member_ids(&unreadable),
+            vec!["a".to_string(), "b".to_string()],
+        );
+
+        for nobody in ["", "   ", "[1, 2]", "not json at all", "null"] {
+            let action = AssignedAction {
+                action_payload: nobody.to_string(),
+                ..AssignedAction::default()
+            };
+            assert!(member_ids(&action).is_empty(), "{nobody:?}");
+        }
+    }
+
+    #[test]
+    fn failing_the_whole_batch_gives_every_member_the_same_error() {
+        let members = vec!["a".to_string(), "b".to_string()];
+        let report = fail_all(&members, &TaskError::non_retryable("the model is down"));
+
+        assert_eq!(report.len(), 2);
+        for id in &members {
+            let error = report[id].as_ref().unwrap_err();
+            assert_eq!(error.message(), "the model is down");
+            assert!(!error.is_retryable());
+        }
+        // Retryability is the handler's to decide, not this function's.
+        let retryable = fail_all(&members, &TaskError::new("try again"));
+        assert!(retryable["a"].as_ref().unwrap_err().is_retryable());
+    }
+
+    #[test]
+    fn a_batch_is_booked_under_its_batch_id() {
+        assert_eq!(run_key(&action(&[("a", json!(1))])), "batch:b-1");
+
+        // No engine measured leaves the id out, but two batches that did would
+        // still have to be told apart.
+        let anonymous = AssignedAction::default();
+        let first = run_key(&anonymous);
+        assert!(first.starts_with("batch:anonymous:"), "{first}");
+        assert_ne!(first, run_key(&anonymous));
     }
 
     #[test]
