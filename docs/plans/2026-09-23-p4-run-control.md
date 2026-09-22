@@ -1010,101 +1010,170 @@ P4 절(`docs/2026-09-22-hatchet-rs-post-mvp.md:293-374`)을 공식 체크아웃�
 > **채우는 규칙:** 관찰만 적는다. 돌리지 못한 칸은 `미실측`. 응답(`OK`/`ERR`)과 **실제로 무슨 일이 일어났는지**(핸들러가 취소를 봤는가, 이벤트가 왔는가)를 절대 한 줄에 섞지 않는다. 결론 (a)–(j)는 뒤 태스크가 근거로 삼으므로 **관찰에서 곧바로 따라 나오는 것만** 적는다.
 
 실행: `HATCHET_LITE_VERSION=<v> cargo test -p hatchet-integration-tests --locked -- --ignored <probe> --test-threads=1 --nocapture`.
-로그: `/tmp/p4-probe-{a,b,cdef}-{107,80}.log`, `/tmp/p4-timeout-{107,80}.log`.
+스파이크 파일(`tests/engine/spike_p4.rs`)은 이 절을 채운 뒤 삭제했다. 계획서의 프로브 A–H에 더해, 놀란 관찰을 가른 프로브 셋을 더 돌렸다: **A2**(조건 대기 중인 작업을 취소할 수 있는가), **B2**(`cancel_if`가 실행 중 핸들러를 중단시키는가 — 유일하게 선언 가능한 모양으로), **E2**(필터 인코딩을 실행 id와 엔진 자신의 상태에 짝지어).
 
 ### Probe A — 명시적 `CancelTasks`
 
+작업 둘짜리 워크플로(`lead` → `hold`), `hold`가 RUNNING인 동안 취소.
+
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 워크플로 실행 id로 취소: 응답 `cancelled_tasks` | | |
-| 워크플로 실행 id로 취소: `ctx.cancelled()` 발동 | | |
-| 워크플로 실행 id로 취소: `WorkflowRunEvent`가 왔는가 / results 원문 | | |
-| 워크플로 실행 id로 취소: `handle.result()` | | |
-| 작업 실행 id로 취소: 응답 `cancelled_tasks` | | |
-| 작업 실행 id로 취소: `ctx.cancelled()` 발동 | | |
-| 작업 실행 id로 취소: `WorkflowRunEvent`가 왔는가 / results 원문 | | |
-| 작업 실행 id로 취소: `handle.result()` | | |
-| QUEUED 작업(취소 후 시작 전): 응답·이벤트·결과 | | |
-| 단일 작업 실행에서 두 id가 같은가(대조 확인) | | |
+| 워크플로 실행 id로 취소: 응답 `cancelled_tasks` | `OK ["d627fab0-385f-4eb4-98f9-59a783bc8631"]` (= 보낸 워크플로 실행 id를 그대로 echo) | `OK ["9bcc8180-4b53-4703-8672-bf8696586a07"]` (같음) |
+| 워크플로 실행 id로 취소: `ctx.cancelled()` 발동 | **발동함** — `Ok(Some("899cc682-690d-4327-ab81-3fbf7f0c40bc"))`(= `hold`의 작업 실행 id) | **발동함** — `Ok(Some("7d4818b7-6bac-42c3-81a4-36273b739516"))` |
+| 워크플로 실행 id로 취소: `WorkflowRunEvent`가 왔는가 / results 원문 | **왔다**(`event_type: Finished`, 25초 안에 하나). results 셋: `task_name: "lead", error: None, output: Some("{\"ok\":true}")` / `task_name: "lead", error: Some(""), output: None` / `task_name: "hold", error: Some(""), output: None` — **이미 성공한 `lead`에 `error: Some("")`인 줄이 하나 더 붙는다** | 같음(줄 셋, `lead` 중복 포함) |
+| 워크플로 실행 id로 취소: `handle.result()` | `Err(RunFailed { run_id: "d627fab0-…", errors: [TaskFailure { task_name: "lead", message: "" }, TaskFailure { task_name: "hold", message: "" }] })` | `Err(RunFailed { run_id: "9bcc8180-…", errors: [TaskFailure { task_name: "lead", message: "" }, TaskFailure { task_name: "hold", message: "" }] })` |
+| 작업 실행 id로 취소: 응답 `cancelled_tasks` | `OK ["5768d795-57b6-4fe1-ba72-ebcab752c3fa"]` (보낸 id echo) | `OK ["218fd4f5-d56c-469b-bc8f-d3d07a386cb3"]` |
+| 작업 실행 id로 취소: `ctx.cancelled()` 발동 | **발동함** — `Ok(Some("5768d795-…"))` | **발동함** — `Ok(Some("218fd4f5-…"))` |
+| 작업 실행 id로 취소: `WorkflowRunEvent`가 왔는가 / results 원문 | **왔다**(`Finished`). results 둘: `"lead", error: None, output: Some("{\"ok\":true}")` / `"hold", error: Some(""), output: None` — **`lead` 중복이 없다** | 같음(줄 둘) |
+| 작업 실행 id로 취소: `handle.result()` | `Err(RunFailed { run_id: "2ef4c23a-…", errors: [TaskFailure { task_name: "hold", message: "" }] })` | `Err(RunFailed { run_id: "bbb169de-…", errors: [TaskFailure { task_name: "hold", message: "" }] })` |
+| QUEUED 작업(트리거 직후 취소): 응답·이벤트·결과 | 응답 `OK ["e0034881-…"]`. **그런데 실행이 멈추지 않았다**: 취소 뒤에 `hold`가 새로 시작해(`a handler started anyway: Ok(Some("c7dd20d6-…"))`) 40초를 끝까지 돌았다 — 이벤트의 results 셋은 `"lead" error: None output: Some("{\"ok\":true}")` / `"lead" error: Some("") output: None` / **`"hold" error: None output: Some("{\"ok\":false}")`**. `result()` = `Err(RunFailed { errors: [TaskFailure { task_name: "lead", message: "" }] })` | 응답 `OK ["bf8d9687-…"]`, 역시 `a handler started anyway: Ok(Some("40c46c76-…"))`. 프로브가 포기할 때까지 실행이 진행 중이어서 `subscribe never answered within 20s`, `result() did not answer within 5s` |
+| 단일 작업 실행에서 두 id가 같은가(대조 확인) | 작업 둘짜리에서는 **다르다**(`same=false`, 두 실행 모두). 단일 작업 워크플로(Probe A2)에서는 같다 — `RunHandle::id()`가 곧 작업 실행 id다 | 같음(`same=false`) |
+
+### Probe A2 — 조건을 기다리는 작업을 취소하면 (보조 프로브)
+
+단일 작업 + `wait_for(Condition::sleep(20s))`, 게이트 5초째에 실행 id로 취소. 취소하지 않는 같은 모양의 실행이 대조군.
+
+| 관찰 | v0.107.0 | v0.80.0 |
+|---|---|---|
+| 응답 `cancelled_tasks` | `OK ["dfd27935-4851-4a4d-acc6-a62264738756"]` | 미실측 |
+| 취소된 쪽 핸들러가 시작했는가 | `false` | 미실측 |
+| **대조군** 핸들러가 시작했는가 | **`false`** — 150초 창에서도 시작하지 않았다 ⇒ **대조군이 없으므로 판정 불가** | 미실측 |
+| 두 실행의 `result()` | 둘 다 시간 안에 답하지 않았다(취소된 쪽 5초, 대조군 30초) | 미실측 |
+| 곁가지 관찰 | **`wait_for(Condition::sleep(..))`를 단독 작업(`Task::run_no_wait`)에 걸면 150초 안에 풀리지 않았다.** `conditions.rs`는 항상 작업 여럿짜리 `Workflow` 안의 작업에만 게이트를 건다 | 미실측 |
+
+### Probe A3 — 끝난 실행·없는 id에 `CancelTasks` (보조 프로브, v0.107.0)
+
+| 관찰 | 결과 |
+|---|---|
+| 이미 취소된 실행에 다시 | `OK cancelled_tasks=["dfd27935-…"]` |
+| 이미 끝난 실행에 | `OK cancelled_tasks=["dbdf3990-…"]` |
+| **존재하지 않는 uuid에** | **`OK cancelled_tasks=["00000000-0000-0000-0000-000000000000"]`** — 아무것도 가리키지 않는 id도 "취소됐다"고 돌아온다 |
+| uuid가 아닌 문자열에 | `ERR InvalidArgument: invalid external id` |
+| 공백뿐인 id에 | `ERR InvalidArgument: invalid external id` (Probe F에서) |
+
+⇒ **`cancelled_tasks`는 효과의 보고가 아니라 요청 id의 echo다.** 형식이 틀린 id만 거부된다.
 
 ### Probe B — 동시성 취소와 `cancel_if`
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 동시성에서 진 실행: results 원문(`error`/`output`) | | |
-| 동시성에서 진 실행: `result()` | | |
-| 동시성 승자(대조군)가 끝났는가 | | |
-| `cancel_if`가 **실행 중** 발동: `ctx.cancelled()` | | |
-| `cancel_if`가 **실행 중** 발동: results 원문 | | |
-| `cancel_if`가 **실행 중** 발동: `result()` | | |
-| 세 취소 원천의 모양이 같은가 | | |
+| 동시성에서 **취소되는 쪽이 누구인가** | **이미 돌고 있던 첫 실행**(`first=85746767-…`)이 취소되고 **나중에 온 실행이 통과한다**(`second`의 `result() = Ok(Done { ok: true })`) — 계획 지시서의 "두 번째가 취소된다"는 반대다 | 같음(`first=ee349dc3-…`가 취소, `second=9964f238-…`가 `Ok(Done { ok: true })`) |
+| 취소된 실행: results 원문(`error`/`output`) | `result()`에서 본 모양이 `TaskFailure { task_name: "crowded", message: "" }` ⇒ 와이어는 `error: Some("")`. 새로 연 구독은 헤더를 못 받았다(`subscribe never answered within 20s`) | 같음 |
+| 취소된 실행: `result()` | `Err(RunFailed { run_id: "85746767-…", errors: [TaskFailure { task_name: "crowded", message: "" }] })` | `Err(RunFailed { run_id: "ee349dc3-…", errors: [TaskFailure { task_name: "crowded", message: "" }] })` |
+| 통과한 쪽(대조군)이 끝났는가 | 끝났다 — `Ok(Done { ok: true })` | 끝났다 — `Ok(Done { ok: true })` |
+| `cancel_if`가 **실행 중** 발동 | Probe B의 원래 모양(단독 작업 + 5초 sleep 게이트)은 핸들러가 150초 안에 시작하지 않아 판정 불가 → **Probe B2**로 다시 측정 | 같은 이유로 판정 불가 → Probe B2 |
+| 세 취소 원천의 모양이 같은가 | **같다** — 명시적 취소·동시성 취소 모두 `error: Some("")` + `output: None`. `cancel_if`는 실행 중 핸들러를 취소하지 않으므로(B2) 이 모양을 만들지 않는다 | 같다 |
+
+### Probe B2 — `cancel_if`가 실행 중 핸들러를 중단시키는가 (carryover `:13`)
+
+먼저 **선언 가능한 모양이 하나뿐**이라는 것이 드러났다. `cancel_if(on_event)`만 있고 sleep/event `wait_for`가 없는 작업은 **SDK 자신의 검증**이 막는다:
+
+```
+the worker registers: InvalidDeclaration("task `plain` in workflow `cancelif-plain`:
+the `cancel_if` condition `spike-stop-…` waits on a sleep or an event, but the task
+has no `wait_for` that does; the engine only weighs such a condition while the task
+waits to be queued, so the task would never start — add a `wait_for` on a sleep or
+an event (parents, and a `wait_for` made only of parent conditions, do not count; a
+`skip_if` or `cancel_if` on a parent condition needs no pairing at all)")
+```
+
+그래서 합법적인 모양으로 측정했다: 작업 둘짜리 워크플로의 자식(`lead` → `gated`), 자식에 `cancel_if(on_event)` + `wait_for(Condition::sleep(6s))`. 자식이 "시작했다"고 보고한 **뒤에** 이벤트를 던졌다.
+
+| 관찰 | v0.107.0 | v0.80.0 |
+|---|---|---|
+| 자식이 시작했는가 | 시작했다(`the child that started: gated`) | 시작했다(`the child that started: gated`) |
+| 이벤트를 던진 뒤 `ctx.cancelled()` | **발동하지 않았다** — `Err(Elapsed(()))` (30초 창) | **발동하지 않았다** — `Err(Elapsed(()))` (30초 창) |
+| results 원문 | `"lead" error: None output: Some("{\"ok\":true}")` / `"gated" error: None output: Some("{\"ok\":false}")` — `{"ok":false}`는 핸들러가 40초를 **끝까지 잔** 분기다 | `"lead" error: None output: Some("{\"ok\":true}")` / `"gated" error: None output: Some("{\"ok\":false}")` — 같음 |
+| `result()` | `Ok(WorkflowResult { .. })` — 실행이 정상 성공했다 | `Ok(WorkflowResult { .. })` — 실행이 정상 성공했다 |
+
+⇒ **이미 RUNNING인 핸들러는 `cancel_if` 이벤트로 중단되지 않는다.** 양성 대조군은 여기서 다시 재지 않았다 — 위 검증 메시지가 적은 엔진 규칙("the engine only weighs such a condition while the task waits to be queued")과 P2의 기존 관찰("조건이 발동하면 핸들러는 아예 돌지 않는다")이 그 몫을 한다.
 
 ### Probe C — `ReplayTasks`
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 응답 `replayed_tasks` | | |
-| 원래 실행 id와 같은가 | | |
-| 재실행이 실제로 돌았는가(핸들러 시도 횟수) | | |
-| 원래 핸들에 새 `WorkflowRunEvent`가 왔는가 | | |
+| 응답 `replayed_tasks` | `OK ["a5e32a28-9200-4a78-810b-71e816349892"]` | `OK ["381c7f92-4b8e-499b-9430-1d2cb5f50cb0"]` |
+| 원래 실행 id와 같은가 | **같다**(`same id as the original: true`) | **같다** |
+| 재실행이 실제로 돌았는가 | 돌았다 — 핸들러가 `flaky attempt 1`을 찍었고(첫 시도 `attempt 0`은 실패) 누적 시도 횟수가 2 | 돌았다 — `flaky attempt 1`, 누적 2 |
+| 원래 핸들에 새 `WorkflowRunEvent`가 왔는가 | **왔다** — 같은 실행 id로 새로 연 구독이 `Finished` + `"flaky", error: None, output: Some("{\"ok\":true}")`를 받았다. 재실행 뒤 `handle.result()` = 미실측(첫 이벤트를 이미 소비) | **왔다**(같은 모양). 재실행 뒤 `result()` = `Ok(Done { ok: true })` |
+| 빈 요청(`external_ids=[]`, `filter=None`) | `OK replayed_tasks=[]` | `OK replayed_tasks=[]` |
 
 ### Probe D — `GetRunDetails`
 
-| 관찰 | v0.107.0 | v0.80.0 |
-|---|---|---|
-| RPC가 있는가(없으면 코드·메시지) | | |
-| `status` / `done` / `is_evicted` | | |
-| `input` 원문(bytes → 문자열) | | |
-| `additional_metadata` 원문 | | |
-| `task_runs`의 **맵 키**가 readable id인가 | | |
-| `TaskRunDetail.output` 원문·`error`·`status` | | |
-
-### Probe E — `TasksFilter`
+작업 둘짜리 완료 실행(`lead` → `tail`), 트리거 시 `RunOpts::metadata("spike", "details")`.
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| `since = UNIX_EPOCH`가 받아들여지는가 | | |
-| `since`를 아예 안 보내면 | | |
-| `statuses = ["RUNNING"]`가 맞히는가 | | |
-| `statuses = ["running"]`(소문자) | | |
-| `additional_metadata = ["k:v"]` | | |
-| `additional_metadata = ["{\"k\":\"v\"}"]` | | |
-| `additional_metadata = ["k=v"]` | | |
-| 태그 없는 대조군이 살아남았는가 | | |
+| RPC가 있는가 | **있다** | **있다** — v0.80.0에도 있으므로 버전 게이트가 필요 없다 |
+| `status` / `done` / `is_evicted` | `status=2`(`Completed`) / `done=true` / `is_evicted=false` | 같음 |
+| `input` 원문(bytes → 문자열) | `"{\"key\": \"details\"}"` | `"{\"key\": \"details\"}"` |
+| `additional_metadata` 원문 | `"{\"spike\": \"details\", \"traceparent\": \"00-bc01f79ec0d00c244a6de1c6695f792c-3f95fdff9a0ad7ea-01\"}"` — 사용자 키 옆에 엔진이 넣은 `traceparent`가 함께 온다 | `"{\"spike\": \"details\"}"` — `traceparent`가 **없다** |
+| `task_runs`의 **맵 키**가 readable id인가 | **그렇다** — `KEY_IS_READABLE_ID=true` (키가 `"lead"`/`"tail"`, 곧 선언한 작업 이름). proto 주석(external id)이 틀렸고 Go·Python이 맞다 | **그렇다** — `KEY_IS_READABLE_ID=true` |
+| `TaskRunDetail.output` 원문·`error`·`status` | `output: Some("{\"ok\":true}")`(bytes), `status=2`, **`error: Some("")` — 성공한 작업에도 빈 문자열이 온다** | 같음(`error: Some("")`, `status=2`) |
+| 없는 실행 id | `ERR NotFound: workflow run not found` | `ERR NotFound: workflow run not found` |
+
+### Probe E / E2 — `TasksFilter`
+
+E는 필터 호출만 보고 헷갈렸다(RUNNING이 안 맞고 QUEUED가 맞는 등). **E2**가 같은 질문을 실행 id별로 `GetRunDetails` 상태와 짝지어 다시 쟀다 — 긴 실행 셋(`tag=alpha`, `tag=beta`, 태그 없음), 셋 다 엔진 기준 `status=1`(RUNNING)임을 확인한 뒤 필터를 걸었다.
+
+| 관찰 | v0.107.0 | v0.80.0 |
+|---|---|---|
+| `since = UNIX_EPOCH`가 받아들여지는가 | 받아들여진다. `since`만 준 필터는 **테넌트의 모든 실행(끝난 것까지)** 을 취소했다 — E에서 6건, E2에서 3건 전부 | 받아들여진다. E에서 **9건** 전부 |
+| `since`를 아예 안 보내면 | 받아들여지고 **`since = UNIX_EPOCH`와 결과가 완전히 같다** | 같음 |
+| `statuses = ["RUNNING"]`가 맞히는가 | **맞힌다** — 엔진 기준 `status=1`인 실행 둘을 정확히 취소했고(`["ca08edce-…", "80b1c2dd-…"]`) 그 핸들러들만 취소를 봤다(`["cancelled:plain", "cancelled:beta"]`). E에서 빈 결과였던 것은 핸들러는 보고했지만 **엔진 자신의 상태가 아직 따라오지 않았기** 때문이다 | **맞힌다** — `["33ec3804-…", "95df001c-…"]`, 핸들러 `["cancelled:beta", "cancelled:plain"]` |
+| `statuses = ["running"]`(소문자) | `ERR Internal: An internal error occurred.` | `ERR Internal: An internal error occurred.` |
+| `statuses = ["RUN_STATUS_RUNNING"]` / `["1"]` | 둘 다 `ERR Internal: An internal error occurred.` | 둘 다 `ERR Internal` |
+| `statuses = ["QUEUED"]` | 받아들여진다. 큐에 아무것도 없을 때 `OK cancelled_tasks=[]` | 같음 |
+| `additional_metadata = ["k:v"]` | **이것이 맞는 인코딩이다** — `["tag:alpha"]` → `OK cancelled_tasks=["cf86d4a7-…"]`이고 **alpha 핸들러만** 취소를 봤다(`["cancelled:alpha"]`) | **같다** — `["tag:alpha"]` → `OK ["e53307b2-…"]`, `["cancelled:alpha"]` |
+| `additional_metadata = ["k:\"v\""]` / `["\"k\":\"v\""]` | 둘 다 `OK cancelled_tasks=[]` — **받아들여지지만 아무것도 맞히지 않는다** | 같음 |
+| `additional_metadata = ["{\"k\":\"v\"}"]` | `OK cancelled_tasks=[]` — 받아들여지지만 맞히지 않는다 | 같음 |
+| `additional_metadata = ["k=v"]` | `ERR InvalidArgument: invalid additional metadata filter: tag=alpha` | `ERR InvalidArgument: invalid additional metadata filter: tag=alpha` |
+| 태그 없는 대조군이 살아남았는가 | **살아남았다** — `tag:alpha` 호출 뒤 `plain`과 `beta`는 계속 돌았고, 그 뒤 `statuses=[RUNNING]`이 그 둘을 취소했다(그래서 둘이 여전히 살아 있었음이 증명된다) | 같다 |
+| 필터 결과의 최종 확인 | 마지막 catch-all 뒤 셋 모두 `status=4`(CANCELLED) `done=true` | 셋 모두 `status=4` `done=true` |
 
 ### Probe F — 빈 요청
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| `external_ids = []`, `filter = None` | | |
+| `CancelTasks`: `external_ids = []`, `filter = None` | **`OK cancelled_tasks=[]`** — 조용한 무동작(전부 취소가 아니다) | **`OK cancelled_tasks=[]`** |
+| `ReplayTasks`: `external_ids = []`, `filter = None` | `OK replayed_tasks=[]` | `OK replayed_tasks=[]` |
+| `external_ids = ["   "]`(공백뿐) | `ERR InvalidArgument: invalid external id` | `ERR InvalidArgument: invalid external id` |
 
 ### Probe G — 실효 기본 실행 제한 시간
 
+`execution_timeout` 없는 작업(= `CreateTaskOpts.timeout`을 빈 문자열로 보냄), 10초마다 보고.
+
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 70초 실행: 취소된 시점 / 끝까지 돌았는가 | | |
-| 70초 실행: `result()` | | |
-| 5분 실행: 취소된 시점 / 끝까지 돌았는가 | | |
-| 5분 실행: `result()` | | |
+| 70초 실행: 취소된 시점 / 끝까지 돌았는가 | **끝까지 돌았다** — `still running after 70.012291542s (since trigger: 75.3477845s)`까지 찍고 스스로 반환. `ctx.cancelled()`는 한 번도 발동하지 않았다 | **끝까지 돌았다** — `still running after 70.015582334s (since trigger: 76.184222666s)`까지 찍고 스스로 반환. `ctx.cancelled()`는 한 번도 발동하지 않았다 |
+| 70초 실행: `result()` | `Ok(Done { ok: true })` | `Ok(Done { ok: true })` |
+| 5분 실행: 취소된 시점 / 끝까지 돌았는가 | **끝까지 돌았다** — `still running after 300.057108584s (since trigger: 302.44927s)`, 취소 없음 | **끝까지 돌았다** — `still running after 300.057803083s (since trigger: 311.2411245s)`, 취소 없음 |
+| 5분 실행: `result()` | `Ok(Done { ok: true })` | `Ok(Done { ok: true })` |
+
+⇒ 두 엔진 모두 **5분까지는 기본 제한 시간이 없다**. 그보다 긴 경계는 재지 않았다(미실측).
 
 ### Probe H — `release_slot` 재확인 (v0.107.0)
 
 | 관찰 | 결과 |
 |---|---|
-| `lifecycle::release_slot_is_accepted_but_does_not_free_the_worker` | |
+| `lifecycle::release_slot_is_accepted_but_does_not_free_the_worker` | **통과** — `test result: ok. 1 passed; 0 failed; … finished in 32.57s`. carryover의 관찰(`ReleaseSlot`은 `OK`로 답하지만 릴리스한 실행이 끝날 때까지 그 워커에 다음 실행을 주지 않는다)이 v0.107.0에서도 그대로다 |
+
+### 스파이크에서 발견한 함정 (제품 코드 문제는 아님)
+
+`Dispatcher/SubscribeToWorkflowRuns`를 **새 채널에 새로** 열면, 엔진이 그 실행에 대해 할 말이 없을 때 **응답 헤더를 아예 보내지 않는다** — 첫 판 스파이크가 25초 예산에 168초를 매달려 죽였다. 두 엔진에서 모두 나온다(`subscribe never answered within 20s`). SDK는 무관하다: `RunListener`는 구독 스트림 **하나**를 오래 들고 있고 엔진은 그것에는 곧바로 답한다. 새 통합 테스트가 원시 구독을 열 일이 있으면 시간 제한으로 감쌀 것.
 
 ### 결론 (뒤 태스크가 이 줄들을 근거로 삼는다)
 
-- **(a) 취소되는 id의 종류:**
-- **(b) `RunHandle::cancel`/`WorkflowRunHandle::cancel`의 구현 경로:**
-- **(c) 취소된 실행의 결과 스트림 모양(= `cancelled_shape`의 본문):**
-- **(d) `GetRunDetails`의 존재와 게이트 필요 여부, `task_runs` 맵 키:**
-- **(e) `TasksFilter`의 인코딩(`since`·`statuses`·`additional_metadata`)과 지원 범위:**
-- **(f) `ReplayTasks`의 반환 의미(같은 id인가)와 테스트 설계:**
-- **(g) 빈 요청의 엔진 동작(우리 선검증이 무엇을 막는가):**
-- **(h) 실효 기본 실행 제한 시간(문서에 적을 숫자):**
-- **(i) `release_slot`의 v0.107.0 재확인 결과:**
-- **(j) `cancel_if`가 실행 중 핸들러를 중단시키는가(carryover `:13` 해소):**
+- **(a) 취소되는 id의 종류:** **둘 다 된다.** 두 엔진에서 **워크플로 실행 id**로도 **작업 실행 id**로도 취소되고, 어느 쪽이든 RUNNING인 핸들러의 `ctx.cancelled()`가 발동한다. 차이는 범위뿐이다 — 워크플로 실행 id는 그 실행의 **모든** 작업을 취소하고(이미 성공한 작업에도 `error: Some("")` 줄이 하나 더 붙는다), 작업 실행 id는 그 작업만 취소한다. 단, **취소 시점에 아직 만들어지지 않은 작업은 취소되지 않는다**(Probe A의 QUEUED 칸: 취소 뒤에 생긴 `hold`가 끝까지 돌았다).
+- **(b) `RunHandle::cancel`/`WorkflowRunHandle::cancel`의 구현 경로:** **한 번의 `CancelTasks` 호출로 끝난다.** 핸들이 들고 있는 것이 워크플로 실행 id인데 그것으로 바로 취소되므로, `GetRunDetails`로 작업 id를 먼저 알아내는 경로는 필요 없다(밀레스톤이 걱정한 분기는 일어나지 않는다). rustdoc에 적을 것: 취소는 **요청 시점에 존재하는** 작업들에만 닿는다.
+- **(c) 취소된 실행의 결과 스트림 모양(= `cancelled_shape`의 본문):** `StepRunResult.error == Some("")`(정확히 **빈 문자열**, `Some("\"\"")`가 아니다) **이고** `output == None`. 세 취소 원천 중 명시적 취소와 동시성 취소가 이 모양을 만들고(두 엔진 동일), `cancel_if`는 실행 중 취소를 만들지 않는다. 주의 둘: (1) **이벤트는 온다** — `event_type: Finished`가 25초 안에 도착하므로 「합격 기준 4」는 "FINISHED가 오면 `RunCancelled`"쪽 분기를 쓴다(Corrections 16). (2) **한 이벤트가 성공 줄과 취소 줄을 섞어 담을 수 있다**(워크플로 실행 id로 취소하면 이미 성공한 작업에 취소 줄이 덧붙는다) → `cancelled_shape`는 "모든 줄이 빈 오류다"로 쓸 수 없고, **오류가 있는 줄들이 전부 빈 문자열인가**로 판정해야 한다. 우리 워커가 만드는 빈 메시지 `TaskError`는 `Value::String("").to_string()` = `"\"\""`로 나가므로(`worker/events.rs:44-57`) 이 판정과 충돌하지 않는다.
+- **(d) `GetRunDetails`의 존재와 게이트 필요 여부, `task_runs` 맵 키:** **v0.80.0에도 있다** → `RUN_DETAILS_MIN_ENGINE_VERSION`을 만들지 않고 Corrections 15대로 `Unimplemented` 번역 코드만 남긴다(방어용). `task_runs`의 **맵 키는 `readable_id`**(= 선언한 작업 이름)이고 값의 `readable_id`와 언제나 같았다 — Corrections 10의 "값의 `readable_id`로 색인한다"는 방침을 그대로 두면 되고, 두 엔진 어디서도 맵 키가 external id인 경우는 없었다. **`TaskRunDetail.error`는 성공한 작업에도 `Some("")`** 이므로, 조회 결과에서 빈 `error`를 실패나 취소로 읽어서는 안 된다(`RunDetails`의 접근자는 `status`로만 판단한다). `input`·`output`·`additional_metadata`는 JSON bytes다.
+- **(e) `TasksFilter`의 인코딩(`since`·`statuses`·`additional_metadata`)과 지원 범위:** `since`는 `UNIX_EPOCH`가 받아들여지고 **보내지 않는 것과 결과가 같다** → `TasksFilter::since`는 선택 항목으로 두고, 비우면 "전부"라는 뜻임을 rustdoc에 적는다. `statuses`는 **proto 열거형 이름 그대로(대문자)** 여야 한다 — 소문자·`RUN_STATUS_` 접두사·숫자는 모두 `Internal`이므로, 우리 `RunStatus`의 와이어 이름은 `QUEUED`/`RUNNING`/`COMPLETED`/`FAILED`/`CANCELLED`/`EVICTED`로 내보낸다. `additional_metadata`는 **`"k:v"`** 다(Python의 `maybe_additional_metadata_to_kv`와 같다) — 값에 따옴표를 붙이거나 JSON 객체로 보내면 조용히 아무것도 맞히지 않고, `"k=v"`는 `InvalidArgument`로 거부된다. 그리고 **필터는 "엔진이 아는 상태"로 맞힌다** — 핸들러가 이미 돌고 있어도 엔진의 상태가 따라오지 않았으면 `RUNNING`이 맞히지 않는다(테스트는 `GetRunDetails`로 상태를 먼저 확인하고 걸 것). **`since`만 준 필터가 테넌트 전체(끝난 실행까지)를 취소한다**는 것이 가장 위험한 관찰이다 → `cancel_matching`의 rustdoc은 이것을 경고로 적고, 필터가 모든 항목이 빈 상태로 들어오는 것을 막을지 Task가 결정한다.
+- **(f) `ReplayTasks`의 반환 의미(같은 id인가)와 테스트 설계:** **같은 실행 id를 그대로 돌려준다**(두 엔진). 재실행은 실제로 돌고(핸들러 시도 횟수가 늘어난다), 같은 실행 id로 새 구독을 열면 새 `Finished` 이벤트를 받는다. ⇒ 테스트는 "새 id가 생겼는가"가 아니라 **핸들러가 다시 불렸는가(관찰 채널)** 와 **재실행 뒤의 결과가 성공인가**로 쓴다. `replayed_tasks`는 (a)의 `cancelled_tasks`와 같은 echo 성질을 가진 것으로 보고 효과의 근거로 쓰지 않는다.
+- **(g) 빈 요청의 엔진 동작(우리 선검증이 무엇을 막는가):** 빈 `external_ids` + 필터 없음은 **`OK`에 빈 목록 — 조용한 무동작**이다(전부 취소가 아니다). "전부 취소"는 오히려 **필터를 주고 그 안을 비워 둘 때** 일어난다(`since`만). ⇒ Corrections 7의 선검증은 그대로 옳다: id 목록이 비면 `InvalidArgument`(조용히 아무것도 하지 않는 호출을 막는다). 공백뿐인 id는 엔진도 `InvalidArgument: invalid external id`로 막지만, 우리 선검증이 왕복 한 번을 아낀다. **추가로**: 존재하지 않는 uuid가 `OK`로 echo되므로 `cancel`의 rustdoc은 "돌려받은 id가 실제로 취소된 것을 뜻하지는 않는다"를 반드시 적어야 한다.
+- **(h) 실효 기본 실행 제한 시간(문서에 적을 숫자):** **두 엔진 모두 5분까지 제한이 없다.** 70초·5분 실행이 모두 끝까지 돌고 `Ok`로 끝났으며 `ctx.cancelled()`는 한 번도 발동하지 않았다. 문서에 쓸 문장: "`execution_timeout`을 주지 않으면 이 SDK가 지원하는 두 엔진(v0.80.0·v0.107.0)에서 적어도 5분까지는 엔진이 실행을 끊지 않았다. 그보다 긴 경계는 측정하지 않았다." (특정 숫자를 기본값으로 단정하지 않는다.)
+- **(i) `release_slot`의 v0.107.0 재확인 결과:** 기존 테스트가 **그대로 통과한다** → carryover `:7`의 관찰이 v0.107.0에서도 유효하다. `Context::release_slot`의 rustdoc과 `lifecycle.rs`의 테스트를 고칠 필요가 없고, carryover 항목은 "두 엔진에서 확인됨"으로 닫는다.
+- **(j) `cancel_if`가 실행 중 핸들러를 중단시키는가(carryover `:13` 해소):** **중단시키지 않는다.** 합법적인 유일한 모양(작업 여럿짜리 워크플로의 자식 + `cancel_if(on_event)` + sleep `wait_for`)에서 자식이 시작했다고 보고한 뒤 이벤트를 던졌는데, 30초 창에서 `ctx.cancelled()`가 발동하지 않았고 핸들러는 40초를 끝까지 돌아 실행이 `Ok`로 끝났다. 근거가 둘 더 있다: SDK 자신의 `InvalidDeclaration` 메시지가 이미 "the engine only weighs such a condition while the task waits to be queued"라고 적고 있고, P2가 "조건이 발동하면 핸들러는 아예 돌지 않는다"를 관찰했다. ⇒ carryover `:13`의 미실측 문구를 **"`cancel_if`는 큐잉 게이트다 — 이미 시작한 핸들러는 중단되지 않는다"** 로 대체하고, `TaskBuilder::cancel_if`의 rustdoc에 같은 문장을 적는다.
 
 ---
 
