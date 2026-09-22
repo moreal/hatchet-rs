@@ -503,6 +503,10 @@ impl Worker {
         // told on every way out — including a caller that drops `run` rather
         // than shutting the worker down.
         let _stop_the_heartbeat = heartbeat_stop.clone().drop_guard();
+        // The durable stream likewise: a dropped `run` must not leave it
+        // announcing waits at 1 Hz for the life of the process. The normal
+        // exit still cancels it explicitly, after the drain, below.
+        let _stop_the_durable_stream = self.durable_stop.clone().drop_guard();
         let heartbeat = tokio::spawn(heartbeat::run(
             beating(self.client.clone(), self.id.clone()),
             heartbeat_stop.clone(),

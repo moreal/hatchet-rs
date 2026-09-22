@@ -217,6 +217,30 @@ async fn a_worker_with_a_durable_task_opens_the_stream_and_registers_itself() {
     running.stop().await.expect("the worker stops cleanly");
 }
 
+/// A caller that drops `Worker::run` instead of stopping the worker must not
+/// leave the durable stream announcing waits for the life of the process.
+#[tokio::test]
+async fn dropping_run_closes_the_durable_stream() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let worker = client
+        .worker("durable")
+        .register(&idle_durable_task("approve"))
+        .build()
+        .await
+        .expect("the worker registers");
+    let run = tokio::spawn(worker.run());
+    engine.wait_for_durable_streams(1).await;
+
+    run.abort();
+    let _ = run.await;
+    engine
+        .wait_until("the durable stream closes", |engine| {
+            engine.durable_stream_count() == 0
+        })
+        .await;
+}
+
 /// Criterion 2's other half: a worker with nothing durable opens no stream at
 /// all — with a control in the same window that proves the worker is up.
 #[tokio::test]
