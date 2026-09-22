@@ -18,6 +18,8 @@ mod basics;
 mod conditions;
 #[path = "engine/declaration.rs"]
 mod declaration;
+#[path = "engine/durable.rs"]
+mod durable;
 #[path = "engine/harness.rs"]
 mod harness;
 #[path = "engine/idempotency.rs"]
