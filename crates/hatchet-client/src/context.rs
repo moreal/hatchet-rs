@@ -561,6 +561,26 @@ impl Context {
     /// one `Context` value: clones share it, so a helper handed a clone keeps
     /// adding to the same stream.
     ///
+    /// The other end is [`RunsClient::stream`](crate::RunsClient::stream) (or
+    /// [`RunHandle::stream`](crate::RunHandle::stream)), which puts the chunks
+    /// back in this order for the reader. Chunks are not stored: only a
+    /// subscription that is already open when a chunk is published receives
+    /// it, and delivery is not guaranteed even then — a gap reaches the reader
+    /// as [`Error::StreamGap`](crate::Error::StreamGap).
+    ///
+    /// # Send text
+    ///
+    /// A chunk goes out as bytes and comes back as text: the wire types differ
+    /// on the two sides (`PutStreamEventRequest.message` is `bytes`,
+    /// `WorkflowEvent.event_payload` is `string`). **Bytes that are not UTF-8
+    /// poison the run's whole output stream**, which was observed on a real
+    /// engine: every subscriber is ended with `Internal: grpc: error while
+    /// marshaling: string field contains invalid UTF-8`, and subscribing again
+    /// breaks on the same event, so the rest of that run's output is
+    /// unreachable. This signature takes `impl Into<Vec<u8>>` and so cannot
+    /// refuse them for you — pass text (a `String`, a `&str`, or
+    /// [`serde_json::to_vec`]) unless you have measured otherwise.
+    ///
     /// # Errors
     ///
     /// [`Error::Detached`] when this context has no engine behind it, and

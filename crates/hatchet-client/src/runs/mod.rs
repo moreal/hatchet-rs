@@ -21,10 +21,12 @@ pub(crate) mod client;
 pub(crate) mod details;
 pub(crate) mod filter;
 pub(crate) mod listener;
+pub(crate) mod stream;
 
 pub use client::RunsClient;
 pub use details::{RunDetails, TaskRunDetail};
 pub use filter::{RunStatus, TasksFilter};
+pub use stream::{OutputStream, StreamChunk};
 
 impl<I, O> Task<I, O> {
     /// Triggers a run of this task and hands back a handle to it, without
@@ -380,6 +382,40 @@ impl<O> RunHandle<O> {
     pub async fn cancel(&self) -> Result<()> {
         cancel_run(&self.client, &self.run_id).await
     }
+
+    /// The output stream of this run: the chunks its handler publishes with
+    /// [`Context::put_stream`](crate::Context::put_stream).
+    ///
+    /// Exactly [`RunsClient::stream`] for this run's id, which documents what
+    /// a subscription opened after the trigger can miss and what ends the
+    /// stream. Nothing can be subscribed to before the trigger, so a handler
+    /// that starts publishing at once may be a chunk ahead of this; the
+    /// race-free pattern is [`RunsClient::stream_by_metadata`], opened
+    /// *before* the run is triggered.
+    ///
+    /// ```no_run
+    /// # use hatchet_client::{Client, RunOpts, TaskBuilder};
+    /// # async fn example(client: &Client) -> hatchet_client::Result<()> {
+    /// # let task = TaskBuilder::<(), u32>::new("count")
+    /// #     .handler(|_ctx, _input| async { Ok(1) });
+    /// let run = task.run_no_wait(client, &(), RunOpts::default()).await?;
+    /// let mut chunks = run.stream().await?;
+    /// while let Some(chunk) = chunks.next().await {
+    ///     println!("{}", chunk?.payload);
+    /// }
+    /// // The output is separate from the result: this still waits for it.
+    /// let count = run.result().await?;
+    /// # let _ = count;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`RunsClient::stream`].
+    pub async fn stream(&self) -> Result<OutputStream> {
+        self.client.runs().stream(&self.run_id).await
+    }
 }
 
 impl<O: DeserializeOwned> RunHandle<O> {
@@ -485,6 +521,42 @@ impl WorkflowRunHandle {
     /// [`Error::Grpc`] when the call fails.
     pub async fn cancel(&self) -> Result<()> {
         cancel_run(&self.client, &self.run_id).await
+    }
+
+    /// The output stream of this run: the chunks its tasks publish with
+    /// [`Context::put_stream`](crate::Context::put_stream).
+    ///
+    /// Exactly [`RunsClient::stream`] for this run's id, which documents what
+    /// a subscription opened after the trigger can miss and what ends the
+    /// stream. The race-free pattern is
+    /// [`RunsClient::stream_by_metadata`], opened *before* the run is
+    /// triggered.
+    ///
+    /// A workflow run has one chunk sequence per task, so
+    /// [`StreamChunk::task_run_id`](crate::StreamChunk::task_run_id) is what
+    /// tells two tasks' outputs apart when they stream at once.
+    ///
+    /// ```no_run
+    /// # use hatchet_client::{Client, RunOpts, TaskBuilder, Workflow};
+    /// # async fn example(client: &Client) -> hatchet_client::Result<()> {
+    /// # let emit = TaskBuilder::<(), ()>::new("emit")
+    /// #     .handler(|_ctx, _input| async { Ok(()) });
+    /// # let workflow = Workflow::new("pipeline").task(&emit);
+    /// let run = workflow.run_no_wait(client, &(), RunOpts::default()).await?;
+    /// let mut chunks = run.stream().await?;
+    /// while let Some(chunk) = chunks.next().await {
+    ///     let chunk = chunk?;
+    ///     println!("{}: {}", chunk.task_run_id, chunk.payload);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`RunsClient::stream`].
+    pub async fn stream(&self) -> Result<OutputStream> {
+        self.client.runs().stream(&self.run_id).await
     }
 
     /// Waits for every task of the run to finish.

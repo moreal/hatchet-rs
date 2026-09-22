@@ -160,6 +160,44 @@ pub enum Error {
         status: i32,
     },
 
+    /// A run's output stream skipped a chunk: the engine sent an
+    /// `event_index` further along than the one expected next, and the chunks
+    /// in between did not turn up.
+    ///
+    /// Yielded **as one item of the stream**, once per gap, and the stream
+    /// carries on from where the engine is — losing part of the output is not
+    /// a reason to stop delivering the rest, but it is not something to hide
+    /// either. A consumer that must have everything should treat this as fatal
+    /// itself.
+    ///
+    /// Chunks are numbered per *task run*, by
+    /// [`Context::put_stream`](crate::Context::put_stream), so `task_run_id`
+    /// names the sequence with the gap in it.
+    ///
+    /// ```
+    /// use hatchet_client::Error;
+    ///
+    /// fn report(item: Result<hatchet_client::StreamChunk, Error>) {
+    ///     match item {
+    ///         Ok(chunk) => println!("{}", chunk.payload),
+    ///         // The stream goes on; this is one hole in it, not the end.
+    ///         Err(Error::StreamGap { expected, got, .. }) => {
+    ///             println!("missed chunks {expected}..{got}");
+    ///         }
+    ///         Err(other) => println!("the stream failed: {other}"),
+    ///     }
+    /// }
+    /// ```
+    #[error("the output stream of task run {task_run_id} skipped chunks {expected}..{got}")]
+    StreamGap {
+        /// The task run whose chunk sequence has the gap.
+        task_run_id: String,
+        /// The index that was expected next.
+        expected: i64,
+        /// The index that arrived instead.
+        got: i64,
+    },
+
     /// The stream a run's result would have arrived on was given up on: the
     /// engine ended it in a way reconnecting cannot fix, or kept ending it.
     /// The run itself is unaffected — it is still running, and waiting for it

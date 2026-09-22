@@ -83,8 +83,11 @@ impl Dispatcher for MockDispatcher {
         &self,
         request: Request<SubscribeToWorkflowEventsRequest>,
     ) -> Result<Response<Self::SubscribeToWorkflowEventsStream>, Status> {
+        // `enter` records the request body, so a test can assert on what the
+        // SDK subscribed to — a run id or a metadata pair — with
+        // `requests_to::<SubscribeToWorkflowEventsRequest>(..)`.
         self.state.enter("SubscribeToWorkflowEvents", &request)?;
-        unsupported("SubscribeToWorkflowEvents")
+        Ok(Response::new(Box::pin(self.state.open_event_subscriber())))
     }
 
     async fn subscribe_to_workflow_runs(

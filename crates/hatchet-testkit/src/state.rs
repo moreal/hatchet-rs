@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
-use hatchet_proto::root::{AssignedAction, SubscribeToWorkflowRunsRequest, WorkflowRunEvent};
+use hatchet_proto::root::{
+    AssignedAction, SubscribeToWorkflowRunsRequest, WorkflowEvent, WorkflowRunEvent,
+};
 use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_stream::Stream;
@@ -35,6 +37,16 @@ const LISTEN_BUFFER: usize = 1;
 /// reserved for the status a disconnect ends the subscription with.
 const RUN_EVENT_BUFFER: usize = 32;
 
+/// How many workflow events the mock holds for a subscriber that is not
+/// reading.
+///
+/// Larger than [`RUN_EVENT_BUFFER`] because a stream test pushes chunks in
+/// bursts — a hundred of them in the acceptance criteria — and
+/// [`MockEngine::push_workflow_event`](crate::MockEngine::push_workflow_event)
+/// is not async, so it cannot wait for room. The channel holds one slot more,
+/// reserved for the status a disconnect ends the subscription with.
+const WORKFLOW_EVENT_BUFFER: usize = 256;
+
 /// A disconnect generation and the status to end the current listeners with.
 ///
 /// The generation only ever grows; a listener compares it against the one it
@@ -54,11 +66,12 @@ pub(crate) struct State {
     actions_available: Notify,
     disconnect: watch::Sender<DisconnectSignal>,
     listeners: AtomicUsize,
-    /// The `SubscribeToWorkflowRuns` streams open right now, by subscription
-    /// number, so a departing subscriber removes its own entry and never one
-    /// that opened after it.
-    run_subscribers: Mutex<HashMap<u64, RunSubscriber>>,
-    run_subscriptions: AtomicU64,
+    /// The `SubscribeToWorkflowRuns` streams open right now.
+    run_subscribers: Subscribers<WorkflowRunEvent>,
+    /// The `SubscribeToWorkflowEvents` streams open right now. Separate from
+    /// the run subscriptions in every way: a test can disconnect one without
+    /// touching the other.
+    event_subscribers: Subscribers<WorkflowEvent>,
     /// How many ids the next `BulkTriggerWorkflow` answer is short of what was
     /// asked for, if a test scripted one. Taken out by that one call.
     short_bulk_trigger: Mutex<Option<usize>>,
@@ -68,15 +81,96 @@ pub(crate) struct State {
     run_details: Mutex<HashMap<String, hatchet_proto::v1::GetRunDetailsResponse>>,
 }
 
-/// One open `SubscribeToWorkflowRuns` subscription.
-struct RunSubscriber {
-    events: mpsc::Sender<Result<WorkflowRunEvent, Status>>,
+/// One open server-streaming subscription.
+struct Subscriber<T> {
+    events: mpsc::Sender<Result<T, Status>>,
     /// A slot reserved while the channel was still empty, so ending this
     /// subscription with a status never has to wait for room. A client can be
     /// subscribed without reading, and then nothing frees a slot: the status
     /// would be dropped — leaving the client with a clean end of stream — for
     /// exactly the subscribers a test is most likely to script a failure for.
-    ending: Option<mpsc::OwnedPermit<Result<WorkflowRunEvent, Status>>>,
+    ending: Option<mpsc::OwnedPermit<Result<T, Status>>>,
+}
+
+/// Every open subscription of one kind, by subscription number, so a departing
+/// subscriber removes its own entry and never one that opened after it.
+///
+/// Shared by the two server streams the mock serves — run results and workflow
+/// events — because the awkward parts (the reserved slot above, and never
+/// blocking a test that pushes to a subscriber which is not reading) are the
+/// same for both and must not drift apart.
+struct Subscribers<T> {
+    open: Mutex<HashMap<u64, Subscriber<T>>>,
+    next: AtomicU64,
+}
+
+impl<T> Default for Subscribers<T> {
+    fn default() -> Self {
+        Self {
+            open: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<T: Clone> Subscribers<T> {
+    /// Registers one subscription and hands back its number and the stream to
+    /// answer with.
+    fn open(&self, buffer: usize) -> (u64, ReceiverStream<Result<T, Status>>) {
+        // One slot more than the buffer: the extra one is reserved below for
+        // the status a disconnect ends this subscription with.
+        let (tx, rx) = mpsc::channel(buffer + 1);
+        // Reserved while the channel is still empty, so it cannot fail —
+        // asserted rather than shrugged off, because a `None` here would
+        // silently turn a scripted fatal status into a clean end of stream.
+        let ending = Some(
+            tx.clone()
+                .try_reserve_owned()
+                .expect("a fresh channel has room for the terminal status"),
+        );
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        lock(&self.open).insert(id, Subscriber { events: tx, ending });
+        (id, ReceiverStream::new(rx))
+    }
+
+    /// Sends `event` to every subscription open right now.
+    fn send(&self, event: &T) {
+        let senders: Vec<_> = lock(&self.open)
+            .values()
+            .map(|subscriber| subscriber.events.clone())
+            .collect();
+        for sender in senders {
+            // Never waits: a subscriber that is not reading loses the event
+            // rather than blocking the test that sent it.
+            let _ = sender.try_send(Ok(event.clone()));
+        }
+    }
+
+    /// Ends every subscription open right now, with `status` if given and with
+    /// end-of-stream otherwise.
+    fn disconnect(&self, status: Option<Status>) {
+        // Taken out of the lock before anything is sent or dropped, so nothing
+        // this wakes can run while the map is locked.
+        let subscribers = std::mem::take(&mut *lock(&self.open));
+        for subscriber in subscribers.into_values() {
+            if let (Some(status), Some(ending)) = (status.clone(), subscriber.ending) {
+                // Into the slot reserved when the subscription opened, so the
+                // status arrives behind whatever is already buffered however
+                // full that buffer is — and never goes missing.
+                drop(ending.send(Err(status)));
+            }
+        }
+    }
+
+    fn count(&self) -> usize {
+        lock(&self.open).len()
+    }
+
+    /// Forgets subscription `id`, which has ended.
+    fn remove(&self, id: u64) {
+        let subscriber = lock(&self.open).remove(&id);
+        drop(subscriber);
+    }
 }
 
 impl State {
@@ -92,8 +186,8 @@ impl State {
             actions_available: Notify::new(),
             disconnect: watch::Sender::new((0, None)),
             listeners: AtomicUsize::new(0),
-            run_subscribers: Mutex::new(HashMap::new()),
-            run_subscriptions: AtomicU64::new(0),
+            run_subscribers: Subscribers::default(),
+            event_subscribers: Subscribers::default(),
             short_bulk_trigger: Mutex::new(None),
             matching_tasks: Mutex::new(Vec::new()),
             run_details: Mutex::new(HashMap::new()),
@@ -379,7 +473,7 @@ impl State {
     pub(crate) fn open_run_subscription(
         self: &Arc<Self>,
         requests: Streaming<SubscribeToWorkflowRunsRequest>,
-    ) -> RunEventStream {
+    ) -> SubscriberStream<WorkflowRunEvent> {
         // Registered before the recording task is spawned: on a multi-thread
         // runtime that task can record a request the moment it starts, and a
         // test woken by that record would otherwise look at the subscriber
@@ -392,27 +486,31 @@ impl State {
     /// [`State::open_run_subscription`] without the client's request stream,
     /// which only the recording half needs — so the delivery half can be
     /// tested without a socket.
-    pub(crate) fn open_run_subscriber(self: &Arc<Self>) -> RunEventStream {
-        // One slot more than the buffer: the extra one is reserved below for
-        // the status a disconnect ends this subscription with.
-        let (tx, rx) = mpsc::channel(RUN_EVENT_BUFFER + 1);
-        // Reserved while the channel is still empty, so it cannot fail —
-        // asserted rather than shrugged off, because a `None` here would
-        // silently turn a scripted fatal status into a clean end of stream.
-        let ending = Some(
-            tx.clone()
-                .try_reserve_owned()
-                .expect("a fresh channel has room for the terminal status"),
-        );
-        let id = self.run_subscriptions.fetch_add(1, Ordering::SeqCst);
-        lock(&self.run_subscribers).insert(id, RunSubscriber { events: tx, ending });
+    pub(crate) fn open_run_subscriber(self: &Arc<Self>) -> SubscriberStream<WorkflowRunEvent> {
+        let (id, events) = self.run_subscribers.open(RUN_EVENT_BUFFER);
         self.changed.notify_waiters();
-        RunEventStream {
-            _subscribed: RunSubscriberGuard {
+        SubscriberStream {
+            _subscribed: SubscriberGuard {
                 state: Arc::clone(self),
                 id,
+                remove: State::remove_run_subscriber,
             },
-            events: ReceiverStream::new(rx),
+            events,
+        }
+    }
+
+    /// Opens a `SubscribeToWorkflowEvents` subscription and returns the stream
+    /// of workflow events to answer with.
+    pub(crate) fn open_event_subscriber(self: &Arc<Self>) -> SubscriberStream<WorkflowEvent> {
+        let (id, events) = self.event_subscribers.open(WORKFLOW_EVENT_BUFFER);
+        self.changed.notify_waiters();
+        SubscriberStream {
+            _subscribed: SubscriberGuard {
+                state: Arc::clone(self),
+                id,
+                remove: State::remove_event_subscriber,
+            },
+            events,
         }
     }
 
@@ -430,81 +528,88 @@ impl State {
         }
     }
 
-    /// Sends `event` to every subscriber open right now.
+    /// Sends `event` to every run subscription open right now.
     pub(crate) fn send_run_event(&self, event: WorkflowRunEvent) {
-        let subscribers: Vec<_> = lock(&self.run_subscribers)
-            .values()
-            .map(|subscriber| subscriber.events.clone())
-            .collect();
-        for subscriber in subscribers {
-            // Never waits: a subscriber that is not reading loses the event
-            // rather than blocking the test that sent it.
-            let _ = subscriber.try_send(Ok(event.clone()));
-        }
+        self.run_subscribers.send(&event);
         self.changed.notify_waiters();
     }
 
-    /// Ends every subscription open right now, with `status` if given and with
-    /// end-of-stream otherwise.
+    /// Sends `event` to every workflow-event subscription open right now.
+    pub(crate) fn push_workflow_event(&self, event: WorkflowEvent) {
+        self.event_subscribers.send(&event);
+        self.changed.notify_waiters();
+    }
+
+    /// Ends every run subscription open right now, with `status` if given and
+    /// with end-of-stream otherwise.
     pub(crate) fn disconnect_run_subscribers(&self, status: Option<Status>) {
-        // Taken out of the lock before anything is sent or dropped, so nothing
-        // this wakes can run while the map is locked.
-        let subscribers = std::mem::take(&mut *lock(&self.run_subscribers));
-        for subscriber in subscribers.into_values() {
-            if let (Some(status), Some(ending)) = (status.clone(), subscriber.ending) {
-                // Into the slot reserved when the subscription opened, so the
-                // status arrives behind whatever is already buffered however
-                // full that buffer is — and never goes missing.
-                drop(ending.send(Err(status)));
-            }
-        }
+        self.run_subscribers.disconnect(status);
         self.changed.notify_waiters();
     }
 
-    /// How many subscriptions are open right now.
-    pub(crate) fn run_subscriber_count(&self) -> usize {
-        lock(&self.run_subscribers).len()
+    /// Ends every workflow-event subscription open right now, with `status` if
+    /// given and with end-of-stream otherwise.
+    pub(crate) fn disconnect_event_subscribers(&self, status: Option<Status>) {
+        self.event_subscribers.disconnect(status);
+        self.changed.notify_waiters();
     }
 
-    /// Forgets subscription `id`, which has ended.
+    /// How many run subscriptions are open right now.
+    pub(crate) fn run_subscriber_count(&self) -> usize {
+        self.run_subscribers.count()
+    }
+
+    /// How many workflow-event subscriptions are open right now.
+    pub(crate) fn event_subscriber_count(&self) -> usize {
+        self.event_subscribers.count()
+    }
+
     fn remove_run_subscriber(&self, id: u64) {
-        let subscriber = lock(&self.run_subscribers).remove(&id);
-        drop(subscriber);
+        self.run_subscribers.remove(id);
+        self.changed.notify_waiters();
+    }
+
+    fn remove_event_subscriber(&self, id: u64) {
+        self.event_subscribers.remove(id);
         self.changed.notify_waiters();
     }
 }
 
-/// The run events one `SubscribeToWorkflowRuns` call is answered with.
+/// The events one server-streaming subscription is answered with.
 ///
 /// tonic drops this stream when the RPC ends — including when the client goes
-/// away — and the subscription is forgotten with it, so the subscriber count
-/// follows the clients that are really there.
-pub(crate) struct RunEventStream {
+/// away — and the subscription is forgotten with it, so the subscriber counts
+/// follow the clients that are really there.
+pub(crate) struct SubscriberStream<T> {
     // Declared before `events`: fields drop in declaration order, and the
     // guard's unregister must run before the receiver is dropped, so a
     // departing subscriber is never observed as still registered in the
     // moment between the two.
-    _subscribed: RunSubscriberGuard,
-    events: ReceiverStream<Result<WorkflowRunEvent, Status>>,
+    _subscribed: SubscriberGuard,
+    events: ReceiverStream<Result<T, Status>>,
 }
 
-impl Stream for RunEventStream {
-    type Item = Result<WorkflowRunEvent, Status>;
+impl<T> Stream for SubscriberStream<T> {
+    type Item = Result<T, Status>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Pin::new(&mut self.events).poll_next(cx)
     }
 }
 
-/// Keeps one run subscription registered for as long as its stream lives.
-struct RunSubscriberGuard {
+/// Keeps one subscription registered for as long as its stream lives.
+///
+/// `remove` is what tells the two kinds apart; everything else about them is
+/// the same.
+struct SubscriberGuard {
     state: Arc<State>,
     id: u64,
+    remove: fn(&State, u64),
 }
 
-impl Drop for RunSubscriberGuard {
+impl Drop for SubscriberGuard {
     fn drop(&mut self) {
-        self.state.remove_run_subscriber(self.id);
+        (self.remove)(&self.state, self.id);
     }
 }
 
@@ -641,6 +746,65 @@ mod tests {
             "the buffer was full when the disconnect arrived"
         );
         assert!(events.next().await.is_none(), "and then the stream ends");
+    }
+
+    /// The two kinds of subscription are separate: pushing to one does not
+    /// reach the other, and disconnecting one leaves the other alive. They
+    /// share their implementation, which is exactly why this is worth pinning.
+    #[tokio::test]
+    async fn event_subscribers_and_run_subscribers_are_independent() {
+        use tokio_stream::StreamExt;
+
+        let state = Arc::new(State::new("v0.107.0"));
+        let mut events = state.open_event_subscriber();
+        let mut runs = state.open_run_subscriber();
+        assert_eq!(state.event_subscriber_count(), 1);
+        assert_eq!(state.run_subscriber_count(), 1);
+
+        state.push_workflow_event(WorkflowEvent {
+            workflow_run_id: "run-1".to_string(),
+            event_payload: "chunk".to_string(),
+            ..Default::default()
+        });
+        state.send_run_event(WorkflowRunEvent {
+            workflow_run_id: "run-1".to_string(),
+            ..Default::default()
+        });
+
+        let event = events
+            .next()
+            .await
+            .expect("an event")
+            .expect("not a status");
+        assert_eq!(event.event_payload, "chunk");
+        let run_event = runs
+            .next()
+            .await
+            .expect("a run event")
+            .expect("not a status");
+        assert_eq!(run_event.workflow_run_id, "run-1");
+
+        state.disconnect_event_subscribers(Some(Status::unauthenticated("token revoked")));
+
+        let status = events
+            .next()
+            .await
+            .expect("the disconnect status")
+            .expect_err("a disconnect with a status is an error");
+        assert_eq!(status.code(), Code::Unauthenticated);
+        assert!(events.next().await.is_none(), "and then the stream ends");
+        // The run subscription is untouched.
+        assert_eq!(state.run_subscriber_count(), 1);
+        state.send_run_event(WorkflowRunEvent {
+            workflow_run_id: "run-2".to_string(),
+            ..Default::default()
+        });
+        let run_event = runs
+            .next()
+            .await
+            .expect("a run event")
+            .expect("not a status");
+        assert_eq!(run_event.workflow_run_id, "run-2");
     }
 
     /// `fail_after(rpc, 2, status)`: the first two calls to `rpc` pass, the

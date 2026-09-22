@@ -156,8 +156,8 @@ pub use hatchet_proto;
 pub use hatchet_proto::tonic;
 pub use rate_limits::RateLimitsClient;
 pub use runs::{
-    RunDetails, RunHandle, RunStatus, RunsClient, TaskRunDetail, TasksFilter, WorkflowResult,
-    WorkflowRunHandle,
+    OutputStream, RunDetails, RunHandle, RunStatus, RunsClient, StreamChunk, TaskRunDetail,
+    TasksFilter, WorkflowResult, WorkflowRunHandle,
 };
 pub use task_error::TaskError;
 pub use trigger::RunOpts;

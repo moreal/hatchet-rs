@@ -67,6 +67,16 @@ async fn dispatcher_listen_v2() {
 }
 
 #[tokio::test]
+async fn dispatcher_subscribe_to_workflow_events() {
+    let recorder = PathRecorder::default();
+    let mut client = DispatcherClient::new(recorder.clone());
+    let _ = client
+        .subscribe_to_workflow_events(root::SubscribeToWorkflowEventsRequest::default())
+        .await;
+    assert_eq!(recorder.path(), "/Dispatcher/SubscribeToWorkflowEvents");
+}
+
+#[tokio::test]
 async fn events_push() {
     let recorder = PathRecorder::default();
     let mut client = EventsServiceClient::new(recorder.clone());

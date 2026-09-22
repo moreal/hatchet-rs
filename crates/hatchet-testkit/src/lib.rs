@@ -30,6 +30,10 @@
 //! - **No routing of run events.** [`send_run_event`](MockEngine::send_run_event)
 //!   goes to every open `SubscribeToWorkflowRuns` stream, whatever run ids
 //!   those subscribers asked about.
+//! - **No routing of workflow events either.**
+//!   [`push_workflow_event`](MockEngine::push_workflow_event) goes to every
+//!   open `SubscribeToWorkflowEvents` stream, whatever run id or metadata
+//!   pair those subscribers asked about.
 //! - **No validation.** Nothing checks tokens, tenants, workflow names or
 //!   whether a task run exists; an id in a request is only ever recorded.
 //!
@@ -73,7 +77,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hatchet_proto::root::dispatcher_server::DispatcherServer;
 use hatchet_proto::root::events_service_server::EventsServiceServer;
 use hatchet_proto::root::workflow_service_server::WorkflowServiceServer;
-use hatchet_proto::root::{AssignedAction, WorkflowRunEvent};
+use hatchet_proto::root::{AssignedAction, WorkflowEvent, WorkflowRunEvent};
 use hatchet_proto::v1::admin_service_server::AdminServiceServer;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -224,6 +228,7 @@ impl fmt::Debug for MockEngine {
             .field("addr", &self.addr)
             .field("listeners", &self.listener_count())
             .field("run_subscribers", &self.run_subscriber_count())
+            .field("event_subscribers", &self.event_subscriber_count())
             .field("calls", &self.state.calls().len())
             .finish_non_exhaustive()
     }
@@ -441,6 +446,37 @@ impl MockEngine {
         self.state.disconnect_run_subscribers(Some(status));
     }
 
+    /// Sends `event` to every `SubscribeToWorkflowEvents` stream open right
+    /// now.
+    ///
+    /// Nobody listening means nobody hears it: like
+    /// [`send_run_event`](MockEngine::send_run_event) and unlike
+    /// [`push_action`](MockEngine::push_action), a workflow event is not
+    /// queued for a later subscriber. **It also goes to every open
+    /// subscription whatever that subscription asked for** — the mock does not
+    /// route by run id or metadata — so a test proves the SDK subscribed to
+    /// the right thing by looking at the recorded request, not at what it
+    /// received.
+    pub fn push_workflow_event(&self, event: WorkflowEvent) {
+        self.state.push_workflow_event(event);
+    }
+
+    /// Ends every `SubscribeToWorkflowEvents` stream open right now with
+    /// end-of-stream, which is what the SDK treats as a reconnectable drop.
+    pub fn disconnect_event_subscribers(&self) {
+        self.state.disconnect_event_subscribers(None);
+    }
+
+    /// Ends every `SubscribeToWorkflowEvents` stream open right now with
+    /// `status`.
+    ///
+    /// The status is delivered even to a subscriber that has stopped reading
+    /// and filled its buffer, so a test can script a fatal stream error
+    /// without also having to drain the events it sent earlier.
+    pub fn disconnect_event_subscribers_with(&self, status: Status) {
+        self.state.disconnect_event_subscribers(Some(status));
+    }
+
     /// Every call the engine received, in arrival order.
     pub fn calls(&self) -> Vec<Call> {
         self.state.calls()
@@ -501,6 +537,11 @@ impl MockEngine {
         self.state.run_subscriber_count()
     }
 
+    /// How many `SubscribeToWorkflowEvents` streams are open right now.
+    pub fn event_subscriber_count(&self) -> usize {
+        self.state.event_subscriber_count()
+    }
+
     /// Waits until `rpc` has been called `count` times, then returns those
     /// calls.
     ///
@@ -545,6 +586,27 @@ impl MockEngine {
         self.wait_until(
             &format!("{count} open SubscribeToWorkflowRuns stream(s)"),
             |engine| engine.run_subscriber_count() == count,
+        )
+        .await;
+    }
+
+    /// Waits until exactly `count` `SubscribeToWorkflowEvents` streams are
+    /// open.
+    ///
+    /// The count is exact and the wait is edge-triggered, with the same trap
+    /// as [`wait_for_listeners`](MockEngine::wait_for_listeners): a client
+    /// that drops one stream and opens the next in between two looks takes the
+    /// count 1 → 0 → 1 without this ever seeing the 0. To wait for a
+    /// *reconnect*, count the calls instead —
+    /// `wait_for_calls("SubscribeToWorkflowEvents", 2)` only ever grows.
+    ///
+    /// # Panics
+    ///
+    /// If that has not happened within five seconds.
+    pub async fn wait_for_event_subscribers(&self, count: usize) {
+        self.wait_until(
+            &format!("{count} open SubscribeToWorkflowEvents stream(s)"),
+            |engine| engine.event_subscriber_count() == count,
         )
         .await;
     }
@@ -606,6 +668,7 @@ impl Drop for MockEngine {
         // Open streams would hold up the graceful shutdown below.
         self.disconnect_listeners();
         self.disconnect_run_subscribers();
+        self.disconnect_event_subscribers();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }

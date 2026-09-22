@@ -1,12 +1,14 @@
 //! Controlling runs that already exist: cancelling, replaying, and asking
 //! what happened.
 
+use hatchet_proto::root::SubscribeToWorkflowEventsRequest;
 use hatchet_proto::v1::{CancelTasksRequest, GetRunDetailsRequest, ReplayTasksRequest};
 use tonic::Code;
 
 use crate::error::{Error, Result};
 use crate::runs::details::RunDetails;
 use crate::runs::filter::TasksFilter;
+use crate::runs::stream::{self, OutputStream};
 use crate::{Client, retry};
 
 /// Cancels, replays and inspects runs the engine already knows about.
@@ -201,6 +203,139 @@ impl RunsClient {
             Err(status) => return Err(status.into()),
         };
         RunDetails::from_proto(run_id, response.into_inner())
+    }
+
+    /// The output stream of the run called `run_id`: the chunks its handlers
+    /// publish with [`Context::put_stream`](crate::Context::put_stream), in
+    /// order.
+    ///
+    /// **Chunks are not replayed**, so a subscription only ever sees what is
+    /// published after the engine registers it. Opening one needs a run id,
+    /// and a run id only exists once the run has been triggered — so this call
+    /// cannot be made before the run starts, and a handler that publishes
+    /// immediately may be a chunk or two ahead by the time the subscription is
+    /// in place. That is not theoretical: against a v0.80.0 engine, a
+    /// subscription opened four seconds after the trigger began at chunk 1 and
+    /// chunk 0 was never delivered. When that matters, subscribe by metadata
+    /// *before* triggering — see
+    /// [`stream_by_metadata`](RunsClient::stream_by_metadata), the only
+    /// race-free way to read a run's output from the start.
+    ///
+    /// The stream ends when the engine hangs up, when it fails in a way
+    /// reconnecting cannot fix (the failure is the last item), or when it is
+    /// dropped. Anything else — a dropped connection, a restarting engine — is
+    /// resubscribed under the SDK's stream backoff, and chunks already
+    /// delivered are not delivered again. A hang-up means the engine closed
+    /// this subscription, not that every chunk was delivered: a multi-task run
+    /// on v0.80.0 hung up before its chunks arrived, and subscribing again
+    /// then delivered them.
+    ///
+    /// ```no_run
+    /// # async fn example(client: hatchet_client::Client) -> hatchet_client::Result<()> {
+    /// # let run_id = "d627fab0-385f-4eb4-98f9-59a783bc8631";
+    /// let mut chunks = client.runs().stream(run_id).await?;
+    /// while let Some(chunk) = chunks.next().await {
+    ///     print!("{}", chunk?.payload);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `run_id` is blank — checked before any
+    /// call — and [`Error::Grpc`] when the engine refuses the subscription in
+    /// a way reconnecting cannot fix: a rejected token, or a run id it does
+    /// not know (`NotFound`). A failure that is worth retrying is not reported
+    /// here: the stream is handed back and retries in the background, and
+    /// gives up as [`Error::ResultStream`] on the stream itself.
+    pub async fn stream(&self, run_id: &str) -> Result<OutputStream> {
+        if run_id.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "a run id must not be blank".to_string(),
+            ));
+        }
+        stream::open(
+            &self.client,
+            SubscribeToWorkflowEventsRequest {
+                workflow_run_id: Some(run_id.to_string()),
+                additional_meta_key: None,
+                additional_meta_value: None,
+            },
+        )
+        .await
+    }
+
+    /// The output streams of every run whose additional metadata has `key` set
+    /// to `value`, on one subscription.
+    ///
+    /// This is the race-free way to read a run's output, because it does not
+    /// need a run id: open the subscription, *then* trigger, and nothing can
+    /// be published before the engine knows you are listening.
+    /// [`StreamChunk::run_id`](crate::StreamChunk::run_id) is what tells the
+    /// runs apart.
+    ///
+    /// ```no_run
+    /// # use hatchet_client::{Client, RunOpts, TaskBuilder};
+    /// # async fn example(client: Client) -> hatchet_client::Result<()> {
+    /// # let summarise = TaskBuilder::<String, ()>::new("summarise")
+    /// #     .handler(|_ctx, _input| async { Ok(()) });
+    /// // A tag only this call will use, so the subscription matches this run
+    /// // and no other.
+    /// let tag = uuid_of_your_choosing();
+    ///
+    /// // Listening first is the whole point: chunks are not replayed.
+    /// let mut chunks = client.runs().stream_by_metadata("job", &tag).await?;
+    /// let run = summarise
+    ///     .run_no_wait(
+    ///         &client,
+    ///         &"the document".to_string(),
+    ///         RunOpts::default().metadata("job", tag.as_str()),
+    ///     )
+    ///     .await?;
+    ///
+    /// while let Some(chunk) = chunks.next().await {
+    ///     let chunk = chunk?;
+    ///     if chunk.run_id == run.id() {
+    ///         print!("{}", chunk.payload);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// # fn uuid_of_your_choosing() -> String { "3f2a…".to_string() }
+    /// ```
+    ///
+    /// `value` is matched as text against the run's metadata value, so a
+    /// metadata value that is not a string (a number, an object) has no text
+    /// form to give here.
+    ///
+    /// Nothing ends this stream on its own *by design* — it covers runs that
+    /// have not been triggered yet, so there is no point at which the engine
+    /// can say there will be no more — but the engine does hang up on it once
+    /// the runs it matched are over, and a hang-up ends the stream. Open a new
+    /// one to keep watching, drop it when you are done, and keep a time limit
+    /// of your own around a wait for a chunk that may never come.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `key` or `value` is blank, and
+    /// [`Error::Grpc`] as for [`stream`](RunsClient::stream).
+    pub async fn stream_by_metadata(&self, key: &str, value: &str) -> Result<OutputStream> {
+        if key.trim().is_empty() || value.trim().is_empty() {
+            return Err(Error::InvalidArgument(format!(
+                "a metadata subscription needs both halves of the pair; got key {key:?} and \
+                 value {value:?}"
+            )));
+        }
+        stream::open(
+            &self.client,
+            SubscribeToWorkflowEventsRequest {
+                workflow_run_id: None,
+                additional_meta_key: Some(key.to_string()),
+                additional_meta_value: Some(value.to_string()),
+            },
+        )
+        .await
     }
 
     /// The error for an engine without `GetRunDetails`: the version it
