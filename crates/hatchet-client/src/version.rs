@@ -38,10 +38,10 @@ pub const DURABLE_SPAWN_MIN_ENGINE_VERSION: &str = "v0.85.0";
 /// The oldest engine that takes a worker-initiated eviction.
 ///
 /// The same version the official Go and Python SDKs gate durable eviction on
-/// (`sdks/go/engine_version.go:17`), and measured to be right: on v0.80.0 an
-/// `evict_invocation` is acknowledged in under five milliseconds and the
-/// engine assigns the task again about forty milliseconds after the wait it
-/// was parked on completes, exactly as v0.107.0 does.
+/// (`sdks/go/engine_version.go:17`), and measured to be right: eviction works
+/// end to end on v0.80.0 exactly as it does on v0.107.0, with the engine
+/// assigning the task again 0.7 to 1.5 seconds after the wait it was parked
+/// on completes on both.
 ///
 /// It is deliberately **the same value** as [`MIN_ENGINE_VERSION`], which
 /// [`WorkerBuilder::build`](crate::WorkerBuilder::build) already refuses to go

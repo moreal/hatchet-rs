@@ -3,7 +3,7 @@
 > **실행하는 에이전트에게:** 이 문서는 단계(P1–P11)별 작업 분해다. 각 단계를 시작할 때 superpowers:writing-plans로 **코드 수준 계획**(파일·테스트 코드·구현 코드·명령)을 `docs/plans/`에 먼저 쓰고, superpowers:subagent-driven-development(권장) 또는 superpowers:executing-plans로 실행한다. 단계마다 합격 기준을 모두 통과하고 보고한 뒤 다음 단계로 간다. 단계 간 이월 사항은 `docs/plans/carryover.md`에 적고, 처리하면 지운다.
 
 - 작성일: 2026-09-22
-- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)**, **P3 완료 (2026-09-22)**, **P4 완료 (2026-09-22)**, **P5 완료 (2026-09-22)**, **P6 완료 (2026-09-22)** — 아래 각 절 참조.
+- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)**, **P3 완료 (2026-09-22)**, **P4 완료 (2026-09-22)**, **P5 완료 (2026-09-22)**, **P6 완료 (2026-09-22)**, **P7 완료 (2026-09-22)** — 아래 각 절 참조.
 - 기준선: MVP(H0–H9) 완료. `main`의 `8715526` (`chore(changelog): manage the changelog with Sacho`). 크레이트 `hatchet-client`, `hatchet-proto`, `hatchet-testkit`, `hatchet-integration-tests`, `xtask`.
 - 목표: README "Not yet supported / roadmap"의 **모든 항목**과 `docs/plans/carryover.md`의 `## MVP 이후` **모든 항목**을 마일스톤에 배정해 구현한다. 구현하지 않기로 하는 항목은 이유와 함께 "결정 필요/보류"로 남긴다.
 - 제약: `AGENTS.md`와 동일. 특히 **커뮤니티 Rust SDK(eswolinsky3241, jakubadamw) 코드 참조·복사 금지**, 참고는 공식 Hatchet 저장소 v0.107.0(proto·Go·Python·TypeScript SDK)뿐. proto는 `api-contracts/`에 수정 없이 두고 생성 코드는 커밋한다(사용자에게 `protoc` 불필요). 최소 엔진 v0.80.0. 라이선스 MIT OR Apache-2.0. 게시·태그 푸시·공개 설정 변경은 대표 승인 없이 하지 않는다.
@@ -444,7 +444,7 @@ impl RunsClient<'_> {
 
 ## P6. durable 작업 (코어) — `V1Dispatcher.DurableTask` 스트림 — **완료 (2026-09-22)**
 
-> **계획과 달라진 점.** node/branch id는 **SDK가 매기지 않는다** — 서버가 매기고 각 ack의 `ref`로 돌려준다(`node_id`는 1부터, `branch_id`는 관찰된 모든 프레임에서 1); 대신 결정성은 **invocation당 요청 직렬화**(한 번에 ack 하나만 떠 있을 수 있다)로 지킨다. 결과 `wait_for`/`wait_for_labeled`는 `Vec<DurableEvent>`(readable key 순)를, `sleep_for`/`memo`/`now`는 단일 값을 주지만 **전부 `TaskError`를 돌려준다** — `Result<_, Error>`가 아니다: durable 메서드는 durable 핸들러 안에서만 부를 수 있고 그 핸들러 자체가 `Result<O, TaskError>`를 돌려주므로 `?`가 그대로 합성되고, `Error::Nondeterminism`만 비-재시도로 걸러진다. `worker_status`는 재연결 직후·1초마다·새 대기를 걸 때마다 보내야 완료가 온다(한 번만 보내면 45초를 기다려도 오지 않는 것을 실측했다). 재연결은 **ack만 실패시키고 완료 대기는 살린다**(완료는 이벤트 로그에 남아 있어 새 연결에서 `worker_status`로 다시 알리면 된다). 워커의 `slot_config`는 이제 등록된 선언에서 계산한다(`default`/`durable` 혼합). durable 스트림은 지연 시작이 아니라 `Worker::run`이 durable 작업이 하나라도 등록되어 있으면 곧바로 연다. Task 0의 실측 결론 (a)–(i)는 이 문서의 `docs/plans/2026-09-24-p6-durable-core.md`에 남아 있다 — 요지: (a) ref는 서버가 매긴다, (b) memo 노드의 완료는 형태(조회형/인라인)에 따라 갈린다, (c) durable 이벤트 대기는 페이로드를 그대로 돌려준다(작업 조건과 다르다), (d) `worker_status` 1초 주기가 필수다, (e) NONDETERMINISM 메시지는 버전마다 다르다, (f) 재배정은 대략 30초 걸리고 재시도 횟수와 무관하다, (g) 여러 대기가 동시에 떠 있을 수 있다, (h) v0.80.0은 `trigger_runs` 딱 하나만 스트림을 깨뜨린다(P7 위험), (i) `server_evict`는 실측되지 않았다.
+> **계획과 달라진 점.** node/branch id는 **SDK가 매기지 않는다** — 서버가 매기고 각 ack의 `ref`로 돌려준다(`node_id`는 1부터, `branch_id`는 관찰된 모든 프레임에서 1); 대신 결정성은 **invocation당 요청 직렬화**(한 번에 ack 하나만 떠 있을 수 있다)로 지킨다. 결과 `wait_for`/`wait_for_labeled`는 `Vec<DurableEvent>`(readable key 순)를, `sleep_for`/`memo`/`now`는 단일 값을 주지만 **전부 `TaskError`를 돌려준다** — `Result<_, Error>`가 아니다: durable 메서드는 durable 핸들러 안에서만 부를 수 있고 그 핸들러 자체가 `Result<O, TaskError>`를 돌려주므로 `?`가 그대로 합성되고, `Error::Nondeterminism`만 비-재시도로 걸러진다. `worker_status`는 재연결 직후·1초마다·새 대기를 걸 때마다 보내야 완료가 온다(한 번만 보내면 45초를 기다려도 오지 않는 것을 실측했다). 재연결은 **ack만 실패시키고 완료 대기는 살린다**(완료는 이벤트 로그에 남아 있어 새 연결에서 `worker_status`로 다시 알리면 된다). 워커의 `slot_config`는 이제 등록된 선언에서 계산한다(`default`/`durable` 혼합). durable 스트림은 지연 시작이 아니라 `Worker::run`이 durable 작업이 하나라도 등록되어 있으면 곧바로 연다. Task 0의 실측 결론 (a)–(i)는 이 문서의 `docs/plans/2026-09-24-p6-durable-core.md`에 남아 있다 — 요지: (a) ref는 서버가 매긴다, (b) memo 노드의 완료는 형태(조회형/인라인)에 따라 갈린다, (c) durable 이벤트 대기는 페이로드를 그대로 돌려준다(작업 조건과 다르다), (d) `worker_status` 1초 주기가 필수다, (e) NONDETERMINISM 메시지는 버전마다 다르다, (f) 재배정은 대략 30초 걸리고 재시도 횟수와 무관하다, (g) 여러 대기가 동시에 떠 있을 수 있다, (h) v0.80.0에서 `trigger_runs`가 스트림을 깨뜨리는 것으로 보였다(P7 위험) — **P7에서 정정: 스트림은 살아 있고, v0.80.0은 `trigger_runs_ack`를 `workflow_run_external_id`가 빈 채로 돌려줄 뿐이다.** SDK가 어떤 run을 시작했는지 알 수 없다는 점은 같아서 `spawn`은 여전히 게이트가 필요했지만, 이유는 "스트림이 죽는다"가 아니라 "id를 알 수 없다"였다 — 아래 P7 절 참조. (i) `server_evict`는 실측되지 않았다.
 
 ### 목표
 durable 작업을 등록하고, 워커가 `DurableTask` 양방향 스트림을 붙들고, 핸들러 안에서 **durable sleep**과 **durable wait-for-event**를 쓸 수 있게 한다. 결정성(같은 순서로 같은 지점을 지난다)을 SDK가 어떻게 보장하는지가 이 단계의 핵심이다.
@@ -541,7 +541,37 @@ pub enum Error { /* ... */ Nondeterminism { task_run_id: String, invocation_coun
 
 ---
 
-## P7. durable 확장 — 하위 실행 spawn, eviction policy
+## P7. durable 확장 — 하위 실행 spawn, eviction policy — **완료 (2026-09-22)**
+
+> **계획과 달라진 점.** `spawn`의 엔진 최소 버전은 **Go보다 높다**
+> (`DURABLE_SPAWN_MIN_ENGINE_VERSION = "v0.85.0"`, `MIN_ENGINE_VERSION`
+> v0.80.0보다 위): Go는 `DurableEvictionSupported()`(v0.80.0)로만 가르지만,
+> 이 저장소가 실측한 v0.80.0의 `trigger_runs`는 스트림을 깨뜨리지 않고
+> **`workflow_run_external_id`를 빈 채로 ack한다**(P6이 남긴 "스트림이
+> 깨진다"는 실측이 정정되었다) — 그래도 빈 id로는 어떤 run을 시작했는지 알
+> 수 없으므로, 그 값을 채우는 것이 실측된 가장 오래된 버전(v0.85.0; v0.81–
+> v0.84는 미실측)에 게이트를 두고 미만이면 요청을 만들지도 않고
+> `Error::UnsupportedFeature`로 거절한다. `eviction_ack`는 `ref`가 없어서
+> **자기 표**를 따로 둔다(기존 ack 표는 `(task, invocation)` 하나뿐이라 다른
+> 요청과 자리를 다툰다). 자식의 대기자는 `result()`가 아니라 **spawn
+> 시점에** 등록한다 — 완료 버퍼가 10초뿐이라, 자식 여럿을 순서대로 기다리면
+> 앞선 자식이 오래 걸릴 때 뒤의 완료를 놓친다 — 그래서
+> `DurableRunHandle::result`는 `self`를 받는다(대기가 이미 등록되어 있고
+> 한 번만 온다). 쫓겨난 작업의 상태는 **`EVICTED`가 아니라 `RUNNING`이고
+> `is_evicted`만 참**이다(proto 주석 실측, 계획의 서술을 정정). eviction의
+> 버전 게이트는 `EVICTION_MIN_ENGINE_VERSION`이 `MIN_ENGINE_VERSION`과 같은
+> 값이라 **구조적으로 도달 불가**다 — `WorkerBuilder::build`가 그보다 낮은
+> 엔진을 이미 거절하므로, "경고 후 무시" 코드는 판정 함수 하나로만 남고
+> 실행되는 일이 없다(합격 기준 5를 이에 맞춰 다시 썼다). 정상 종료는 **대기
+> 중인 durable 실행을 쫓아내지 않는다** — Go의 `EvictAllWaiting`과 달리,
+> 이 SDK의 정상 종료는 진행 중인 작업을 기다린다는 기존 원칙과 한 몸이다.
+> Task 0의 결론 요지: (a)–(b) 결정성은 **노드 위치** 축이다(같은 위치의
+> replay는 `child_index`를 바꿔도 같은 run id를 돌려받았다); (c) 자식의
+> 결과는 봉투 없이 페이로드 그대로 오고, 실패는 `is_failure`+
+> `error_message`로 오지만 **v0.80.0은 실패한 자식을 빈 페이로드의 성공으로
+> 보낸다**; (d) `RestoreEvictedTask`는 실제로 작동해 `RunsClient::restore_evicted`로
+> 노출했다(`requeued`는 항상 `true`라 증거가 되지 않는다); (e)–(f) spawn
+> 게이트는 v0.85.0; (g) `server_evict`는 P6·P7 모두 관찰하지 못했다.
 
 ### 목표
 durable 작업에서 하위 실행을 결정적으로 띄우고 결과를 기다린다. 대기 중인 durable 작업이 슬롯을 물고 있지 않도록 eviction을 다룬다.
@@ -893,9 +923,9 @@ SDK 쪽 스팬 생성·traceparent 전파는 엔진 버전과 무관하다. 엔�
 | # | 항목 | 출처 | 마일스톤 | 비고 |
 |---|---|---|---|---|
 | 1 | durable 작업 (`V1Dispatcher.DurableTask`, durable sleep, wait-for-event) | 로드맵 1 | **P6 완료** | `DurableTask` 양방향 스트림, `DurableContext::{sleep_for, sleep_until, wait_for_event, wait_for, wait_for_labeled, memo, now}`. 두 지원 엔진(v0.80.0·v0.107.0) 모두에서 `sleep_for(6s)` 완료·워커 재시작 뒤 재개·이벤트 페이로드 전달을 통합 테스트로 확인. |
-| 2 | durable 하위 실행 spawn | 로드맵 1 | **P7** | `trigger_runs` + `entry_completed`. |
-| 3 | eviction policy | 로드맵 1 | **P7** | v0.107.0에 **있다**. 다만 **와이어 메시지가 아니라 워커 정책**(`sdks/go/eviction_policy.go`) + `evict_invocation`/`server_evict`/`RestoreEvictedTask`. 최소 v0.80.0, 미만이면 경고 후 무시(Go·Python과 동일). |
-| 4 | v0.80.0 vs v0.107.0 durable 차이 | 로드맵 1 | **P6 완료** | 실측 결과: P6가 쓰는 다섯 분기(`register_worker`·`memo`·`complete_memo`·`wait_for`·`worker_status`)는 두 버전이 완전히 같게 동작해 **게이트가 필요 없다**. `trigger_runs`(P7의 것)만 v0.80.0에서 스트림 전체를 `Internal` 오류로 깨뜨린다 — P7이 게이트를 만들어야 하는 이유로 carryover에 남겼다. |
+| 2 | durable 하위 실행 spawn | 로드맵 1 | **P7 완료** | `trigger_runs` + `entry_completed`: `DurableContext::spawn`/`spawn_many`, `DurableRunHandle`, `DURABLE_SPAWN_MIN_ENGINE_VERSION = "v0.85.0"`. |
+| 3 | eviction policy | 로드맵 1 | **P7 완료** | v0.107.0에 **있다**, v0.80.0에도 있다(실측). **와이어 메시지가 아니라 워커 정책**(`EvictionPolicy`, `TaskBuilder::eviction_policy`) + `evict_invocation`/`server_evict`/`RestoreEvictedTask`(`RunsClient::restore_evicted`로 노출). 버전 게이트는 `MIN_ENGINE_VERSION`과 같아 구조적으로 도달 불가 — 경고 후 무시 코드는 있지만 실행되지 않는다. |
+| 4 | v0.80.0 vs v0.107.0 durable 차이 | 로드맵 1 | **P6·P7 완료** | 실측 결과: P6가 쓰는 다섯 분기(`register_worker`·`memo`·`complete_memo`·`wait_for`·`worker_status`)는 두 버전이 완전히 같게 동작해 **게이트가 필요 없다**. `trigger_runs`(P7의 것)는 v0.80.0에서도 스트림을 깨뜨리지 않는다 — **P6이 실측한 "스트림이 깨진다"는 정정되었다**: v0.80.0은 `trigger_runs_ack`를 `workflow_run_external_id`가 빈 채로 돌려줄 뿐이다. `spawn`은 그래도 게이트가 필요했다(빈 id로는 어떤 run을 시작했는지 알 수 없으므로) — `DURABLE_SPAWN_MIN_ENGINE_VERSION = "v0.85.0"`. eviction은 v0.80.0에서도 정상 동작해 별도 게이트가 필요 없었다. |
 | 5 | 배치 작업 | 로드맵 1 | **P8** | 와이어: `CreateTaskOpts.batch`(`TaskBatchConfig`) + `START_BATCH` 액션(항목은 `action_payload` JSON) + `SendBatchActionEvent`. **v0.88.1+**. |
 | 6 | 조건 `wait_for`/`skip_if`/`cancel_if`, or-group | 로드맵 2 | **P2** | `TaskConditions` + `Action{QUEUE=1, CANCEL=2, SKIP=3}`. `or_group_id`는 UUID. |
 | 7 | 건너뛴 부모가 자식에게 보이는 모양 | 로드맵 2 | **P2** | `parents[name] == {"skipped": true}`, `Context::was_skipped`, 출력 접근은 오류. |

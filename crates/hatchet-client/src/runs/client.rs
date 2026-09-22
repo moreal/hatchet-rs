@@ -169,9 +169,9 @@ impl RunsClient {
     /// waits, because of the
     /// [`EvictionPolicy`](crate::EvictionPolicy) its task declared. The engine
     /// queues such a run again by itself as soon as what it was waiting for
-    /// happens — measured at 40 to 60 milliseconds after the event — so this
-    /// is for the other case: an operator unsticking a run whose wait may
-    /// never end.
+    /// happens — measured at 0.7 to 1.5 seconds after the event, on both
+    /// supported engines — so this is for the other case: an operator
+    /// unsticking a run whose wait may never end.
     ///
     /// **`task_run_id` is a task run id, not a workflow run id** — a
     /// [`TaskRunDetail::id`](crate::TaskRunDetail::id), which

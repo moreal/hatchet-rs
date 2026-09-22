@@ -27,9 +27,22 @@ each crate's own README.
   output stream (`RunsClient::stream`/`stream_by_metadata`) is reordered by
   `event_index`, deduplicated and reconnected on transient errors, where Go's
   `Stream` (`pkg/client/listener.go:402-430`) hands over arrival order as-is,
-  drops the index, never reconnects and ignores `hangup`; and each
+  drops the index, never reconnects and ignores `hangup`; each
   `StreamChunk` carries `run_id`/`task_run_id`/`index`, which the official
-  SDKs' stream callbacks do not.
+  SDKs' stream callbacks do not; `DurableContext::spawn`'s minimum engine
+  version (`DURABLE_SPAWN_MIN_ENGINE_VERSION`, v0.85.0) is higher than Go's
+  gate (v0.80.0), because on v0.80.0 the engine acks `trigger_runs` with the
+  child's `workflow_run_external_id` left empty rather than refusing it, so
+  Go's own gate value would leave a Go-compatible worker unable to use what
+  it started; and graceful shutdown does not evict waiting durable runs the
+  way Go's `EvictAllWaiting` does (`sdks/go/internal/eviction/manager.go:207-236`)
+  — one more facet of the graceful-shutdown difference above, since evicting
+  the waiting ones at that exact moment would undo what the drain is there
+  to give in-flight runs.
+- Testing note: the eviction integration tests bring up their own worker
+  (separate from the other durable tests') and budget at least 30 seconds —
+  capacity eviction waits out a 10-second floor before a candidate is even
+  eligible, plus the manager's 1 Hz tick and the engine's own dispatch.
 - Documentation states only what the code does. Anything called "verified
   against a real engine" must have an integration test behind it; say so
   explicitly where something was *not* verified.

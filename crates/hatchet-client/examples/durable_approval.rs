@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use hatchet_client::{Client, Condition, PushOpts, RunOpts, TaskBuilder, any_of};
+use hatchet_client::{Client, Condition, EvictionPolicy, PushOpts, RunOpts, TaskBuilder, any_of};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -47,8 +47,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // rather than arriving before anyone is listening.
     let (quoted, mut quoted_rx) = mpsc::unbounded_channel();
 
-    let approve =
-        TaskBuilder::<Order, Outcome>::new("approve").durable_handler(move |ctx, order: Order| {
+    let approve = TaskBuilder::<Order, Outcome>::new("approve")
+        // Let the worker hand this run back while it merely waits, freeing
+        // the durable slot it would otherwise hold for up to an hour; the
+        // engine assigns it again — from the top, memoised quote included —
+        // as soon as the `approved` event or the deadline arrives.
+        .eviction_policy(EvictionPolicy::ttl(Duration::from_secs(15 * 60)))
+        .durable_handler(move |ctx, order: Order| {
             let quoted = quoted.clone();
             async move {
                 // Computed once per task run, however many times the engine

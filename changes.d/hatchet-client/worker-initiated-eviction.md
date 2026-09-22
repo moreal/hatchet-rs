@@ -12,10 +12,10 @@
     what frees the slot, and it is the same cancellation an engine-sent
     eviction takes — the handler wakes out of its wait and **no terminal event
     is reported**, because a run handed back belongs to the engine. The engine
-    assigns the task again when what it was waiting for happens (measured at 40
-    to 60 ms after the event), with `invocation_count` one higher, and the
-    handler replays its durable log from the top. Eviction is therefore safe
-    exactly when a replay is.
+    assigns the task again when what it was waiting for happens (measured at
+    0.7 to 1.5 seconds after the event, on both supported engines), with
+    `invocation_count` one higher, and the handler replays its durable log
+    from the top. Eviction is therefore safe exactly when a replay is.
 
      -  Which run goes is the Go SDK's rule, behaviour for behaviour: a wait
         past its TTL first; failing that, and only when as many runs are

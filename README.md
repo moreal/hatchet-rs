@@ -169,17 +169,16 @@ both. CI checks `--no-default-features`, `tls-ring` alone, and
 | Declaration and registration | Standalone tasks and workflows (DAGs via task parents), `on_failure` and `on_success` handlers, retries and backoff, execution and schedule timeouts, CEL concurrency keys (per task, per workflow, and on a standalone task's own workflow; named, tenant-scoped or limited by an expression), static and dynamic (CEL) rate limits, sticky workers, idempotency keys computed from a run's input (v0.107.0 and newer), per-task desired worker labels, event and cron triggers, cron input, default priority, task conditions — `wait_for`, `skip_if` and `cancel_if` over a sleep, an event or a parent's output, ANDed by default and ORed with `any_of` |
 | Worker runtime | `Register` with labels, slot config and runtime info; a reconnecting `ListenV2` loop with error classification; a 4-second heartbeat; a slot semaphore; per-run cancellation; panic capture; STARTED/COMPLETED/FAILED reporting; non-retryable failures; graceful shutdown; `WorkerBuilder::stream_error_drain` for a fatal (non-credential) stream error |
 | Task context | Input, parent outputs, `was_skipped`, `step_run_errors` (in an on-failure handler), additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream` (read back with `Client::runs().stream`), `upsert_labels`; spawning child runs and awaiting them |
-| Durable tasks | `TaskBuilder::durable_handler` and the `DurableContext` it hands the handler: `sleep_for`, `sleep_until`, `wait_for_event`, `wait_for`/`wait_for_labeled` over the same `Condition`/`any_of` as a task's gates, `memo` and `now`; a reconnecting `V1Dispatcher.DurableTask` stream with a 1 Hz `worker_status`; a `durable` slot pool of its own (`WorkerBuilder::durable_slots`, 1000 by default); a diverged run reported non-retryable (`Error::Nondeterminism`); an engine-sent eviction cancelling the invocation without reporting it |
+| Durable tasks | `TaskBuilder::durable_handler` and the `DurableContext` it hands the handler: `sleep_for`, `sleep_until`, `wait_for_event`, `wait_for`/`wait_for_labeled` over the same `Condition`/`any_of` as a task's gates, `memo` and `now`, `spawn`/`spawn_many` to start deterministic child runs and await their results (`DurableRunHandle`); a reconnecting `V1Dispatcher.DurableTask` stream with a 1 Hz `worker_status`; a `durable` slot pool of its own (`WorkerBuilder::durable_slots`, 1000 by default); a diverged run reported non-retryable (`Error::Nondeterminism`); an engine-sent eviction cancelling the invocation without reporting it; worker-initiated eviction of a waiting durable invocation (`TaskBuilder::eviction_policy`, `EvictionPolicy`) and `RunsClient::restore_evicted` to requeue one directly |
 | Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels; sticky child runs (`RunOpts::sticky`); `rate_limits().put` to upsert a tenant-wide rate limit; `WorkflowResult::was_skipped`; `runs().cancel`/`replay`/`cancel_matching`/`replay_matching`/`details` and `RunHandle::cancel`/`WorkflowRunHandle::cancel`; `runs().stream`/`stream_by_metadata` and `RunHandle::stream`/`WorkflowRunHandle::stream` to read a run's output chunks in order |
 
 ### Not yet supported / roadmap
 
 None of these exist today, and none of them are faked:
 
-- Spawning child runs from inside a durable handler (the `DurableTask`
-  stream's `trigger_runs`), worker-initiated eviction of a durable
-  invocation, and durable branching. Durable tasks themselves are supported —
-  see the table above.
+- Durable branching (`AdminService.BranchDurableTask`). Durable tasks
+  themselves, deterministic child spawn from a durable handler and
+  worker-initiated eviction are all supported — see the table above.
 - Batch tasks.
 - The REST management API — runs, crons, schedules, workers, filters,
   webhooks, logs, metrics. Cancelling, replaying and inspecting a run do not
@@ -196,7 +195,7 @@ None of these exist today, and none of them are faked:
 
 ### Intentional design differences
 
-Seven, recorded in [`AGENTS.md`](AGENTS.md):
+Nine, recorded in [`AGENTS.md`](AGENTS.md):
 
 1. **Graceful shutdown waits for the runs in flight.** Go does not; Python
    does, and this SDK follows Python. A worker asked to stop leaves the action
@@ -260,12 +259,31 @@ Seven, recorded in [`AGENTS.md`](AGENTS.md):
    callbacks receive the payload alone — without them a subscription that
    covers several runs (`stream_by_metadata`) cannot say which run said
    what.
+8. **`DurableContext::spawn`'s minimum engine version is higher than Go's.**
+   The official Go SDK gates a durable child spawn on `DurableEvictionSupported()`,
+   which is v0.80.0 (`sdks/go/durable_child.go:37-40`, `sdks/go/engine_version.go:17`)
+   — but on v0.80.0 a `trigger_runs` request is answered with
+   `workflow_run_external_id` left empty, so the SDK cannot say which run it
+   started (measured; see `DURABLE_SPAWN_MIN_ENGINE_VERSION`'s rustdoc). Going
+   by Go's gate value here would give a Go-compatible worker a spawn it
+   cannot use. This SDK gates at the oldest version measured filling the id
+   in, v0.85.0, and refuses to send the request at all below it.
+9. **Graceful shutdown does not evict waiting durable runs.** The official Go
+   SDK's `EvictAllWaiting` (`sdks/go/internal/eviction/manager.go:207-236`)
+   throws every waiting durable run off the worker as the last step of
+   shutting down, so the engine can reassign them elsewhere sooner. This SDK
+   does not: it is one facet of intentional difference #1 above — graceful
+   shutdown here waits for the runs in flight rather than cutting them loose,
+   and evicting the waiting ones at that exact moment would take back the
+   time the drain exists to give them. The worker-initiated eviction manager
+   stops with the durable stream, after the drain, having evicted nothing
+   itself.
 
 ### Other user-visible behavioural differences
 
 These are implementation choices, not design goals:
 
-8. **Cancelling, replaying and inspecting a run go over gRPC, not REST.**
+10. **Cancelling, replaying and inspecting a run go over gRPC, not REST.**
    The official Go SDK's `RunsClient.Cancel` and `.Replay` call the REST API
    (`V1TaskCancelWithBodyWithResponse`/`V1TaskReplayWithBodyWithResponse`,
    `sdks/go/features/runs.go:129-152`), and only `.GetDetails` uses gRPC
@@ -275,13 +293,13 @@ These are implementation choices, not design goals:
    and one fewer client to configure, at the cost of a `TasksFilter` that is
    this SDK's own encoding of a wire message neither official SDK's gRPC
    path fills in (see Known limitations).
-9. **A cancelled run is its own error, not an empty-message failure.** Both
+11. **A cancelled run is its own error, not an empty-message failure.** Both
    official SDKs report a cancelled run through the same path as a failed
    one, with nothing distinguishing the two beyond an empty message. This
    SDK reports it as `Error::RunCancelled` instead, matched against the wire
    shape described in Known limitations rather than a status field the
    result stream does not carry.
-10. **`cancel_matching`/`replay_matching` refuse a filter with no narrowing
+12. **`cancel_matching`/`replay_matching` refuse a filter with no narrowing
    criterion.** Neither official SDK does this in its own validation — the
    Python SDK's `BulkCancelReplayOpts` only checks that `ids` or `filters` is
    given, not that the filter itself narrows anything
@@ -289,49 +307,49 @@ These are implementation choices, not design goals:
    additionally requires at least one of `statuses`, `workflow_ids` or
    `additional_metadata`, because `since`/`until` alone still match every run
    of the whole tenant in the window — see Known limitations.
-11. **A run handle keeps its `Client` alive.** `RunHandle` and
+13. **A run handle keeps its `Client` alive.** `RunHandle` and
    `WorkflowRunHandle` now hold a clone of the `Client` they were started
    from (an `Arc`, so the cost is a reference) so they can cancel and wait on
    their own; the official SDKs' equivalents are not a design this SDK is
    diverging from so much as a consequence of adding `cancel()` to the
    handle itself.
-12. **A namespace that already ends in `_` is not given another one.**
+14. **A namespace that already ends in `_` is not given another one.**
    `dev_` stays `dev_`; Go turns it into `dev__`. Python and TypeScript behave
    as this SDK does.
-13. **`run_many` stops at the chunk that failed** and returns the ids it
+15. **`run_many` stops at the chunk that failed** and returns the ids it
    already started as `Error::PartialBulkTrigger` (or the plain error, when
    nothing was started). Go sends every remaining chunk and joins the errors,
    which costs the positional correspondence between ids and inputs. Verified
    against real engines: on success, `run_many` pairs results with inputs by
    position.
-14. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
+16. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
    and the engine *rejects* `Register` with `UNKNOWN` (`invalid sdk: UNKNOWN`)
    — observed against a real engine during development. The SDK sends `extra = "rust"` instead,
    and omits `language_version` too.
-15. **The heartbeat interval starts when a beat completes**, not when it was
+17. **The heartbeat interval starts when a beat completes**, not when it was
    due — 4 seconds either way, and the same as Python. Go measures start to
    start, which follows a slow beat with one right behind it.
-16. **An engine below v0.80.0, or one whose version string will not parse, is
+18. **An engine below v0.80.0, or one whose version string will not parse, is
    an error at worker startup** (`Error::UnsupportedEngine` /
    `Error::InvalidEngineVersion`). Go treats a version it cannot parse as
    supported.
-17. **No fallback to the v1 action stream.** Stream errors are classified as
+19. **No fallback to the v1 action stream.** Stream errors are classified as
     in Go (including `Unimplemented` as fatal), with one exception: Go's action
     listener answers `Unimplemented` on `ListenV2` by falling back to the older
     `Listen` stream, while this SDK requires `ListenV2` — every supported
     engine (v0.80.0 and later) has it — and surfaces the error.
-18. **An on-failure or on-success task keeps the name it was declared with.**
+20. **An on-failure or on-success task keeps the name it was declared with.**
     All three SDKs differ here: Go overwrites the on-failure task's readable id
     with `on-failure` and its action with `<workflow>:on-failure`, Python
     appends `-on-failure` / `-on-success` to the declared name, and this SDK
     sends the name as written. So the name in `Register.actions`, in the keys
     of `Context::step_run_errors`, and in the dashboard is the one in the
     source.
-19. **On-failure handlers are declared on a workflow, not on a task.**
+21. **On-failure handlers are declared on a workflow, not on a task.**
     `Workflow::on_failure` is the only way to declare one; Go additionally lets
     a standalone task carry one (`StandaloneTask.OnFailure`). A standalone task
     that needs one becomes a one-task `Workflow`.
-20. **A condition's event key carries the namespace.** The official Go SDK
+22. **A condition's event key carries the namespace.** The official Go SDK
     sends it exactly as written (`pkg/worker/condition/condition.go:137`); the
     official Python SDK applies the namespace
     (`sdks/python/hatchet_sdk/conditions.py`,
@@ -340,13 +358,13 @@ These are implementation choices, not design goals:
     same treatment a namespaced client could never satisfy its own condition.
     A key that already starts with the namespace is left alone, so another
     namespace's events can still be waited on by their full key.
-21. **`cancel_if` exists, because Python has it and the current Go SDK does
+23. **`cancel_if` exists, because Python has it and the current Go SDK does
     not.** `sdks/go` exposes only `WithWaitFor` and `WithSkipIf`; there is no
     `WithCancelIf` anywhere in the official repository at v0.107.0, and the
     `CancelIf` field survives only on the deprecated `pkg/client/create` task
     struct. The official Python SDK exposes all three gates, and so does this
     SDK.
-22. **A sleep or event `skip_if`/`cancel_if` with no sleep or event `wait_for`
+24. **A sleep or event `skip_if`/`cancel_if` with no sleep or event `wait_for`
     beside it is rejected** as an `Error::InvalidDeclaration`, where both
     official SDKs accept the declaration (Python's only check over the three
     gates is that their readable keys are unique). Verified against real
@@ -355,18 +373,18 @@ These are implementation choices, not design goals:
     finishes — no error, anywhere. Having parents does not help, and neither
     does a `wait_for` made only of parent conditions, which an integration
     test pins on both versions against a control task that does run.
-23. **An or-group id is minted while the registration request is built**, not
+25. **An or-group id is minted while the registration request is built**, not
     when the condition is declared. Go and Python give each condition a fresh
     UUID at construction and overwrite it when it joins an or-group; a
     `Condition` here carries no id at all, so two identical declarations
     compare equal and what a declaration maps to can be tested by value.
-24. **A parent condition's default key includes its expression.** The engine
+26. **A parent condition's default key includes its expression.** The engine
     tells one task's conditions apart by a `readable_data_key`: Go uses the
     bare parent name, so two conditions reading the same parent collide, and
     Python appends the expression *and* the current time, so the same
     declaration never maps twice to the same request. This SDK uses the
     parent's name, plus `:<expression>` when there is one.
-25. **`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` is this SDK's own name.** The
+27. **`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` is this SDK's own name.** The
     official Go SDK has a configuration field `DisableGzipCompression`
     (`pkg/client/client.go:153`, v1 option `WithDisableGzipCompression`) and
     no environment variable at all; Python and TypeScript have neither.
@@ -374,28 +392,28 @@ These are implementation choices, not design goals:
     compressed answers, which is exactly what Go does (it registers the gzip
     codec unconditionally with `grpc.UseCompressor("gzip")` only skipped when
     disabled, `pkg/client/client.go:354-357`).
-26. **`RunOpts::desired_worker_id` is honoured on its own.** The official
+28. **`RunOpts::desired_worker_id` is honoured on its own.** The official
     Python SDK drops a `desired_worker_id` unless `sticky` is also set
     (`sdks/python/hatchet_sdk/clients/admin.py:388-390`); the official Go SDK
     has no explicit id at all, only `WithRunSticky`. Naming a worker here
     sends it, because an option that is silently dropped is worse than one
     that fails.
-27. **`RunOpts::sticky()` from a client is an error, not a no-op** — there is
+29. **`RunOpts::sticky()` from a client is an error, not a no-op** — there is
     no worker to stick to.
-28. **A static rate limit's wire is Go's, not Python's.** The official
+30. **A static rate limit's wire is Go's, not Python's.** The official
     Python SDK always sends `limit_values_expr = "-1"` and
     `duration = MINUTE` for a static limit
     (`sdks/python/hatchet_sdk/types/rate_limit.py`, `to_proto`); this SDK
     leaves both unset for `RateLimit::new`, as Go does
     (`pkg/client/admin.go:882-916`), unless `.limit_expr(..)` or
     `.duration(..)` is called explicitly.
-29. **`DurableContext::wait_for_labeled` exists, because Python has it and
+31. **`DurableContext::wait_for_labeled` exists, because Python has it and
     the current Go SDK does not.** The official Go SDK always sends an empty
     `label` on a durable `wait_for` (`pkg/worker/context.go:1207`); the
     official Python SDK lets the caller set one, and this SDK follows Python.
     Both supported engines accept a filled label; what the dashboard does
     with it was not measured from here.
-30. **A durable wait ends when its run is cancelled.** Neither official SDK
+32. **A durable wait ends when its run is cancelled.** Neither official SDK
     wakes a handler parked on a durable wait when the run is cancelled or
     evicted before the wait was registered — it stands there until the worker
     drops it. This SDK fails the wait instead, so the handler returns; the
@@ -417,7 +435,7 @@ These are implementation choices, not design goals:
   hang: the engine ran the child on a different worker in both directions
   (both engine versions). Naming a worker the child is not registered on is a
   silent no-op from the engine's side, even though this SDK still sends it
-  (see Differences #26).
+  (see Differences #28).
 - **Idempotency keys are only enforced on v0.107.0.** This SDK refuses to
   register a workflow that uses `Idempotency` against an older engine
   (`Error::UnsupportedFeature`, gated at `IDEMPOTENCY_MIN_ENGINE_VERSION`);
@@ -500,7 +518,7 @@ These are implementation choices, not design goals:
   UNIX_EPOCH` — and a filter with `since`/`until` as its only narrowing
   still matches every run of the whole tenant in that window, cancelled or
   replayed ones included; `cancel_matching`/`replay_matching` refuse such a
-  filter rather than send it (see Differences #10). `statuses` must be the
+  filter rather than send it (see Differences #12). `statuses` must be the
   engine's own enumerator names in upper case (`RunStatus::as_str`); anything
   else, including a lowercase name or a numeric code, comes back as a bare
   `Internal` error. A `statuses` filter also matches the engine's *own*
@@ -619,11 +637,39 @@ These are implementation choices, not design goals:
   supported engines (`invocation_count` 1 → 2) — plan a restart-recovery
   budget accordingly; `Unsubscribe` (a graceful shutdown) did not bring it
   forward.
+- **An evicted task run's status stays `Running`; only `is_evicted` says it
+  was handed back.** The proto's own comment on `TaskRunDetail.is_evicted`
+  says so (`api-contracts/v1/workflows.proto:225`, "status will be RUNNING"),
+  and it holds on both supported engines — there is no `Evicted` status to
+  poll for. Re-assignment after what the run was waiting for arrives was
+  measured at 0.7 to 1.5 seconds on both engines; a capacity eviction (no
+  wait is past its TTL, but as many runs are waiting as the worker has
+  durable slots) instead waits out a 10-second floor before a candidate is
+  even eligible, so the slot changes hands roughly 11.5 to 12.3 seconds after
+  the run started waiting, on both engines.
+- **`RunsClient::restore_evicted`'s `requeued` answer is not proof of
+  anything.** Both supported engines were measured returning `true`
+  unconditionally, including for a random id naming no run at all; read
+  `RunsClient::details`'s `is_evicted` to learn what actually happened.
+- **`DURABLE_SPAWN_MIN_ENGINE_VERSION` is the lowest version measured, not
+  the lowest that could work.** v0.85.0 fills in the child run id;
+  v0.81.0 through v0.84.0 were never tried, so an engine in that range is
+  gated out even though it may behave the same as v0.85.0 — narrowing that
+  range is left for whoever next has one of those versions to test against.
+- **On v0.80.0 a failed child arrives at the parent as a success with an
+  empty payload, not as a failure.** `DurableRunHandle::result` cannot tell
+  that shape apart from a child that legitimately returned nothing, so it
+  reports an error rather than guessing — deserialising an empty payload
+  into the caller's `O` fails, which is the same outcome a real empty
+  success would have to trigger anyway. `DURABLE_SPAWN_MIN_ENGINE_VERSION`
+  gates spawn away from v0.80.0 for the id-emptiness reason above; this is a
+  second, independent reason not to rely on failure reporting there even if
+  that gate were lowered.
 - **`server_evict` was never observed against a real engine**, on either
-  version — only the mock server sends it in this SDK's own tests. The SDK
-  handles it (it runs the invocation's cancellation path), but what triggers
-  it on a real engine is unknown; treat `DurableContext`'s eviction handling
-  as implemented against the proto and the mock, not as measured.
+  version, across both P6's and P7's probes. The SDK handles it (it runs the
+  invocation's cancellation path), but what triggers it on a real engine is
+  unknown; treat `DurableContext`'s eviction handling of a server-sent
+  eviction as implemented against the proto and the mock, not as measured.
 - **A memo key is sent as the user's string, unhashed, and is unique per task
   run, not per workflow.** Asking for the same key twice within one attempt
   is answered from an in-process cache rather than a second request — the

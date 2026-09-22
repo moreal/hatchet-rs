@@ -162,9 +162,23 @@ impl DurableInvocation {
 ///   condition of the wait itself
 ///   ([`wait_for`](Self::wait_for) with [`any_of`](crate::any_of)).
 ///
+/// A spawn is a durable operation like any other: reach the same spawns, in
+/// the same order, on every attempt. The engine hands a replayed spawn the
+/// runs it started the first time, so the children are not started twice —
+/// but only if the spawn is in the same place in the log.
+///
 /// A durable request is also **irreversible the moment it is queued**:
 /// dropping the future that was waiting for it does not un-make the engine's
 /// log entry.
+///
+/// A run that is only *waiting* — for a sleep, an event, a child — can be
+/// evicted: handed back to the engine so its worker's durable slot can run
+/// something else ([`TaskBuilder::eviction_policy`](crate::TaskBuilder::eviction_policy)).
+/// Eviction cancels the handler right where it was waiting, and when the
+/// engine assigns the run again it starts from the top like any other
+/// re-assignment. So a policy belongs only on a handler whose replay is
+/// already safe — eviction adds no new way to be non-deterministic, but it
+/// does make replay happen more often.
 ///
 /// # Cancellation
 ///

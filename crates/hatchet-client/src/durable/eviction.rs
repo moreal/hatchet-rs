@@ -254,8 +254,8 @@ impl EvictionBook {
     /// Forgets a run only if it is still the attempt that `invocation_count`
     /// names.
     ///
-    /// The engine assigns an evicted task again within tens of milliseconds,
-    /// so the next attempt can be on the books before the last one has finished
+    /// The engine assigns an evicted task again roughly a second later, so the
+    /// next attempt can be on the books well before the last one has finished
     /// unwinding; this is what keeps the old one's guard from taking the new
     /// one off them.
     fn unregister_matching(&self, task_id: &str, invocation_count: i32) {

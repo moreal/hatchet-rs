@@ -23,12 +23,19 @@
 - ~~**P6(durable)이 같은 구독(`SubscribeToWorkflowEvents`)을 쓰는지 볼 것**~~ — **닫힘 (P6 Task 0):** durable 스트림은 완전히 별개다. `V1Dispatcher.DurableTask`(양방향, 워커당 하나)이고, 진행 상황도 그 스트림 자체의 `wait_for`/`entry_completed`로 온다 — `SubscribeToWorkflowEvents`(`RunsClient::stream`)와는 아무것도 공유하지 않는다.
 
 ## P6 이후
-- **`server_evict`는 실제 엔진에서 한 번도 관찰되지 않았다**(P6 Task 0, 두 버전, 여러 프로브 — 스트림을 죽이는 평범한 경로와 낡은 invocation의 스트림을 열어 둔 채 20초를 더 읽어 본 경우 모두 포함). `DurableStream`은 이 분기를 proto와 목 서버에 맞춰 구현했을 뿐, **무엇이 실제로 그것을 보내게 하는지는 P7이 찾아야 한다**(후보: eviction을 건 워커가 아닌 다른 스트림, 또는 대시보드/취소 경로). P7의 위험 목록에 이미 올랐다.
-- **`trigger_runs`는 v0.80.0에서 스트림 전체를 죽인다** — `Unimplemented`가 아니라 스트림 레벨 `Internal: An internal error occurred`(P6 Task 0 결론 (h)). v0.107.0은 `TriggerRunsAck`를 정상적으로 준다. **P7이 durable 자식 실행(`trigger_runs`)을 더할 때는 반드시 버전 게이트가 있어야 한다** — "엔진이 모른다"가 아니라 "스트림이 죽는다"를 막는 것이므로, 이 SDK의 다른 게이트(엔진이 그냥 거부하거나 무시하는 것)보다 급하다.
-- **재배정(재실행) 지연은 두 버전 모두 대략 30초다**(P6 Task 0 결론 (f), 28.7–30.2 s, 네 번 측정; Task 6이 실제 워커 재시작으로 재확인, 28.7 s/30.7 s) — 이것은 SDK가 아니라 엔진의 스케줄링 지연이다. 새 엔진 버전에서 달라지는지 볼 것.
-- **`branch_id`는 항상 1로만 관찰되었다.** 분기를 만드는 `AdminService.BranchDurableTask`는 P6이 부르지 않았으므로(더 만들 방법이 없다), branch가 2 이상인 ref가 실제로 어떻게 생기는지는 미실측이다. P7이 durable 자식 실행/분기를 다룰 때 다시 볼 것.
+- ~~**`server_evict`는 실제 엔진에서 한 번도 관찰되지 않았다**~~ — **P7에서도 여러 프로브로 보지 못했다, 갱신하고 남긴다:** P7 Task 0의 스파이크와 Task 7의 여섯 개 통합 테스트(TTL eviction·capacity eviction·restore 포함) 전부에서 `server_evict`가 한 번도 오지 않았다. `DurableStream`은 이 분기를 proto와 목 서버에 맞춰 구현했을 뿐이다. 후보는 두 프로브로 좁혔다: 워커 자신의 eviction 요청에 대한 응답은 `eviction_ack`이지 `server_evict`가 아니다(별개 분기로 확인됨), 그리고 대시보드에서의 수동 조작이나 취소 경로는 이 SDK가 시험할 수단이 없다 — 남은 후보는 그쪽뿐이다. 새 진입점이 생기면(운영 콘솔 접근 등) 다시 볼 것.
+- ~~**`trigger_runs`는 v0.80.0에서 스트림 전체를 죽인다**~~ — **닫힘 (P7):** 정정되었다. 스트림은 죽지 않고, v0.80.0은 `trigger_runs_ack`를 `workflow_run_external_id`가 빈 채로 돌려준다(P6의 실측이 틀렸다 — 아마 그 세션에서 다른 원인의 스트림 종료와 겹쳐 관찰됐을 것). 빈 id로는 SDK가 어떤 run을 시작했는지 알 수 없으므로 게이트는 여전히 필요했고, 실측한 값에 `DURABLE_SPAWN_MIN_ENGINE_VERSION = "v0.85.0"`을 두었다(v0.90.0·v0.95.0·v0.107.0도 채워 줌을 확인). **새 항목으로 남긴다:** v0.81.0–v0.84.0은 미실측이라 v0.85.0보다 낮은 실제 임계값이 있을 수 있다 — 그 사이 버전에 접근할 수 있게 되면 좁힐 것.
+- **재배정(재실행) 지연은 두 버전 모두 대략 30초다**(P6 Task 0 결론 (f), 28.7–30.2 s, 네 번 측정; Task 6이 실제 워커 재시작으로 재확인, 28.7 s/30.7 s) — 이것은 SDK가 아니라 엔진의 스케줄링 지연이다. 새 엔진 버전에서 달라지는지 볼 것. (eviction에 의한 재배정은 별개로 훨씬 빠르다 — 0.7–1.5초, 이벤트가 오자마자 배정되기 때문이다. 아래 P7 이후 참조.)
+- **`branch_id`는 항상 1로만 관찰되었다.** 분기를 만드는 `AdminService.BranchDurableTask`는 P6도 P7도 부르지 않았으므로(더 만들 방법이 없다), branch가 2 이상인 ref가 실제로 어떻게 생기는지는 여전히 미실측이다. `durable branching`을 다룰 미래 마일스톤이 다시 볼 것.
 - **`DurableStream`이 Fatal(재연결 불능)에서 대기를 전부 실패시키는 정책은 목 서버로만 검증했다** — 실제 엔진에서 스트림이 영영 재연결되지 않는 상황(예: 인증 실패)을 만들어 재확인한 적은 없다. 새 엔진 버전이나 인증 변경이 있으면 다시 볼 것.
-- **durable 슬롯의 기본값 1000의 의미**: 대기 중인 durable 작업은 일을 하고 있지 않으므로 슬롯을 아낄 이유가 적어 크게 잡았다(Go SDK와 같은 값). **P7의 eviction 테스트는 `durable_slots(1)`로 좁혀서 등록해야** eviction을 유발하기 쉬운 상황(슬롯 경합)을 만들 수 있다 — P7 계획에 적어 둘 것.
+- ~~**durable 슬롯의 기본값 1000과 `durable_slots(1)`**~~ — **닫힘 (P7):** 합격 기준 8이 `durable_slots(1)`로 등록해 eviction을 유발했고 실제 엔진에서도 동작을 재확인했다(`one_durable_slot_holds_two_runs_only_when_a_policy_lets_the_waiting_one_go`, 두 버전).
+
+## P7 이후
+- **Task 0에서 「미실측」으로 남은 칸.** v0.81.0–v0.84.0에서 `trigger_runs`가 언제부터 id를 채우는지(위 `trigger_runs` 항목과 같은 것) — v0.85.0보다 낮은 실제 임계값이 있을 수 있다.
+- **`RestoreEvictedTask`의 관찰.** 공식 저장소의 어느 SDK도(Go·Python·TypeScript, `sdks/`·`pkg/`) 이 RPC를 부르지 않는다 — proto 정의와 Go의 목 서버 코드(`pkg/client/mocks_test.go`)뿐이다. 이 SDK는 `RunsClient::restore_evicted`로 노출했고 v0.107.0에서 실제로 쫓겨난 작업을 약 1.2초 만에 재배정하는 것을 확인했지만(v0.80.0에서도 스파이크로는 동작을 봤으나 표준 통합 테스트는 v0.107.0에만 있다), 이것이 "official 지원 API"인지 엔진의 내부/운영 전용 경로인지는 공식 SDK 소스로는 알 수 없다. 엔진이 이 RPC를 deprecate하거나 동작을 바꾸면 이 SDK만 알아챌 것이다.
+- **정상 종료 시 eviction을 하지 않기로 한 결정.** Go의 `EvictAllWaiting`은 종료 직전에 대기 중인 durable 실행을 전부 쫓아낸다; 이 SDK는 정상 종료가 진행 중인 작업을 기다린다는 기존 원칙과 부딪히므로 하지 않기로 했다(`AGENTS.md`의 의도적 차이 목록·README Differences #9). **재검토 조건:** 종료 직전에 대기 중인 durable 실행을 최대한 빨리 다른 워커로 넘기고 싶은 사용자가 생기면 — 예를 들어 롤링 배포에서 재배정 지연(TTL eviction 없이는 15분 기본 정책이 만료될 때까지 대기하게 된다)을 줄이고 싶은 경우 — 옵트인 플래그(`WorkerBuilder::evict_waiting_on_shutdown` 같은 것)를 검토한다.
+- **`spawn_workflow`의 durable 짝이 없다.** `Context::spawn_workflow`(워크플로 전체를 자식으로 띄우는 것)에 대응하는 `DurableContext::spawn_workflow`는 만들지 않았다 — 자식이 워크플로면(태스크가 아니라) 결과 타입 하나로 역직렬화할 대상이 없다(워크플로의 출력은 태스크별로 나뉜다). 필요해지면 `DurableWorkflowRunHandle`(태스크별 출력을 주는 핸들) 같은 것을 검토한다.
+- **`branch_id`는 여전히 1만 관찰되었다**(위 P6 이후 항목과 같음 — `BranchDurableTask`는 P7도 부르지 않았다).
 
 ## 언제든 (유지보수자 전용 경로, 낮은 우선순위)
 - `xtask`의 `vendor::install`·`codegen::run`은 대상 디렉터리를 먼저 지운다. 중간 실패 시 부분 상태가 남는다(git으로 복구 가능). 고친다면 임시 디렉터리에 만든 뒤 교체.

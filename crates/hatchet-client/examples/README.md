@@ -1,6 +1,6 @@
 # Running the examples against hatchet-lite
 
-These nine examples are runnable `cargo` examples in `hatchet-client`. They
+These ten examples are runnable `cargo` examples in `hatchet-client`. They
 need a real Hatchet engine to talk to; this walkthrough brings up
 `hatchet-lite` v0.107.0 in Docker, points the examples at it, runs each one,
 and cleans up afterwards.
@@ -165,6 +165,17 @@ a `select!` race, so a worker restart mid-wait replays the same request
 rather than a different one — for an `approved` event or an hour-long
 fallback sleep; the example pushes the event once the handler has reached
 the wait, verified against `hatchet-lite` v0.107.0)
+
+```sh
+cargo run -p hatchet-client --example durable_fanout
+```
+Expected final line: `fanout of squares(1, 2, 3) summed to 14`
+(a durable handler spawns three children with one `spawn_many` call, prints
+each child's run id as soon as it is spawned — before any of them has
+finished — then awaits their results one at a time and sums them; a replay
+of the same spawn is handed the same three runs instead of starting three
+more, so restarting the worker mid-fan-out would not double-count anything.
+Verified against `hatchet-lite` v0.107.0)
 
 ## 5. Clean up
 
