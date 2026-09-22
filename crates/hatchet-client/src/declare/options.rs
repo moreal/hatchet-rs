@@ -197,27 +197,169 @@ impl Concurrency {
     }
 }
 
-/// Consumption of a static rate limit that already exists on the engine.
+/// The window a rate limit's allowance refills over.
+///
+/// The engine's own default when nothing is sent was not measured; the
+/// official Go SDK leaves it unset too, and the official Python SDK always
+/// sends `MINUTE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateLimitDuration {
+    /// Per second.
+    Second,
+    /// Per minute.
+    Minute,
+    /// Per hour.
+    Hour,
+    /// Per day.
+    Day,
+    /// Per week.
+    Week,
+    /// Per month.
+    Month,
+    /// Per year.
+    Year,
+}
+
+impl RateLimitDuration {
+    pub(crate) fn to_proto(self) -> i32 {
+        let proto = match self {
+            Self::Second => v1::RateLimitDuration::Second,
+            Self::Minute => v1::RateLimitDuration::Minute,
+            Self::Hour => v1::RateLimitDuration::Hour,
+            Self::Day => v1::RateLimitDuration::Day,
+            Self::Week => v1::RateLimitDuration::Week,
+            Self::Month => v1::RateLimitDuration::Month,
+            Self::Year => v1::RateLimitDuration::Year,
+        };
+        proto as i32
+    }
+}
+
+/// How much of a rate limit one run of a task consumes.
+///
+/// Two kinds, and a task may carry several of either:
+///
+/// * [`new`](RateLimit::new) names a **static** limit — one the tenant
+///   already has, which
+///   [`RateLimitsClient::put`](crate::RateLimitsClient::put) creates or
+///   raises. Without that upsert, registering a task that uses this key
+///   fails with a bare `Internal` error from the engine (observed against
+///   both supported engine versions); the SDK cannot detect this ahead of
+///   time, so create the key first.
+/// * [`dynamic`](RateLimit::dynamic) computes the key from the run's input
+///   with CEL, which is how one limit per tenant or per user is expressed.
+///   A dynamic limit must also say what the allowance *is*, with
+///   [`limit_expr`](RateLimit::limit_expr) — there is no stored limit to
+///   look up for a key nobody registered. A dynamic limit without one is an
+///   [`Error::InvalidDeclaration`](crate::Error::InvalidDeclaration) at
+///   registration, which is the rule the official Python SDK enforces too
+///   (`sdks/python/hatchet_sdk/types/rate_limit.py`, `validate_rate_limit`);
+///   the official Go SDK does not check it at all.
+///
+/// The dynamic wire shape here follows the official Python SDK: the key
+/// expression is sent as both `key` and `key_expr`. The official Go SDK
+/// instead leaves `key` empty for a dynamic limit, but both supported
+/// engine versions reject that with `InvalidArgument` (`Key: required`) —
+/// observed against `hatchet-lite` v0.107.0 and v0.80.0.
+///
+/// ```
+/// use hatchet_client::{RateLimit, RateLimitDuration, TaskBuilder};
+///
+/// let call_api = TaskBuilder::<(), ()>::new("call-api")
+///     // Five calls per customer per minute, whoever the customer is.
+///     .rate_limit(
+///         RateLimit::dynamic("input.customer_id")
+///             .limit_expr("5")
+///             .duration(RateLimitDuration::Minute),
+///     )
+///     .handler(|_ctx, _input| async { Ok(()) });
+/// # let _ = call_api;
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RateLimit {
     key: String,
-    units: u32,
+    key_expr: Option<String>,
+    units: Option<u32>,
+    units_expr: Option<String>,
+    limit_expr: Option<String>,
+    duration: Option<RateLimitDuration>,
 }
 
 impl RateLimit {
-    /// Each run consumes `units` of the rate limit named `key`.
+    /// Each run consumes `units` of the rate limit named `key`, which must
+    /// already exist on the tenant (see
+    /// [`RateLimitsClient::put`](crate::RateLimitsClient::put)).
     pub fn new(key: impl Into<String>, units: u32) -> Self {
         Self {
             key: key.into(),
-            units,
+            key_expr: None,
+            units: Some(units),
+            units_expr: None,
+            limit_expr: None,
+            duration: None,
+        }
+    }
+
+    /// Takes the limit's key from a CEL expression over the run's input,
+    /// such as `"input.customer_id"`. Needs
+    /// [`limit_expr`](RateLimit::limit_expr).
+    pub fn dynamic(key_expr: impl Into<String>) -> Self {
+        let key_expr = key_expr.into();
+        Self {
+            key: key_expr.clone(),
+            key_expr: Some(key_expr),
+            units: None,
+            units_expr: None,
+            limit_expr: None,
+            duration: None,
+        }
+    }
+
+    /// Takes the units consumed from a CEL expression instead of a fixed
+    /// number. Works on both a static and a dynamic rate limit.
+    pub fn units_expr(mut self, expression: impl Into<String>) -> Self {
+        self.units_expr = Some(expression.into());
+        self
+    }
+
+    /// The allowance itself, as a CEL expression — the engine's
+    /// `limit_values_expr`. A constant is written as one: `"5"`. Required on
+    /// a [`dynamic`](RateLimit::dynamic) limit; optional on a static one.
+    pub fn limit_expr(mut self, expression: impl Into<String>) -> Self {
+        self.limit_expr = Some(expression.into());
+        self
+    }
+
+    /// The window the allowance refills over. Works on both a static and a
+    /// dynamic rate limit.
+    pub fn duration(mut self, duration: RateLimitDuration) -> Self {
+        self.duration = Some(duration);
+        self
+    }
+
+    /// Checks that this rate limit can be sent to the engine.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        match &self.key_expr {
+            Some(_) if self.limit_expr.is_none() => Err(
+                "a dynamic rate limit needs its allowance too; add `limit_expr(..)`, since \
+                 there is no stored limit for a key that is computed per run"
+                    .to_string(),
+            ),
+            None if self.key.trim().is_empty() => {
+                Err("a rate limit key must not be empty".to_string())
+            }
+            _ => Ok(()),
         }
     }
 
     pub(crate) fn to_proto(&self) -> v1::CreateTaskRateLimit {
         v1::CreateTaskRateLimit {
             key: self.key.clone(),
-            units: Some(saturating_i32(self.units)),
-            ..Default::default()
+            units: self.units.map(saturating_i32),
+            key_expr: self.key_expr.clone(),
+            units_expr: self.units_expr.clone(),
+            limit_values_expr: self.limit_expr.clone(),
+            duration: self.duration.map(RateLimitDuration::to_proto),
         }
     }
 }
@@ -488,6 +630,75 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn a_dynamic_rate_limit_maps_every_expression_and_the_window() {
+        // The wire shape follows the official Python SDK: `key` carries the
+        // key expression too, since both supported engine versions reject
+        // the Go SDK's empty `key` with `InvalidArgument` (observed against
+        // hatchet-lite v0.107.0 and v0.80.0).
+        let limit = RateLimit::dynamic("input.tenant")
+            .units_expr("input.cost")
+            .limit_expr("5")
+            .duration(RateLimitDuration::Minute);
+        assert_eq!(
+            limit.to_proto(),
+            v1::CreateTaskRateLimit {
+                key: "input.tenant".to_string(),
+                units: None,
+                key_expr: Some("input.tenant".to_string()),
+                units_expr: Some("input.cost".to_string()),
+                limit_values_expr: Some("5".to_string()),
+                duration: Some(v1::RateLimitDuration::Minute as i32),
+            }
+        );
+    }
+
+    #[test]
+    fn a_static_rate_limit_may_also_take_a_units_expression_and_a_window() {
+        let limit = RateLimit::new("github-api", 2)
+            .units_expr("input.cost")
+            .duration(RateLimitDuration::Hour);
+        let proto = limit.to_proto();
+        assert_eq!(proto.key, "github-api");
+        assert_eq!(proto.units, Some(2));
+        assert_eq!(proto.units_expr, Some("input.cost".to_string()));
+        assert_eq!(proto.duration, Some(v1::RateLimitDuration::Hour as i32));
+        assert_eq!(proto.key_expr, None);
+    }
+
+    #[test]
+    fn every_rate_limit_duration_maps_to_its_proto_value() {
+        use RateLimitDuration::*;
+        for (ours, theirs) in [
+            (Second, v1::RateLimitDuration::Second),
+            (Minute, v1::RateLimitDuration::Minute),
+            (Hour, v1::RateLimitDuration::Hour),
+            (Day, v1::RateLimitDuration::Day),
+            (Week, v1::RateLimitDuration::Week),
+            (Month, v1::RateLimitDuration::Month),
+            (Year, v1::RateLimitDuration::Year),
+        ] {
+            assert_eq!(ours.to_proto(), theirs as i32);
+        }
+    }
+
+    #[test]
+    fn a_dynamic_rate_limit_without_a_limit_expression_is_invalid() {
+        let reason = RateLimit::dynamic("input.tenant").validate().unwrap_err();
+        assert!(reason.contains("limit_expr"), "{reason}");
+    }
+
+    #[test]
+    fn a_static_rate_limit_needs_no_limit_expression() {
+        assert!(RateLimit::new("github-api", 1).validate().is_ok());
+    }
+
+    #[test]
+    fn an_empty_static_key_is_invalid() {
+        let reason = RateLimit::new("  ", 1).validate().unwrap_err();
+        assert!(reason.contains("key"), "{reason}");
     }
 
     #[test]

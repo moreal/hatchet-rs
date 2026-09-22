@@ -119,6 +119,7 @@ mod context;
 mod declare;
 mod error;
 mod events;
+mod rate_limits;
 mod retry;
 mod runs;
 mod task_error;
@@ -132,8 +133,8 @@ pub use config::{ClientBuilder, ClientConfig, TlsStrategy};
 pub use context::Context;
 pub use declare::{
     Concurrency, ConcurrencyLimitStrategy, Condition, ConditionSet, DesiredLabel, Idempotency,
-    IdempotencyMethod, LabelValue, OrGroup, Priority, RateLimit, Register, StickyStrategy, Task,
-    TaskBuilder, Workflow, any_of,
+    IdempotencyMethod, LabelValue, OrGroup, Priority, RateLimit, RateLimitDuration, Register,
+    StickyStrategy, Task, TaskBuilder, Workflow, any_of,
 };
 pub use error::{Error, IdempotencyCollision, Result, TaskFailure};
 pub use events::{EventInput, EventsClient, PushOpts, PushedEvent};
@@ -143,6 +144,7 @@ pub use hatchet_proto;
 /// Re-exported so users can name tonic's types (e.g. `tonic::Status`,
 /// `tonic::Code`) that appear in [`Error`].
 pub use hatchet_proto::tonic;
+pub use rate_limits::RateLimitsClient;
 pub use runs::{RunHandle, WorkflowResult, WorkflowRunHandle};
 pub use task_error::TaskError;
 pub use trigger::RunOpts;

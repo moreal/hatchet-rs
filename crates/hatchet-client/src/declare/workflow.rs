@@ -503,6 +503,14 @@ impl WorkflowDef {
                         ))
                     })?;
                 }
+                for limit in &hook.options.rate_limits {
+                    limit.validate().map_err(|reason| {
+                        Error::InvalidDeclaration(format!(
+                            "the {label} task `{}` of workflow `{name}`: {reason}",
+                            hook.name
+                        ))
+                    })?;
+                }
                 if label == "on_failure" && !conditions_are_empty(&hook.options) {
                     return Err(Error::InvalidDeclaration(format!(
                         "the on_failure task `{}` of workflow `{name}` sets wait_for, \
@@ -562,6 +570,14 @@ impl WorkflowDef {
         for task in &self.tasks {
             for concurrency in &task.options.concurrency {
                 concurrency.validate().map_err(|reason| {
+                    Error::InvalidDeclaration(format!(
+                        "task `{}` in workflow `{name}`: {reason}",
+                        task.name
+                    ))
+                })?;
+            }
+            for limit in &task.options.rate_limits {
+                limit.validate().map_err(|reason| {
                     Error::InvalidDeclaration(format!(
                         "task `{}` in workflow `{name}`: {reason}",
                         task.name
@@ -1225,6 +1241,20 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
         assert!(err.to_string().contains("max_runs"), "{err}");
+    }
+
+    #[test]
+    fn a_dynamic_rate_limit_without_a_limit_is_an_invalid_declaration() {
+        let bad_task = TaskBuilder::<serde_json::Value, serde_json::Value>::new("build")
+            .rate_limit(RateLimit::dynamic("input.tenant"))
+            .handler(|_ctx, input| async move { Ok(input) });
+        let err = Workflow::new("pipeline")
+            .task(&bad_task)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("limit_expr"), "{err}");
     }
 
     #[test]

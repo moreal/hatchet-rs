@@ -103,6 +103,21 @@ To be released.
     accepts everything, which is moot since it ignores idempotency
     altogether.
 
+ -  `RateLimitDuration` (`Second`..`Year`) and `RateLimit::dynamic(key_expr)`
+    with `.units_expr(..)`, `.limit_expr(..)` and `.duration(..)`: a rate
+    limit whose key (and optionally units and allowance) is computed per run
+    from a CEL expression over the input, e.g. one limit per customer.
+    `.units_expr`/`.duration` also work on the existing static
+    `RateLimit::new(key, units)`. The wire shape for a dynamic limit follows
+    the official Python SDK, not Go: `key` carries the key expression itself
+    (in addition to `key_expr`), because both supported engine versions
+    (`hatchet-lite` v0.107.0 and v0.80.0) reject the Go SDK's empty `key`
+    with `InvalidArgument`. A dynamic limit without `limit_expr` is
+    `Error::InvalidDeclaration` — there is no stored limit to look up for a
+    key nobody registered, the same rule the official Python SDK enforces
+    (`RateLimit.validate_rate_limit`); the official Go SDK does not check
+    it. An empty static key is also `Error::InvalidDeclaration`.
+
  -  `StickyStrategy` (`Soft`/`Hard`), `Workflow::sticky` and
     `TaskBuilder::sticky` for a standalone task: pins a run's tasks to the
     worker that ran its first task (`CreateWorkflowVersionRequest.sticky`).
@@ -321,6 +336,17 @@ To be released.
     let workflow = Workflow::new("pipeline").task(&fetch);
     let total: u32 = workflow.run(&client, &input, RunOpts::default()).await?.output(&fetch)?;
     ~~~~
+
+ -  `client.rate_limits().put(key, limit, duration)`: creates or raises a
+    tenant's static rate-limit allowance (v0 `WorkflowService/PutRateLimit`),
+    the same call the official Python SDK exposes as
+    `rate_limits().put(..)`/`aio_put(..)`. Keys are **tenant-global and not
+    namespaced** — matching Python, not applying the client's configured
+    namespace. A task that declares a static `RateLimit::new(key, ..)` whose
+    key was never `put` fails registration with a bare `Internal` error and
+    no further detail (observed against both supported engine versions); the
+    SDK cannot detect this ahead of time, so `rate_limits().put(..)` must run
+    before registering a worker that uses the key.
 
 ### hatchet-proto
 

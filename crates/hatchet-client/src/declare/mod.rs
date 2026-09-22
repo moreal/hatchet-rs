@@ -12,9 +12,10 @@ use std::time::Duration;
 pub use condition::{Condition, ConditionSet, OrGroup, any_of};
 pub(crate) use condition::{ConditionAction, Gates};
 pub use idempotency::{Idempotency, IdempotencyMethod};
+pub(crate) use options::saturating_i32;
 pub use options::{
     Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit,
-    StickyStrategy,
+    RateLimitDuration, StickyStrategy,
 };
 pub(crate) use task::{ErasedHandler, TaskDef, TaskOptions, WorkflowOptions};
 pub use task::{Task, TaskBuilder};

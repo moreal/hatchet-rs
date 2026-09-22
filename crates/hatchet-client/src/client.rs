@@ -15,6 +15,7 @@ use tonic::Status;
 use tonic::codec::CompressionEncoding;
 
 use crate::events::EventsClient;
+use crate::rate_limits::RateLimitsClient;
 use crate::runs::listener::{RequestStream, RunListener};
 use crate::transport::{self, GrpcService};
 use crate::worker::WorkerBuilder;
@@ -224,6 +225,11 @@ impl Client {
     /// Pushes events to the engine, one at a time or in bulk.
     pub fn events(&self) -> EventsClient {
         EventsClient::new(self.clone())
+    }
+
+    /// Creates and raises the tenant's rate limits.
+    pub fn rate_limits(&self) -> RateLimitsClient {
+        RateLimitsClient::new(self.clone())
     }
 
     /// Starts configuring a worker named `name`. The name is how the engine's

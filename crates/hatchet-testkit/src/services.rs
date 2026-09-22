@@ -148,7 +148,7 @@ impl WorkflowService for MockWorkflows {
         request: Request<PutRateLimitRequest>,
     ) -> Result<Response<PutRateLimitResponse>, Status> {
         self.state.enter("PutRateLimit", &request)?;
-        unsupported("PutRateLimit")
+        Ok(Response::new(PutRateLimitResponse {}))
     }
 }
 
