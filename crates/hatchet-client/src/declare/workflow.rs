@@ -382,6 +382,7 @@ impl WorkflowDef {
                         handler: task.handler.clone(),
                         durable: task.durable,
                         eviction_policy: task.options.eviction_policy.clone(),
+                        batch: task.batch.as_ref().map(|batch| batch.handler.clone()),
                     },
                 )
             })
@@ -463,6 +464,17 @@ impl WorkflowDef {
             crate::version::ensure_feature(
                 "idempotency",
                 crate::version::IDEMPOTENCY_MIN_ENGINE_VERSION,
+                engine_version,
+            )?;
+        }
+        if self.declared_tasks().any(|task| task.batch.is_some()) {
+            // Checked before the worker exists rather than when a batch
+            // arrives, because on an older engine none ever will: the
+            // registration is taken, the batch config is dropped, and every run
+            // is assigned singly to a handler that expects a whole batch.
+            crate::version::ensure_feature(
+                "batch tasks",
+                crate::version::BATCH_MIN_ENGINE_VERSION,
                 engine_version,
             )?;
         }
@@ -623,6 +635,47 @@ impl WorkflowDef {
                      which never evicts on time at all; give it the time a wait may last, or \
                      leave the policy off",
                     task.name
+                )));
+            }
+        }
+
+        // A batch task says things the rest of a declaration cannot
+        // contradict, and every contradiction is silent if it is let through:
+        // a config the engine reads as nothing buffers nothing, and `retries`
+        // is forced to zero without a word by both official SDKs
+        // (`sdks/go/batch_task_test.go:75-87`,
+        // `sdks/python/hatchet_sdk/runnables/workflow.py:1650`).
+        for task in self.declared_tasks() {
+            let Some(batch) = &task.batch else {
+                continue;
+            };
+            if let Some(reason) = batch.config.invalid_reason() {
+                return Err(Error::InvalidDeclaration(format!(
+                    "task `{}` in workflow `{name}`: {reason}",
+                    task.name
+                )));
+            }
+            if task.options.retries != 0 {
+                return Err(Error::InvalidDeclaration(format!(
+                    "task `{}` in workflow `{name}` is a batch task with retries ({}); a batch \
+                     handler runs once for a whole group of runs, so there is no single run for \
+                     the task's retries to be about. Engines do honour the field, but both \
+                     official SDKs force it to zero and this one refuses the declaration rather \
+                     than quietly changing it — fail a member with a retryable `TaskError` \
+                     instead, and the engine re-batches that member on its own",
+                    task.name, task.options.retries
+                )));
+            }
+        }
+        for (label, hooks) in [
+            ("on_failure", &self.on_failure),
+            ("on_success", &self.on_success),
+        ] {
+            if let Some(hook) = hooks.iter().find(|hook| hook.batch.is_some()) {
+                return Err(Error::InvalidDeclaration(format!(
+                    "the {label} task `{}` of workflow `{name}` is a batch task; a hook runs \
+                     because one particular run ended, so there is nothing to batch it with",
+                    hook.name
                 )));
             }
         }
@@ -829,7 +882,14 @@ fn task_opts(namespace: &str, workflow_wire_name: &str, task: &TaskDef) -> v1::C
             1,
         )]),
         conditions: super::condition::to_proto(namespace, gates(options)),
-        ..Default::default()
+        // The one field a batch task adds. Everything else about it is an
+        // ordinary task's registration, down to the single `default` slot: a
+        // batch is one unit of work for the worker however many runs it
+        // answers for (`sdks/python/hatchet_sdk/runnables/task.py:175-185`).
+        batch: task
+            .batch
+            .as_ref()
+            .map(|batch| batch.config.to_proto(batch.broadcast)),
     }
 }
 

@@ -35,6 +35,34 @@ pub const IDEMPOTENCY_MIN_ENGINE_VERSION: &str = "v0.107.0";
 /// [`IDEMPOTENCY_MIN_ENGINE_VERSION`] does.
 pub const DURABLE_SPAWN_MIN_ENGINE_VERSION: &str = "v0.85.0";
 
+/// The oldest engine that really batches a batch task's runs.
+///
+/// Measured across eleven tags, and the measurement is the whole point: every
+/// version from v0.80.0 up **accepts** a `CreateTaskOpts.batch` at
+/// `PutWorkflow` without a word, so acceptance says nothing. What splits them
+/// is what the engine does next. On v0.80.0, v0.88.0, v0.88.1, v0.90.0,
+/// v0.95.0, v0.96.0 and v0.97.0 the field is silently ignored: five concurrent
+/// runs were assigned as five ordinary `START_STEP_RUN` actions and no
+/// `START_BATCH` ever arrived. On v0.98.0, v0.101.0, v0.105.0 and v0.107.0 the
+/// same five runs were buffered and assigned as **one** `START_BATCH`. The
+/// boundary is monotone, so this gates at v0.98.0 — the lowest version
+/// measured batching.
+///
+/// The official Python SDK writes down a different value
+/// (`sdks/python/hatchet_sdk/engine_version.py:10`, `BATCHING = "v0.88.1"`),
+/// but **no code in that SDK reads it** — a full grep finds no use — and the
+/// measurement above contradicts it: v0.88.1 takes the registration and then
+/// assigns plain step runs. The Go SDK has no batching constant at all.
+///
+/// A worker registering a batch task on an older engine is refused by
+/// [`WorkerBuilder::build`](crate::WorkerBuilder::build) with
+/// [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature). Refusing is
+/// the point: an engine below this does not fail, it *succeeds differently* —
+/// every run of the task is assigned singly to a worker whose only handler for
+/// that action expects a whole batch, so the runs fail one by one with a
+/// worker that looks perfectly healthy.
+pub const BATCH_MIN_ENGINE_VERSION: &str = "v0.98.0";
+
 /// The oldest engine that takes a worker-initiated eviction.
 ///
 /// The same version the official Go and Python SDKs gate durable eviction on
@@ -154,6 +182,26 @@ mod tests {
     #[test]
     fn a_new_enough_engine_passes_the_gate() {
         ensure_feature("idempotency", IDEMPOTENCY_MIN_ENGINE_VERSION, "v0.107.0").unwrap();
+    }
+
+    #[test]
+    fn the_batch_gate_names_the_feature_and_both_versions() {
+        // v0.97.0 is the highest version measured *not* batching, so it is the
+        // one the gate has to keep out.
+        let err = ensure_feature("batch tasks", BATCH_MIN_ENGINE_VERSION, "v0.97.0").unwrap_err();
+        assert!(matches!(err, Error::UnsupportedFeature { .. }), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains("batch"), "{message}");
+        assert!(message.contains("v0.97.0"), "{message}");
+        assert!(message.contains(BATCH_MIN_ENGINE_VERSION), "{message}");
+
+        // The Python SDK's documented value is below the measured boundary, so
+        // it must not pass: an engine there accepts the registration and then
+        // assigns ordinary step runs.
+        assert!(ensure_feature("batch tasks", BATCH_MIN_ENGINE_VERSION, "v0.88.1").is_err());
+
+        ensure_feature("batch tasks", BATCH_MIN_ENGINE_VERSION, "v0.98.0").unwrap();
+        ensure_feature("batch tasks", BATCH_MIN_ENGINE_VERSION, "v0.107.0").unwrap();
     }
 
     #[test]

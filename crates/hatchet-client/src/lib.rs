@@ -146,6 +146,7 @@
 
 #![warn(missing_docs)]
 
+mod batch;
 mod client;
 mod collision;
 mod config;
@@ -163,13 +164,14 @@ mod trigger;
 mod version;
 mod worker;
 
+pub use batch::{BatchInput, BatchItem, BatchMemberId, BatchOutput};
 pub use client::Client;
 pub use config::{ClientBuilder, ClientConfig, TlsStrategy};
 pub use context::Context;
 pub use declare::{
-    Concurrency, ConcurrencyLimitStrategy, Condition, ConditionSet, DesiredLabel, Idempotency,
-    IdempotencyMethod, LabelValue, OrGroup, Priority, RateLimit, RateLimitDuration, Register,
-    StickyStrategy, Task, TaskBuilder, Workflow, any_of,
+    BatchConfig, Concurrency, ConcurrencyLimitStrategy, Condition, ConditionSet, DesiredLabel,
+    Idempotency, IdempotencyMethod, LabelValue, OrGroup, Priority, RateLimit, RateLimitDuration,
+    Register, StickyStrategy, Task, TaskBuilder, Workflow, any_of,
 };
 pub use durable::{DurableContext, DurableEvent, DurableRunHandle, EvictionPolicy};
 pub use error::{Error, IdempotencyCollision, Result, TaskFailure};
@@ -188,6 +190,7 @@ pub use runs::{
 pub use task_error::TaskError;
 pub use trigger::RunOpts;
 pub use version::{
-    DURABLE_SPAWN_MIN_ENGINE_VERSION, IDEMPOTENCY_MIN_ENGINE_VERSION, MIN_ENGINE_VERSION,
+    BATCH_MIN_ENGINE_VERSION, DURABLE_SPAWN_MIN_ENGINE_VERSION, IDEMPOTENCY_MIN_ENGINE_VERSION,
+    MIN_ENGINE_VERSION,
 };
 pub use worker::{ShutdownHandle, Worker, WorkerBuilder};

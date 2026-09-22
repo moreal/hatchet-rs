@@ -1,5 +1,7 @@
 //! Options that refine how Hatchet schedules a task.
 
+use std::time::Duration;
+
 use hatchet_proto::root::WorkerLabels;
 use hatchet_proto::v1;
 
@@ -523,6 +525,155 @@ impl Priority {
     }
 }
 
+/// How the engine buffers concurrent runs of one task into a batch.
+///
+/// The runs of a batch task are **held by the engine** until the batch fills up
+/// ([`max_size`](Self::max_size)) or its interval runs out
+/// ([`max_interval`](Self::max_interval)), and the whole group is then given to
+/// one worker as a single action. The handler is called once and answers with
+/// one output per buffered run.
+///
+/// **A batch is flushed on time as well as on size, always.** Measured against
+/// real engines, a batch with no `max_interval` set was still handed over about
+/// a second after the first run arrived — there is a default interval, so a
+/// half-full batch never waits indefinitely for the rest.
+///
+/// Needs an engine of at least
+/// [`BATCH_MIN_ENGINE_VERSION`](crate::BATCH_MIN_ENGINE_VERSION); a worker
+/// registering a batch task on an older one is refused by
+/// [`WorkerBuilder::build`](crate::WorkerBuilder::build).
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use hatchet_client::{BatchConfig, TaskBuilder};
+///
+/// let embed = TaskBuilder::<String, usize>::new("embed").batch_handler(
+///     BatchConfig::max_size(32)
+///         .max_interval(Duration::from_millis(200))
+///         .group_key("input.tenant"),
+///     |_ctx, batch| async move {
+///         Ok(batch.iter().map(|(id, text)| (id.clone(), text.len())).collect())
+///     },
+/// );
+/// # let _ = embed;
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use = "a batch config configures nothing until a task is declared with it"]
+pub struct BatchConfig {
+    max_size: u32,
+    max_interval: Option<Duration>,
+    group_key: Option<String>,
+    group_max_runs: Option<u32>,
+}
+
+impl BatchConfig {
+    /// Buffer at most `max_size` runs before handing the batch to a worker.
+    /// Required, and at least 1.
+    pub fn max_size(max_size: u32) -> Self {
+        Self {
+            max_size,
+            max_interval: None,
+            group_key: None,
+            group_max_runs: None,
+        }
+    }
+
+    /// Hand a partly filled batch over after this long rather than waiting for
+    /// [`max_size`](Self::max_size) runs to arrive.
+    ///
+    /// The engine takes whole milliseconds, so anything that rounds down to
+    /// zero is an
+    /// [`Error::InvalidDeclaration`](crate::Error::InvalidDeclaration) rather
+    /// than a silent zero, which the engine reads as "no interval given".
+    pub fn max_interval(mut self, interval: Duration) -> Self {
+        self.max_interval = Some(interval);
+        self
+    }
+
+    /// Split the buffered runs into independent batches by the value of a CEL
+    /// expression over each run's input, such as `"input.tenant"`, so one
+    /// tenant's runs are never mixed into another's
+    /// (`pkg/client/types/batch.go:18-20`).
+    ///
+    /// Measured: four runs of two tenants under `"input.tenant"` arrived as two
+    /// batches, each holding only its own tenant's inputs, and each batch's
+    /// [`BatchInput::batch_key`](crate::BatchInput::batch_key) held the
+    /// **evaluated value** (`"acme"`, `"globex"`) rather than the expression.
+    /// Without a group key every run goes into one partition, which engines
+    /// name `"default"`.
+    pub fn group_key(mut self, expression: impl Into<String>) -> Self {
+        self.group_key = Some(expression.into());
+        self
+    }
+
+    /// How many batches of one group may run at once.
+    pub fn group_max_runs(mut self, max_runs: u32) -> Self {
+        self.group_max_runs = Some(max_runs);
+        self
+    }
+
+    /// Why this configuration cannot be registered, if it cannot.
+    pub(crate) fn invalid_reason(&self) -> Option<String> {
+        if self.max_size == 0 {
+            return Some(
+                "a batch config needs a max size of at least 1; a size of zero buffers nothing"
+                    .to_string(),
+            );
+        }
+        if let Some(interval) = self.max_interval {
+            if interval.is_zero() {
+                return Some(
+                    "a batch max interval of zero is not an interval; leave it unset to let the \
+                     engine use its own default"
+                        .to_string(),
+                );
+            }
+            if interval.as_millis() == 0 {
+                return Some(format!(
+                    "a batch max interval of {interval:?} rounds down to zero milliseconds, which \
+                     the engine reads as no interval at all; use at least 1ms"
+                ));
+            }
+            if i32::try_from(interval.as_millis()).is_err() {
+                return Some(format!(
+                    "a batch max interval of {interval:?} is longer than the engine's limit of \
+                     about 24 days"
+                ));
+            }
+        }
+        if self.group_max_runs == Some(0) {
+            return Some(
+                "a batch group max runs of zero would let no batch of a group run at all"
+                    .to_string(),
+            );
+        }
+        if self
+            .group_key
+            .as_ref()
+            .is_some_and(|key| key.trim().is_empty())
+        {
+            return Some("a batch group key is a CEL expression and cannot be blank".to_string());
+        }
+        None
+    }
+
+    /// The registration field. `broadcast_output` comes from the handler that
+    /// was attached, never from the caller: the flag and the handler's return
+    /// type are one decision.
+    pub(crate) fn to_proto(&self, broadcast_output: bool) -> v1::TaskBatchConfig {
+        v1::TaskBatchConfig {
+            batch_max_size: saturating_i32(self.max_size),
+            batch_max_interval_ms: self
+                .max_interval
+                .map(|interval| i32::try_from(interval.as_millis()).unwrap_or(i32::MAX)),
+            batch_group_key: self.group_key.clone(),
+            batch_group_max_runs: self.group_max_runs.map(saturating_i32),
+            broadcast_output: Some(broadcast_output),
+        }
+    }
+}
+
 pub(crate) fn saturating_i32(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
 }
@@ -531,6 +682,68 @@ pub(crate) fn saturating_i32(value: u32) -> i32 {
 mod tests {
     use super::*;
     use hatchet_proto::v1;
+
+    #[test]
+    fn a_batch_config_maps_to_the_registration_field() {
+        let proto = BatchConfig::max_size(10)
+            .max_interval(Duration::from_secs(2))
+            .group_key("input.tenant")
+            .group_max_runs(3)
+            .to_proto(false);
+        assert_eq!(
+            proto,
+            v1::TaskBatchConfig {
+                batch_max_size: 10,
+                batch_max_interval_ms: Some(2_000),
+                batch_group_key: Some("input.tenant".to_string()),
+                batch_group_max_runs: Some(3),
+                broadcast_output: Some(false),
+            }
+        );
+    }
+
+    #[test]
+    fn a_batch_config_sends_only_what_it_was_given() {
+        let proto = BatchConfig::max_size(4).to_proto(true);
+        assert_eq!(proto.batch_max_size, 4);
+        assert_eq!(proto.batch_max_interval_ms, None);
+        assert_eq!(proto.batch_group_key, None);
+        assert_eq!(proto.batch_group_max_runs, None);
+        // Explicitly true rather than absent: the handler that was attached
+        // decides it, so the wire says which decision was made.
+        assert_eq!(proto.broadcast_output, Some(true));
+    }
+
+    #[test]
+    fn a_batch_config_rejects_what_the_engine_would_read_as_nothing() {
+        for config in [
+            BatchConfig::max_size(0),
+            BatchConfig::max_size(1).max_interval(Duration::ZERO),
+            BatchConfig::max_size(1).max_interval(Duration::from_micros(999)),
+            BatchConfig::max_size(1).max_interval(Duration::from_secs(60 * 60 * 24 * 25)),
+            BatchConfig::max_size(1).group_max_runs(0),
+            BatchConfig::max_size(1).group_key(" "),
+        ] {
+            assert!(config.invalid_reason().is_some(), "{config:?}");
+        }
+        assert!(
+            BatchConfig::max_size(1)
+                .max_interval(Duration::from_millis(1))
+                .group_key("input.tenant")
+                .group_max_runs(1)
+                .invalid_reason()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_batch_config_saturates_rather_than_wrapping() {
+        let proto = BatchConfig::max_size(u32::MAX)
+            .group_max_runs(u32::MAX)
+            .to_proto(false);
+        assert_eq!(proto.batch_max_size, i32::MAX);
+        assert_eq!(proto.batch_group_max_runs, Some(i32::MAX));
+    }
 
     #[test]
     fn concurrency_maps_expression_max_runs_and_strategy() {

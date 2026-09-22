@@ -12,9 +12,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use hatchet_proto::root::AssignedAction;
+
 use super::{
-    Concurrency, ConditionSet, DesiredLabel, Idempotency, Priority, RateLimit, StickyStrategy,
+    BatchConfig, Concurrency, ConditionSet, DesiredLabel, Idempotency, Priority, RateLimit,
+    StickyStrategy,
 };
+use crate::batch::{BatchInput, BatchMemberId, BatchOutput, BatchReport, reconcile};
 use crate::{Context, DurableContext, EvictionPolicy, TaskError};
 
 /// A handler with its input and output types erased at the JSON boundary,
@@ -27,6 +31,32 @@ pub(crate) type ErasedHandler = Arc<
         + Send
         + Sync,
 >;
+
+/// A batch handler with its types erased at the JSON boundary: it takes the
+/// `START_BATCH` action whole and answers with one outcome per member of it.
+///
+/// Taking the assignment rather than a parsed shape is what keeps the parsing
+/// next to the types it parses into: only this closure knows `I`.
+// Same reason as [`ErasedHandler`]: the trait object is the erasure.
+#[allow(clippy::type_complexity)]
+pub(crate) type ErasedBatchHandler = Arc<
+    dyn Fn(
+            Context,
+            AssignedAction,
+        ) -> Pin<Box<dyn Future<Output = Result<BatchReport, TaskError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What a batch task adds to a declaration.
+#[derive(Clone)]
+pub(crate) struct BatchDef {
+    pub(crate) config: BatchConfig,
+    /// Whether the handler answers with one value for the whole batch, which
+    /// is decided by which builder method attached it.
+    pub(crate) broadcast: bool,
+    pub(crate) handler: ErasedBatchHandler,
+}
 
 /// Per-task scheduling options.
 #[derive(Clone, Default)]
@@ -90,6 +120,10 @@ pub(crate) struct TaskDef {
     /// durable invocation, and it asks for a `durable` slot rather than a
     /// `default` one.
     pub(crate) durable: bool,
+    /// Set by [`TaskBuilder::batch_handler`] or
+    /// [`TaskBuilder::batch_broadcast_handler`]: the engine buffers this task's
+    /// runs and assigns the whole group as one `START_BATCH`.
+    pub(crate) batch: Option<BatchDef>,
 }
 
 /// One action a worker serves: its handler, and whether the engine will send
@@ -101,6 +135,9 @@ pub(crate) struct RegisteredAction {
     /// The policy the task declared, if any: the worker's eviction book reads
     /// it when this action is assigned.
     pub(crate) eviction_policy: Option<EvictionPolicy>,
+    /// The batch handler, when this action is a batch task: what a
+    /// `START_BATCH` assignment for it is run with.
+    pub(crate) batch: Option<ErasedBatchHandler>,
 }
 
 /// Configures a task before its handler is attached.
@@ -511,6 +548,7 @@ impl<I, O> TaskBuilder<I, O> {
                 parents: Vec::new(),
                 handler: erased,
                 durable: false,
+                batch: None,
             },
             standalone: self.standalone,
             _types: PhantomData,
@@ -597,6 +635,193 @@ impl<I, O> TaskBuilder<I, O> {
                 parents: Vec::new(),
                 handler: erased,
                 durable: true,
+                batch: None,
+            },
+            standalone: self.standalone,
+            _types: PhantomData,
+        }
+    }
+
+    /// Attaches a **batch** handler and finishes the declaration.
+    ///
+    /// The engine buffers concurrent runs of this task and hands the whole
+    /// group to one worker at once: the handler is called **once** with every
+    /// buffered input, keyed by [`BatchMemberId`], and answers with one output
+    /// per input. Each member's output is reported separately, so the runs
+    /// behind them complete — or fail — independently.
+    ///
+    /// Three rules keep a member from waiting on an answer that never comes:
+    ///
+    /// - A member whose input does not deserialize into `I` fails on its own,
+    ///   without being shown to the handler and without touching the rest.
+    /// - A member the handler leaves out of the [`BatchOutput`] is reported
+    ///   **failed** rather than left alone. Measured against a real engine, an
+    ///   unreported member stays `Running` until the task times out and is
+    ///   never assigned again.
+    /// - A handler that returns `Err` fails **every** member of the batch with
+    ///   that error, since there is no way to tell which member it was about.
+    ///
+    /// Both official SDKs instead fail the whole batch when a member is
+    /// missing, throwing away the outputs the handler did produce; this SDK
+    /// keeps them.
+    ///
+    /// # Rules a batch task is held to
+    ///
+    /// - It needs an engine of at least
+    ///   [`BATCH_MIN_ENGINE_VERSION`](crate::BATCH_MIN_ENGINE_VERSION);
+    ///   [`WorkerBuilder::build`](crate::WorkerBuilder::build) refuses an older
+    ///   one, which would take the registration and then never batch anything.
+    /// - It cannot set [`retries`](Self::retries): the declaration is refused
+    ///   with [`Error::InvalidDeclaration`](crate::Error::InvalidDeclaration)
+    ///   rather than quietly forced to zero, as the official SDKs do. Failing a
+    ///   member with a retryable [`TaskError`] still has the engine re-batch
+    ///   that member on its own.
+    /// - It cannot be an [`on_failure`](crate::Workflow::on_failure) or
+    ///   [`on_success`](crate::Workflow::on_success) hook: a hook runs because
+    ///   one particular run ended, so there is nothing to batch it with.
+    /// - It cannot be durable — a durable handler is a different method, so
+    ///   that one is a compile error rather than a rule.
+    ///
+    /// ```
+    /// use hatchet_client::{BatchConfig, BatchOutput, TaskBuilder, TaskError};
+    ///
+    /// let lengths = TaskBuilder::<String, usize>::new("lengths").batch_handler(
+    ///     BatchConfig::max_size(16),
+    ///     |_ctx, batch| async move {
+    ///         let mut output = BatchOutput::new();
+    ///         for (id, text) in batch.iter() {
+    ///             if text.is_empty() {
+    ///                 output = output.fail(id.clone(), TaskError::non_retryable("empty"));
+    ///             } else {
+    ///                 output = output.ok(id.clone(), text.len());
+    ///             }
+    ///         }
+    ///         Ok(output)
+    ///     },
+    /// );
+    /// # let _ = lengths;
+    /// ```
+    pub fn batch_handler<F, Fut>(self, config: BatchConfig, handler: F) -> Task<I, O>
+    where
+        F: Fn(Context, BatchInput<I>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<BatchOutput<O>, TaskError>> + Send + 'static,
+        I: DeserializeOwned + Send + 'static,
+        O: Serialize + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        let name = self.name.clone();
+        let erased: ErasedBatchHandler = Arc::new(move |context, action| {
+            let handler = Arc::clone(&handler);
+            let name = name.clone();
+            Box::pin(async move {
+                let (input, mut report) = BatchInput::<I>::decode(&action)?;
+                let members: Vec<BatchMemberId> = input.ids().cloned().collect();
+                // Called even when every input was rejected, so "the handler
+                // runs exactly once per batch" holds without exceptions.
+                let output = handler(context, input).await?;
+                reconcile(&name, &members, output.into_items(), &mut report);
+                Ok(report)
+            })
+        });
+        self.into_batch_task(config, false, erased)
+    }
+
+    /// Attaches a batch handler that answers with **one value for the whole
+    /// batch**, which every buffered run then receives as its own output.
+    ///
+    /// For work that is the same for every caller — a cache warm-up, a shared
+    /// lookup — where per-member outputs would be one value repeated. The
+    /// registration says so (`broadcast_output`), so the engine and the handler
+    /// can never disagree about the shape of the answer: which of the two
+    /// builder methods was called decides both.
+    ///
+    /// A member whose input does not deserialize into `I` still fails on its
+    /// own and does **not** receive the broadcast value. Everything else in
+    /// [`batch_handler`](Self::batch_handler) — the engine floor, no retries,
+    /// no hooks — applies here too.
+    ///
+    /// ```
+    /// use hatchet_client::{BatchConfig, TaskBuilder};
+    ///
+    /// let refresh = TaskBuilder::<String, String>::new("refresh").batch_broadcast_handler(
+    ///     BatchConfig::max_size(64),
+    ///     |_ctx, batch| async move { Ok(format!("refreshed for {} callers", batch.len())) },
+    /// );
+    /// # let _ = refresh;
+    /// ```
+    pub fn batch_broadcast_handler<F, Fut>(self, config: BatchConfig, handler: F) -> Task<I, O>
+    where
+        F: Fn(Context, BatchInput<I>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, TaskError>> + Send + 'static,
+        I: DeserializeOwned + Send + 'static,
+        O: Serialize + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        let name = self.name.clone();
+        let erased: ErasedBatchHandler = Arc::new(move |context, action| {
+            let handler = Arc::clone(&handler);
+            let name = name.clone();
+            Box::pin(async move {
+                let (input, mut report) = BatchInput::<I>::decode(&action)?;
+                let members: Vec<BatchMemberId> = input.ids().cloned().collect();
+                let output = handler(context, input).await?;
+                let value = serde_json::to_value(output).map_err(|e| {
+                    TaskError::non_retryable(format!(
+                        "the output could not be serialized to JSON: {e}"
+                    ))
+                })?;
+                // Serialized once and copied, rather than left to `reconcile`
+                // to serialize per member: the value is the same for all of
+                // them, so a failure to serialize it is a failure of the whole
+                // batch and is raised above instead.
+                let answered = members
+                    .iter()
+                    .map(|id| (id.clone(), Ok(value.clone())))
+                    .collect();
+                reconcile(&name, &members, answered, &mut report);
+                Ok(report)
+            })
+        });
+        self.into_batch_task(config, true, erased)
+    }
+
+    /// The half both batch handlers share: a [`Task`] whose ordinary handler
+    /// can only ever be reached by mistake.
+    fn into_batch_task(
+        self,
+        config: BatchConfig,
+        broadcast: bool,
+        handler: ErasedBatchHandler,
+    ) -> Task<I, O> {
+        let name = self.name;
+        // A batch task is assigned as `START_BATCH`, never as `START_STEP_RUN`
+        // — the engine even re-batches a failed member into a batch of one
+        // rather than assigning it singly. If an ordinary run arrives anyway,
+        // the engine took the registration and ignored the batch config, and
+        // saying so by name is far better than running a handler written for a
+        // whole batch against one input.
+        let stub_name = name.clone();
+        let stub: ErasedHandler = Arc::new(move |_context, _input| {
+            let name = stub_name.clone();
+            Box::pin(async move {
+                Err(TaskError::non_retryable(format!(
+                    "`{name}` is a batch task, but this run was assigned as an ordinary task run; \
+                     the engine this worker is connected to does not batch it"
+                )))
+            })
+        });
+        Task {
+            def: TaskDef {
+                name,
+                options: self.options,
+                parents: Vec::new(),
+                handler: stub,
+                durable: false,
+                batch: Some(BatchDef {
+                    config,
+                    broadcast,
+                    handler,
+                }),
             },
             standalone: self.standalone,
             _types: PhantomData,
@@ -833,6 +1058,188 @@ mod tests {
         assert!(debug.contains("report"), "{debug}");
         assert!(debug.contains("fetch"), "{debug}");
         assert!(debug.contains(".."), "{debug}");
+    }
+
+    /// A `START_BATCH` for two members, shaped as a real engine sends one.
+    fn batch_action(items: &[(&str, Value)]) -> AssignedAction {
+        let payload: serde_json::Map<String, Value> = items
+            .iter()
+            .map(|(id, input)| {
+                (
+                    (*id).to_string(),
+                    json!({"workflow_run_id": format!("{id}-run"), "payload": {"input": input}}),
+                )
+            })
+            .collect();
+        AssignedAction {
+            action_payload: Value::Object(payload).to_string(),
+            batch_id: Some("b-1".to_string()),
+            ..AssignedAction::default()
+        }
+    }
+
+    async fn run_batch(task: &Task<u32, u32>, action: &AssignedAction) -> BTreeMap<String, Value> {
+        let handler = task
+            .def
+            .batch
+            .as_ref()
+            .expect("a batch task")
+            .handler
+            .clone();
+        let report = handler(Context::placeholder(), action.clone())
+            .await
+            .expect("the batch handler answered");
+        report
+            .into_iter()
+            .map(|(id, result)| {
+                (
+                    id,
+                    match result {
+                        Ok(value) => value,
+                        Err(error) => json!({"failed": error.message()}),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_batch_task_carries_its_config_and_says_it_is_not_a_broadcast() {
+        let task = TaskBuilder::<u32, u32>::new("double").batch_handler(
+            BatchConfig::max_size(4).group_key("input.tenant"),
+            |_ctx, _batch| async move { Ok(BatchOutput::new()) },
+        );
+        let batch = task.def.batch.as_ref().expect("a batch task");
+        assert!(!batch.broadcast);
+        assert_eq!(
+            batch.config,
+            BatchConfig::max_size(4).group_key("input.tenant")
+        );
+        assert!(!task.def.durable, "a batch task asks for a default slot");
+    }
+
+    #[tokio::test]
+    async fn a_batch_handler_is_called_once_and_answers_for_every_member() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let task = TaskBuilder::<u32, u32>::new("double").batch_handler(
+            BatchConfig::max_size(4),
+            move |_ctx, batch: BatchInput<u32>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(batch.iter().map(|(id, n)| (id.clone(), n * 2)).collect())
+                }
+            },
+        );
+
+        let report = run_batch(&task, &batch_action(&[("a", json!(1)), ("b", json!(2))])).await;
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            report,
+            BTreeMap::from([("a".to_string(), json!(2)), ("b".to_string(), json!(4))]),
+        );
+    }
+
+    /// The difference from both official SDKs: the members that were answered
+    /// keep their outputs, and only the omitted one fails.
+    #[tokio::test]
+    async fn a_member_the_handler_leaves_out_fails_alone() {
+        let task = TaskBuilder::<u32, u32>::new("double").batch_handler(
+            BatchConfig::max_size(4),
+            |_ctx, batch: BatchInput<u32>| async move {
+                Ok(BatchOutput::new().ok(batch.ids().next().unwrap().clone(), 10))
+            },
+        );
+
+        let report = run_batch(&task, &batch_action(&[("a", json!(1)), ("b", json!(2))])).await;
+
+        assert_eq!(report["a"], json!(10));
+        assert!(
+            report["b"]["failed"]
+                .as_str()
+                .unwrap()
+                .contains("no output"),
+            "{report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_whose_input_is_of_the_wrong_type_never_reaches_the_handler() {
+        let task = TaskBuilder::<u32, u32>::new("double").batch_handler(
+            BatchConfig::max_size(4),
+            |_ctx, batch: BatchInput<u32>| async move {
+                assert_eq!(batch.len(), 1, "only the decodable member is shown");
+                Ok(batch.iter().map(|(id, n)| (id.clone(), n * 2)).collect())
+            },
+        );
+
+        let report = run_batch(
+            &task,
+            &batch_action(&[("a", json!(1)), ("b", json!("not a number"))]),
+        )
+        .await;
+
+        assert_eq!(report["a"], json!(2));
+        assert!(
+            report["b"]["failed"]
+                .as_str()
+                .unwrap()
+                .contains("input type"),
+            "{report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_handler_gives_every_member_the_same_value() {
+        let task = TaskBuilder::<u32, u32>::new("warm").batch_broadcast_handler(
+            BatchConfig::max_size(4),
+            |_ctx, batch: BatchInput<u32>| async move { Ok(u32::try_from(batch.len()).unwrap()) },
+        );
+
+        assert!(task.def.batch.as_ref().unwrap().broadcast);
+        let report = run_batch(&task, &batch_action(&[("a", json!(1)), ("b", json!(2))])).await;
+        assert_eq!(
+            report,
+            BTreeMap::from([("a".to_string(), json!(2)), ("b".to_string(), json!(2))]),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_handler_that_fails_says_nothing_about_any_member() {
+        let task = TaskBuilder::<u32, u32>::new("double").batch_handler(
+            BatchConfig::max_size(4),
+            |_ctx, _batch: BatchInput<u32>| async move { Err(TaskError::new("the api is down")) },
+        );
+
+        let handler = task.def.batch.as_ref().unwrap().handler.clone();
+        let error = handler(Context::placeholder(), batch_action(&[("a", json!(1))]))
+            .await
+            .unwrap_err();
+
+        // Whose failure it is cannot be told from here: the runner fails every
+        // member with it.
+        assert_eq!(error, TaskError::new("the api is down"));
+    }
+
+    /// The stub: an engine that took the registration and ignored the batch
+    /// config assigns ordinary runs, and they must fail loudly rather than
+    /// running a whole-batch handler against one input.
+    #[tokio::test]
+    async fn a_batch_task_assigned_as_an_ordinary_run_fails_by_name() {
+        let task = TaskBuilder::<u32, u32>::new("double").batch_handler(
+            BatchConfig::max_size(4),
+            |_ctx, _batch: BatchInput<u32>| async move { Ok(BatchOutput::new()) },
+        );
+
+        let error = (task.def.handler)(Context::placeholder(), json!(1))
+            .await
+            .unwrap_err();
+
+        assert!(!error.is_retryable(), "{error}");
+        assert!(error.message().contains("double"), "{error}");
+        assert!(error.message().contains("batch task"), "{error}");
     }
 
     #[test]

@@ -323,6 +323,13 @@ impl WorkerBuilder {
             worker_name = %self.name,
             slots = self.slots,
             actions = handlers.len(),
+            // Worth its own field: a batch action's runs are buffered by the
+            // engine, so "nothing has been assigned yet" is expected of them in
+            // a way it is not of the rest.
+            batch_actions = handlers
+                .values()
+                .filter(|action| action.batch.is_some())
+                .count(),
             "registered a worker with the engine",
         );
 

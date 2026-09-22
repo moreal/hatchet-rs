@@ -124,8 +124,13 @@ impl Dispatcher for MockDispatcher {
         &self,
         request: Request<BatchActionEvent>,
     ) -> Result<Response<ActionEventResponse>, Status> {
+        // Recorded by `enter`, so a test reads the events back with
+        // [`MockEngine::batch_events`].
         self.state.enter("SendBatchActionEvent", &request)?;
-        unsupported("SendBatchActionEvent")
+        Ok(Response::new(ActionEventResponse {
+            tenant_id: MockEngine::TENANT_ID.to_string(),
+            worker_id: request.into_inner().worker_id,
+        }))
     }
 
     async fn send_group_key_action_event(

@@ -14,8 +14,8 @@ pub(crate) use condition::{ConditionAction, Gates};
 pub use idempotency::{Idempotency, IdempotencyMethod};
 pub(crate) use options::saturating_i32;
 pub use options::{
-    Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit,
-    RateLimitDuration, StickyStrategy,
+    BatchConfig, Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority,
+    RateLimit, RateLimitDuration, StickyStrategy,
 };
 pub(crate) use task::{RegisteredAction, TaskDef, TaskOptions, WorkflowOptions};
 pub use task::{Task, TaskBuilder};

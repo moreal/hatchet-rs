@@ -76,6 +76,7 @@ use std::any::Any;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -176,6 +177,73 @@ pub struct ClockPin(tokio::task::JoinHandle<()>);
 impl Drop for ClockPin {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// The `START_BATCH` action an engine sends for `action_id`, carrying one
+/// buffered item per `(task run id, workflow run id, input)` triple.
+///
+/// Returned rather than pushed so a test can change what this leaves alone
+/// before handing it to [`MockEngine::push_action`];
+/// [`MockEngine::push_batch_action`] is the one-step form.
+///
+/// Everything here is shaped as a real engine's assignment was measured to be,
+/// which is the contract the SDK's parser is held to:
+///
+/// - The payload is a JSON object **keyed by each item's task run external
+///   id**, whose values are `{"workflow_run_id": …, "payload": …}` — and
+///   `payload` is the *whole* ordinary action payload (`input`, `parents`,
+///   `triggers`, `overrides`, `user_data`, `triggered_by`), not just `input`.
+/// - Every scalar identifier is an **empty string**: `task_run_external_id`,
+///   `workflow_run_id`, `job_id`, `job_run_id`, `job_name`, `task_id` and
+///   `task_name` say nothing about a batch, and `retry_count` is `0`.
+/// - `batch_size` and `batch_index` are `None`. No engine measured fills them
+///   in, however full the batch; the count lives in
+///   `batch_start_payload.expected_size`.
+///
+/// Each call gets a fresh `batch_id`, so two batches in one test are told
+/// apart.
+#[must_use]
+pub fn batch_action<T, W>(
+    action_id: &str,
+    items: impl IntoIterator<Item = (T, W, serde_json::Value)>,
+    start: hatchet_proto::root::BatchStartPayload,
+    key: Option<&str>,
+) -> AssignedAction
+where
+    T: Into<String>,
+    W: Into<String>,
+{
+    static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
+    let batch_id = format!("mock-batch-{}", NEXT_BATCH.fetch_add(1, Ordering::Relaxed));
+    let payload: serde_json::Map<String, serde_json::Value> = items
+        .into_iter()
+        .map(|(task_run_id, workflow_run_id, input)| {
+            (
+                task_run_id.into(),
+                serde_json::json!({
+                    "workflow_run_id": workflow_run_id.into(),
+                    "payload": {
+                        "input": input,
+                        "parents": {},
+                        "triggers": {"filter_payload": null},
+                        "overrides": null,
+                        "user_data": null,
+                        "triggered_by": "manual",
+                    },
+                }),
+            )
+        })
+        .collect();
+    AssignedAction {
+        tenant_id: MockEngine::TENANT_ID.to_string(),
+        action_id: action_id.to_string(),
+        action_type: hatchet_proto::root::ActionType::StartBatch as i32,
+        action_payload: serde_json::Value::Object(payload).to_string(),
+        batch_id: Some(batch_id),
+        batch_key: key.map(ToString::to_string),
+        batch_start_payload: Some(start),
+        ..AssignedAction::default()
     }
 }
 
@@ -352,6 +420,32 @@ impl MockEngine {
     /// them.
     pub fn push_action(&self, action: AssignedAction) {
         self.state.push_action(action);
+    }
+
+    /// Queues a `START_BATCH` for whichever `ListenV2` stream asks next, and
+    /// returns the batch id it was given so a test can pair the reports with
+    /// it.
+    ///
+    /// See [`batch_action`] for the shape of what is pushed. The mock never
+    /// *makes* a batch — buffering, flushing and grouping are the engine's, and
+    /// only a real engine proves them; a test assembles the assignment it wants
+    /// and asserts on what the worker sent back
+    /// ([`batch_events`](MockEngine::batch_events)).
+    pub fn push_batch_action<T, W>(
+        &self,
+        action_id: &str,
+        items: impl IntoIterator<Item = (T, W, serde_json::Value)>,
+        start: hatchet_proto::root::BatchStartPayload,
+        key: Option<&str>,
+    ) -> String
+    where
+        T: Into<String>,
+        W: Into<String>,
+    {
+        let action = batch_action(action_id, items, start, key);
+        let batch_id = action.batch_id.clone().unwrap_or_default();
+        self.push_action(action);
+        batch_id
     }
 
     /// Ends every `ListenV2` stream open right now with end-of-stream.
@@ -797,6 +891,16 @@ impl MockEngine {
             .collect()
     }
 
+    /// Every `SendBatchActionEvent` the worker has sent, in order.
+    ///
+    /// Shorthand for
+    /// `requests_to::<BatchActionEvent>("SendBatchActionEvent")`. Wait for them
+    /// with `wait_for_calls("SendBatchActionEvent", n)`.
+    #[must_use]
+    pub fn batch_events(&self) -> Vec<hatchet_proto::root::BatchActionEvent> {
+        self.requests_to("SendBatchActionEvent")
+    }
+
     /// How many `ListenV2` streams are open right now.
     pub fn listener_count(&self) -> usize {
         self.state.listener_count()
@@ -943,5 +1047,114 @@ impl Drop for MockEngine {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hatchet_proto::root::{ActionType, BatchStartPayload};
+    use serde_json::json;
+
+    /// The shape this builds is the contract the SDK's batch parser is written
+    /// against, so it is asserted here rather than only where it is used.
+    #[test]
+    fn a_batch_action_carries_its_items_as_a_real_engine_does() {
+        let action = batch_action(
+            "dev_summarise:summarise",
+            [
+                ("run-a", "wf-a", json!({"n": 1})),
+                ("run-b", "wf-b", json!({"n": 2})),
+            ],
+            BatchStartPayload {
+                trigger_reason: "batch size threshold 2 reached".to_string(),
+                trigger_time: None,
+                expected_size: 2,
+            },
+            Some("acme"),
+        );
+
+        assert_eq!(action.action_type, ActionType::StartBatch as i32);
+        assert_eq!(action.action_id, "dev_summarise:summarise");
+        assert!(action.batch_id.is_some());
+        assert_eq!(action.batch_key.as_deref(), Some("acme"));
+        assert_eq!(action.batch_start_payload.unwrap().expected_size, 2);
+        // Measured: the engine leaves both of these unset, even for a batch
+        // that filled up.
+        assert_eq!(action.batch_size, None);
+        assert_eq!(action.batch_index, None);
+        // …and says nothing about any single run.
+        assert_eq!(action.task_run_external_id, "");
+        assert_eq!(action.workflow_run_id, "");
+        assert_eq!(action.job_id, "");
+        assert_eq!(action.job_run_id, "");
+        assert_eq!(action.task_id, "");
+        assert_eq!(action.retry_count, 0);
+
+        let payload: serde_json::Value = serde_json::from_str(&action.action_payload).unwrap();
+        assert_eq!(payload.pointer("/run-a/payload/input/n"), Some(&json!(1)));
+        assert_eq!(
+            payload.pointer("/run-b/workflow_run_id"),
+            Some(&json!("wf-b"))
+        );
+        // The item's `payload` is the whole ordinary action payload, not just
+        // its `input`: a parser that assumes otherwise is not reading the wire.
+        assert_eq!(
+            payload.pointer("/run-a/payload/triggered_by"),
+            Some(&json!("manual")),
+        );
+        assert_eq!(payload.pointer("/run-a/payload/parents"), Some(&json!({})));
+    }
+
+    #[test]
+    fn every_batch_action_gets_an_id_of_its_own() {
+        let one = batch_action(
+            "a",
+            [("r", "w", json!(1))],
+            BatchStartPayload::default(),
+            None,
+        );
+        let two = batch_action(
+            "a",
+            [("r", "w", json!(1))],
+            BatchStartPayload::default(),
+            None,
+        );
+        assert_ne!(one.batch_id, two.batch_id);
+        assert_eq!(one.batch_key, None);
+    }
+
+    #[tokio::test]
+    async fn the_engine_answers_a_batch_action_event_and_records_it() {
+        use hatchet_proto::root::dispatcher_client::DispatcherClient;
+        use hatchet_proto::root::{BatchActionEvent, BatchActionEventItem, StepActionEventType};
+
+        let engine = MockEngine::start().await;
+        let mut client = DispatcherClient::connect(format!("http://{}", engine.host_port()))
+            .await
+            .unwrap();
+
+        let response = client
+            .send_batch_action_event(BatchActionEvent {
+                worker_id: "worker-1".to_string(),
+                action_id: "dev_t:t".to_string(),
+                batch_id: Some("b-1".to_string()),
+                event_type: StepActionEventType::StepEventTypeStarted as i32,
+                items: vec![BatchActionEventItem {
+                    task_run_external_id: "run-a".to_string(),
+                    ..BatchActionEventItem::default()
+                }],
+                ..BatchActionEvent::default()
+            })
+            .await
+            .expect("the mock answers rather than refusing")
+            .into_inner();
+
+        assert_eq!(response.worker_id, "worker-1");
+        assert_eq!(response.tenant_id, MockEngine::TENANT_ID);
+        let events = engine.batch_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].batch_id.as_deref(), Some("b-1"));
+        assert_eq!(events[0].items[0].task_run_external_id, "run-a");
     }
 }
