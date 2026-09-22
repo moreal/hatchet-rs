@@ -129,6 +129,33 @@ pub enum Error {
         /// How many ids the engine answered with.
         got: usize,
     },
+
+    /// A trigger was refused because its idempotency key is already held by
+    /// another run. The workflow declared the key with
+    /// [`Workflow::idempotency`](crate::Workflow::idempotency) or
+    /// [`TaskBuilder::idempotency`](crate::TaskBuilder::idempotency); no run
+    /// was started by the call that got this.
+    #[error(
+        "a run with the same idempotency key already exists: {}",
+        .0.existing_run_id
+    )]
+    IdempotencyCollision(IdempotencyCollision),
+
+    /// A [`Task::run_many`](crate::Task::run_many) or
+    /// [`Workflow::run_many`](crate::Workflow::run_many) call in which some
+    /// requests were refused on their idempotency key. The ones in `started`
+    /// really were triggered.
+    #[error(
+        "a bulk trigger started {} run(s) and hit {} idempotency collision(s)",
+        .started.len(),
+        .collisions.len()
+    )]
+    BulkIdempotencyCollision {
+        /// The runs the same call did start, in the engine's order.
+        started: Vec<String>,
+        /// One entry per refused request.
+        collisions: Vec<IdempotencyCollision>,
+    },
 }
 
 /// One task's failure within a run, as the engine reported it.
@@ -138,6 +165,18 @@ pub struct TaskFailure {
     pub task_name: String,
     /// What the engine said went wrong.
     pub message: String,
+}
+
+/// One idempotency-key collision, as the engine reported it.
+///
+/// The engine's `v1.IdempotencyCollisionError` also carries
+/// `colliding_run_external_id` (the run the refused trigger would have
+/// created), but it was observed to always arrive empty, so it is not
+/// exposed here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdempotencyCollision {
+    /// The run that already holds the key.
+    pub existing_run_id: String,
 }
 
 /// Joins the failed tasks of a run into one line: `task: why`, separated by

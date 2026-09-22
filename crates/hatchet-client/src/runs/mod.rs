@@ -621,7 +621,8 @@ pub(crate) async fn trigger<I: Serialize>(
         let request = retry::timed(request.clone());
         async move { workflows.trigger_workflow(request).await }
     })
-    .await?;
+    .await
+    .map_err(|status| crate::collision::from_trigger(Error::from(status)))?;
     Ok(response.into_inner().workflow_run_id)
 }
 

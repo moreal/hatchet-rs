@@ -85,7 +85,7 @@ pub(crate) async fn trigger_many(
             async move { workflows.bulk_trigger_workflow(request).await }
         })
         .await
-        .map_err(Error::from);
+        .map_err(|status| crate::collision::from_trigger(Error::from(status)));
 
         let error = match outcome {
             Ok(response) => {

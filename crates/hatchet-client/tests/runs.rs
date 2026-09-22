@@ -693,3 +693,118 @@ async fn run_many_with_no_inputs_makes_no_call() {
     assert!(handles.is_empty());
     assert!(engine.calls_to("BulkTriggerWorkflow").is_empty());
 }
+
+/// The part of `google.rpc.Status` a collision test needs to build, mirroring
+/// `hatchet_client::collision::RpcStatus` (which is crate-private and so not
+/// visible from an integration test).
+#[derive(Clone, PartialEq, hatchet_client::hatchet_proto::prost::Message)]
+struct RpcStatus {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(string, tag = "2")]
+    message: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    details: ::prost::alloc::vec::Vec<hatchet_client::hatchet_proto::prost_types::Any>,
+}
+
+fn collision_status(type_url: &str, value: Vec<u8>) -> Status {
+    use hatchet_client::hatchet_proto::prost::Message as _;
+    let status = RpcStatus {
+        code: Code::AlreadyExists as i32,
+        message: "idempotency key collision".to_string(),
+        details: vec![hatchet_client::hatchet_proto::prost_types::Any {
+            type_url: type_url.to_string(),
+            value,
+        }],
+    };
+    Status::with_details(
+        Code::AlreadyExists,
+        "idempotency key collision",
+        status.encode_to_vec().into(),
+    )
+}
+
+#[tokio::test]
+async fn an_idempotency_collision_is_its_own_error() {
+    use hatchet_client::hatchet_proto::prost::Message as _;
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let detail = v1::IdempotencyCollisionError {
+        existing_run_external_id: "run-1".to_string(),
+        colliding_run_external_id: String::new(),
+    };
+    engine.fail_next(
+        "TriggerWorkflow",
+        collision_status(
+            "type.googleapis.com/v1.IdempotencyCollisionError",
+            detail.encode_to_vec(),
+        ),
+    );
+
+    let task = agent_run("charge");
+    let error = task
+        .run_no_wait(&client, &input("hatchet-rs"), RunOpts::default())
+        .await
+        .unwrap_err();
+    let Error::IdempotencyCollision(collision) = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(collision.existing_run_id, "run-1");
+}
+
+#[tokio::test]
+async fn an_already_exists_without_collision_details_stays_a_plain_grpc_error() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    engine.fail_next("TriggerWorkflow", Status::already_exists("dedupe"));
+
+    let task = agent_run("charge");
+    let error = task
+        .run_no_wait(&client, &input("hatchet-rs"), RunOpts::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Grpc(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_bulk_trigger_idempotency_collision_keeps_the_runs_that_started() {
+    use hatchet_client::hatchet_proto::prost::Message as _;
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let detail = v1::BulkTriggerIdempotencyCollisionError {
+        successful_workflow_run_external_ids: vec!["run-1".to_string()],
+        collisions: vec![v1::IdempotencyCollisionError {
+            existing_run_external_id: "run-0".to_string(),
+            colliding_run_external_id: String::new(),
+        }],
+    };
+    engine.fail_next(
+        "BulkTriggerWorkflow",
+        collision_status(
+            "type.googleapis.com/v1.BulkTriggerIdempotencyCollisionError",
+            detail.encode_to_vec(),
+        ),
+    );
+
+    let task = agent_run("agent-run");
+    let error = task
+        .run_many(
+            &client,
+            vec![
+                (input("a"), RunOpts::default()),
+                (input("b"), RunOpts::default()),
+            ],
+        )
+        .await
+        .unwrap_err();
+    let Error::BulkIdempotencyCollision {
+        started,
+        collisions,
+    } = error
+    else {
+        panic!("{error:?}")
+    };
+    assert_eq!(started, vec!["run-1".to_string()]);
+    assert_eq!(collisions.len(), 1);
+    assert_eq!(collisions[0].existing_run_id, "run-0");
+}

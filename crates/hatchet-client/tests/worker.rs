@@ -8,9 +8,13 @@ use hatchet_client::hatchet_proto::root::{
     ActionType, AssignedAction, HeartbeatRequest, StepActionEvent, StepActionEventType,
     WorkerListenRequest, WorkerRegisterRequest, WorkerUnsubscribeRequest,
 };
+use hatchet_client::hatchet_proto::v1;
 use hatchet_client::hatchet_proto::v1::{Action, CreateWorkflowVersionRequest};
 use hatchet_client::tonic::{Code, Status};
-use hatchet_client::{Client, Condition, Error, Task, TaskBuilder, TaskError, TlsStrategy, Worker};
+use hatchet_client::{
+    Client, Condition, Error, Idempotency, StickyStrategy, Task, TaskBuilder, TaskError,
+    TlsStrategy, Worker,
+};
 use hatchet_testkit::MockEngine;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -825,4 +829,22 @@ async fn runs_that_outlive_the_grace_period_are_cancelled() {
         "stubborn",
         StepActionEventType::StepEventTypeCompleted
     ));
+}
+
+#[tokio::test]
+async fn registration_carries_sticky_and_idempotency() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let task = TaskBuilder::<(), ()>::new("charge")
+        .sticky(StickyStrategy::Hard)
+        .idempotency(Idempotency::ttl("input.order_id", Duration::from_secs(60)))
+        .handler(|_ctx, _input| async { Ok(()) });
+    let _worker = client.worker("w").register(&task).build().await.unwrap();
+
+    let request = &engine.requests_to::<CreateWorkflowVersionRequest>("PutWorkflow")[0];
+    assert_eq!(request.sticky, Some(v1::StickyStrategy::Hard as i32));
+    assert_eq!(
+        request.idempotency.as_ref().map(|c| c.expression.as_str()),
+        Some("input.order_id")
+    );
 }

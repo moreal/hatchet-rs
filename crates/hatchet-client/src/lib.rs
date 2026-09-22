@@ -6,9 +6,10 @@
 //! events from the client side, with [`Workflow::on_failure`] and
 //! [`Workflow::on_success`] handlers around a workflow and conditions on the
 //! tasks in it ([`TaskBuilder::wait_for`], [`skip_if`](TaskBuilder::skip_if)
-//! and [`cancel_if`](TaskBuilder::cancel_if)). Durable tasks, sticky workers
-//! and the REST management API are not implemented; the repository's README
-//! lists the whole roadmap and the differences from the official Go SDK.
+//! and [`cancel_if`](TaskBuilder::cancel_if)), and pinning a workflow's runs
+//! to one worker ([`StickyStrategy`]). Durable tasks and the REST management
+//! API are not implemented; the repository's README lists the whole roadmap
+//! and the differences from the official Go SDK.
 //!
 //! The oldest engine this SDK works with is [`MIN_ENGINE_VERSION`].
 //!
@@ -112,6 +113,7 @@
 #![warn(missing_docs)]
 
 mod client;
+mod collision;
 mod config;
 mod context;
 mod declare;
@@ -129,10 +131,11 @@ pub use client::Client;
 pub use config::{ClientBuilder, ClientConfig, TlsStrategy};
 pub use context::Context;
 pub use declare::{
-    Concurrency, ConcurrencyLimitStrategy, Condition, ConditionSet, DesiredLabel, LabelValue,
-    OrGroup, Priority, RateLimit, Register, Task, TaskBuilder, Workflow, any_of,
+    Concurrency, ConcurrencyLimitStrategy, Condition, ConditionSet, DesiredLabel, Idempotency,
+    IdempotencyMethod, LabelValue, OrGroup, Priority, RateLimit, Register, StickyStrategy, Task,
+    TaskBuilder, Workflow, any_of,
 };
-pub use error::{Error, Result, TaskFailure};
+pub use error::{Error, IdempotencyCollision, Result, TaskFailure};
 pub use events::{EventInput, EventsClient, PushOpts, PushedEvent};
 /// Re-exported so users can name the generated gRPC types that appear in
 /// [`Error`].

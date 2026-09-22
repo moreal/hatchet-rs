@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use super::task::Task;
 use super::{
-    Concurrency, ConditionAction, ErasedHandler, Gates, Priority, TaskDef, TaskOptions,
-    WorkflowOptions, action_id, timeout_string, wire_name,
+    Concurrency, ConditionAction, ErasedHandler, Gates, Idempotency, Priority, StickyStrategy,
+    TaskDef, TaskOptions, WorkflowOptions, action_id, timeout_string, wire_name,
 };
 use crate::config::namespace;
 use crate::{Error, Result};
@@ -165,6 +165,38 @@ impl Workflow {
     /// Adds a concurrency limit across runs of the whole workflow.
     pub fn concurrency(mut self, concurrency: Concurrency) -> Self {
         self.options.concurrency.push(concurrency);
+        self
+    }
+
+    /// Pins each run's tasks to one worker.
+    ///
+    /// ```
+    /// use hatchet_client::{StickyStrategy, TaskBuilder, Workflow};
+    ///
+    /// let load = TaskBuilder::<(), ()>::new("load").handler(|_ctx, _input| async { Ok(()) });
+    /// let build = Workflow::new("build").sticky(StickyStrategy::Hard).task(&load);
+    /// # let _ = build;
+    /// ```
+    pub fn sticky(mut self, strategy: StickyStrategy) -> Self {
+        self.options.sticky = Some(strategy);
+        self
+    }
+
+    /// Makes the engine refuse a second run whose key matches a claimed one.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use hatchet_client::{Idempotency, TaskBuilder, Workflow};
+    ///
+    /// let charge = TaskBuilder::<(), ()>::new("charge").handler(|_ctx, _input| async { Ok(()) });
+    /// let checkout = Workflow::new("checkout")
+    ///     .idempotency(Idempotency::until_run_ends("input.order_id", Duration::from_secs(600)))
+    ///     .task(&charge);
+    /// # let _ = checkout;
+    /// ```
+    pub fn idempotency(mut self, idempotency: Idempotency) -> Self {
+        self.options.idempotency = Some(idempotency);
         self
     }
 
@@ -388,6 +420,8 @@ impl WorkflowDef {
                 .on_failure
                 .first()
                 .map(|task| task_opts(namespace, &workflow, task)),
+            sticky: options.sticky.map(StickyStrategy::to_proto),
+            idempotency: options.idempotency.as_ref().map(Idempotency::to_proto),
             name: workflow,
             ..Default::default()
         })
@@ -517,6 +551,11 @@ impl WorkflowDef {
 
         for concurrency in &self.options.concurrency {
             concurrency.validate().map_err(|reason| {
+                Error::InvalidDeclaration(format!("workflow `{name}`: {reason}"))
+            })?;
+        }
+        if let Some(idempotency) = &self.options.idempotency {
+            idempotency.validate().map_err(|reason| {
                 Error::InvalidDeclaration(format!("workflow `{name}`: {reason}"))
             })?;
         }
@@ -704,8 +743,8 @@ fn task_opts(namespace: &str, workflow_wire_name: &str, task: &TaskDef) -> v1::C
 mod tests {
     use super::*;
     use crate::{
-        Concurrency, ConcurrencyLimitStrategy, Condition, DesiredLabel, Error, Priority, RateLimit,
-        TaskBuilder,
+        Concurrency, ConcurrencyLimitStrategy, Condition, DesiredLabel, Error, Idempotency,
+        Priority, RateLimit, StickyStrategy, TaskBuilder,
     };
     use hatchet_proto::v1;
     use serde_json::json;
@@ -1724,6 +1763,83 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
         assert!(err.to_string().contains("root"), "{err}");
+    }
+
+    #[test]
+    fn a_sticky_workflow_carries_its_strategy() {
+        let request = Workflow::new("pipeline")
+            .sticky(StickyStrategy::Hard)
+            .task(&task("work"))
+            .definition()
+            .to_request("dev_")
+            .unwrap();
+        assert_eq!(request.sticky, Some(v1::StickyStrategy::Hard as i32));
+    }
+
+    #[test]
+    fn a_workflow_without_sticky_leaves_the_field_unset() {
+        let request = Workflow::new("pipeline")
+            .task(&task("work"))
+            .definition()
+            .to_request("dev_")
+            .unwrap();
+        assert_eq!(request.sticky, None);
+    }
+
+    #[test]
+    fn a_standalone_task_carries_its_own_sticky_strategy() {
+        let solo = TaskBuilder::<(), ()>::new("solo")
+            .sticky(StickyStrategy::Soft)
+            .handler(|_ctx, _input| async { Ok(()) });
+        let request = solo.definition().to_request("dev_").unwrap();
+        assert_eq!(request.sticky, Some(v1::StickyStrategy::Soft as i32));
+    }
+
+    #[test]
+    fn sticky_on_a_task_inside_a_workflow_is_a_standalone_only_option() {
+        let work = TaskBuilder::<(), ()>::new("work")
+            .sticky(StickyStrategy::Hard)
+            .handler(|_ctx, _input| async { Ok(()) });
+        let error = Workflow::new("pipeline")
+            .task(&work)
+            .definition()
+            .to_request("dev_")
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidDeclaration(_)), "{error:?}");
+        assert!(error.to_string().contains("standalone-only"), "{error}");
+    }
+
+    #[test]
+    fn an_idempotent_workflow_carries_its_config() {
+        let request = Workflow::new("checkout")
+            .idempotency(Idempotency::until_run_ends(
+                "input.order_id",
+                Duration::from_secs(600),
+            ))
+            .task(&task("charge"))
+            .definition()
+            .to_request("dev_")
+            .unwrap();
+        assert_eq!(
+            request.idempotency,
+            Some(v1::IdempotencyConfig {
+                expression: "input.order_id".to_string(),
+                ttl_ms: 600_000,
+                method: Some(v1::IdempotencyMethod::Status as i32),
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_idempotency_expression_is_an_invalid_declaration_not_a_panic() {
+        let error = Workflow::new("checkout")
+            .idempotency(Idempotency::ttl("", Duration::from_secs(60)))
+            .task(&task("charge"))
+            .definition()
+            .to_request("dev_")
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidDeclaration(_)), "{error:?}");
+        assert!(error.to_string().contains("checkout"), "{error}");
     }
 
     #[test]

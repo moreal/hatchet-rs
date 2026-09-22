@@ -2,6 +2,7 @@
 //! request the engine expects.
 
 mod condition;
+mod idempotency;
 mod options;
 mod task;
 mod workflow;
@@ -10,8 +11,10 @@ use std::time::Duration;
 
 pub use condition::{Condition, ConditionSet, OrGroup, any_of};
 pub(crate) use condition::{ConditionAction, Gates};
+pub use idempotency::{Idempotency, IdempotencyMethod};
 pub use options::{
     Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit,
+    StickyStrategy,
 };
 pub(crate) use task::{ErasedHandler, TaskDef, TaskOptions, WorkflowOptions};
 pub use task::{Task, TaskBuilder};

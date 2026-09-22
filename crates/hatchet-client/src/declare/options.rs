@@ -14,6 +14,53 @@ pub enum ConcurrencyLimitStrategy {
     CancelNewest,
 }
 
+/// How a workflow's runs are pinned to the worker that started them.
+///
+/// Set it with [`Workflow::sticky`](crate::Workflow::sticky), or with
+/// [`TaskBuilder::sticky`](crate::TaskBuilder::sticky) for a standalone
+/// task. It is also what makes a child run's own sticky pinning
+/// meaningful: the engine's own comment on `desired_worker_id` says it
+/// "requires the workflow definition to have a sticky strategy".
+///
+/// ```
+/// use hatchet_client::{StickyStrategy, Workflow, TaskBuilder};
+///
+/// let load = TaskBuilder::<(), ()>::new("load").handler(|_ctx, _input| async { Ok(()) });
+/// let index = TaskBuilder::<(), ()>::new("index").handler(|_ctx, _input| async { Ok(()) });
+/// // Both tasks want the same machine's warm cache.
+/// let build = Workflow::new("build-index")
+///     .sticky(StickyStrategy::Soft)
+///     .task(&load)
+///     .task(&index);
+/// # let _ = build;
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StickyStrategy {
+    /// Prefer the worker that ran the first task of the run, and fall back
+    /// to another when it cannot be used. Observed against `hatchet-lite`
+    /// (both supported versions): a run's tasks landed on the same worker
+    /// 4/4 times, against 2/4 (v0.107.0) and 0/4 (v0.80.0) for a run with no
+    /// sticky strategy.
+    Soft,
+    /// Only that worker may run the rest of the run. Observed against
+    /// `hatchet-lite` (both supported versions): a run's tasks landed on the
+    /// same worker 4/4 times, **and when that worker was gone (a graceful
+    /// shutdown), the run's remaining tasks never ran** — not even when
+    /// another worker was registered and serving the same action. A `HARD`
+    /// run whose worker disappears is stranded, not rescheduled.
+    Hard,
+}
+
+impl StickyStrategy {
+    pub(crate) fn to_proto(self) -> i32 {
+        let proto = match self {
+            Self::Soft => v1::StickyStrategy::Soft,
+            Self::Hard => v1::StickyStrategy::Hard,
+        };
+        proto as i32
+    }
+}
+
 /// A concurrency limit keyed by a CEL expression over the run's input.
 ///
 /// Set a [`strategy`](Concurrency::strategy) if runs beyond the limit should
@@ -491,5 +538,17 @@ mod tests {
         assert_eq!(Priority::Low.to_proto(), 1);
         assert_eq!(Priority::Medium.to_proto(), 2);
         assert_eq!(Priority::High.to_proto(), 3);
+    }
+
+    #[test]
+    fn every_sticky_strategy_maps_to_its_proto_value() {
+        assert_eq!(
+            StickyStrategy::Soft.to_proto(),
+            v1::StickyStrategy::Soft as i32
+        );
+        assert_eq!(
+            StickyStrategy::Hard.to_proto(),
+            v1::StickyStrategy::Hard as i32
+        );
     }
 }

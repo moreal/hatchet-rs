@@ -12,7 +12,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::{Concurrency, ConditionSet, DesiredLabel, Priority, RateLimit};
+use super::{
+    Concurrency, ConditionSet, DesiredLabel, Idempotency, Priority, RateLimit, StickyStrategy,
+};
 use crate::{Context, TaskError};
 
 /// A handler with its input and output types erased at the JSON boundary,
@@ -56,6 +58,8 @@ pub(crate) struct WorkflowOptions {
     pub(crate) cron_input: Option<Value>,
     pub(crate) default_priority: Option<Priority>,
     pub(crate) concurrency: Vec<Concurrency>,
+    pub(crate) sticky: Option<StickyStrategy>,
+    pub(crate) idempotency: Option<Idempotency>,
 }
 
 impl WorkflowOptions {
@@ -67,6 +71,8 @@ impl WorkflowOptions {
             && self.cron_input.is_none()
             && self.default_priority.is_none()
             && self.concurrency.is_empty()
+            && self.sticky.is_none()
+            && self.idempotency.is_none()
     }
 }
 
@@ -92,7 +98,9 @@ pub(crate) struct TaskDef {
 /// [`description`](TaskBuilder::description),
 /// [`version`](TaskBuilder::version),
 /// [`default_priority`](TaskBuilder::default_priority),
-/// [`workflow_concurrency`](TaskBuilder::workflow_concurrency) — belong to the
+/// [`workflow_concurrency`](TaskBuilder::workflow_concurrency),
+/// [`sticky`](TaskBuilder::sticky), [`idempotency`](TaskBuilder::idempotency)
+/// — belong to the
 /// workflow a standalone task implies; setting them on a task that is then
 /// added to a [`Workflow`](crate::Workflow) is an
 /// [`Error::InvalidDeclaration`](crate::Error::InvalidDeclaration) at
@@ -370,6 +378,42 @@ impl<I, O> TaskBuilder<I, O> {
     /// The priority of runs that do not specify one. Standalone registration only.
     pub fn default_priority(mut self, priority: Priority) -> Self {
         self.standalone.default_priority = Some(priority);
+        self
+    }
+
+    /// Pins this task's runs to one worker. Standalone registration only;
+    /// inside a [`Workflow`](crate::Workflow), use
+    /// [`Workflow::sticky`](crate::Workflow::sticky).
+    ///
+    /// ```
+    /// use hatchet_client::{StickyStrategy, TaskBuilder};
+    ///
+    /// let warm = TaskBuilder::<(), ()>::new("warm")
+    ///     .sticky(StickyStrategy::Soft)
+    ///     .handler(|_ctx, _input| async { Ok(()) });
+    /// # let _ = warm;
+    /// ```
+    pub fn sticky(mut self, strategy: StickyStrategy) -> Self {
+        self.standalone.sticky = Some(strategy);
+        self
+    }
+
+    /// Makes the engine refuse a second run whose key matches a claimed one.
+    /// Standalone registration only; inside a [`Workflow`](crate::Workflow),
+    /// use [`Workflow::idempotency`](crate::Workflow::idempotency).
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use hatchet_client::{Idempotency, TaskBuilder};
+    ///
+    /// let send = TaskBuilder::<(), ()>::new("send-receipt")
+    ///     .idempotency(Idempotency::until_run_ends("input.order_id", Duration::from_secs(60)))
+    ///     .handler(|_ctx, _input| async { Ok(()) });
+    /// # let _ = send;
+    /// ```
+    pub fn idempotency(mut self, idempotency: Idempotency) -> Self {
+        self.standalone.idempotency = Some(idempotency);
         self
     }
 

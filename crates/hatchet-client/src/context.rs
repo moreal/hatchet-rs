@@ -780,7 +780,8 @@ impl Context {
             let mut workflows = client.workflows_grpc();
             async move { workflows.trigger_workflow(request).await }
         })
-        .await?;
+        .await
+        .map_err(crate::collision::from_trigger)?;
         Ok(response.workflow_run_id)
     }
 }

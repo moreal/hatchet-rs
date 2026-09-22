@@ -55,6 +55,24 @@ To be released.
     says plainly that it was skipped, instead of a confusing serde error about
     a missing field or a generic "no output" message.
 
+ -  `Error::IdempotencyCollision(IdempotencyCollision)` and
+    `Error::BulkIdempotencyCollision { started, collisions }`: a trigger
+    refused because its idempotency key is already held by another run comes
+    back as one of these rather than a plain `Error::Grpc(AlreadyExists)`.
+    Detected by decoding the `google.rpc.Status` the engine sends in the
+    `grpc-status-details-bin` trailer (a small hand-written prost message,
+    since Hatchet's `api-contracts/` do not vendor
+    `google/rpc/status.proto` and `tonic-types` has nothing for a
+    Hatchet-specific `Any`), looking for a `v1.IdempotencyCollisionError` or
+    `v1.BulkTriggerIdempotencyCollisionError` detail. An `AlreadyExists`
+    without one of those details — the engine's *deduplication* answer for a
+    reused child key — is left as `Error::Grpc`. `IdempotencyCollision` only
+    carries `existing_run_id`: the engine's `colliding_run_external_id` field
+    was observed to always arrive empty, so it is not exposed. Wired into
+    every trigger path: `Task::run`/`run_no_wait`,
+    `Workflow::run`/`run_no_wait`, `run_many` (bulk), and a handler's
+    `Context::spawn`/`run`.
+
  -  First release. `hatchet-client` and `hatchet-proto` share one version
     number and are released together.
 
@@ -64,6 +82,38 @@ To be released.
 
  -  The minimum supported Rust version is **1.88**, inherited from tonic 0.14.
     Raising it is a minor-version change while this crate is pre-1.0.
+
+ -  `Idempotency::ttl(expression, window)` and
+    `Idempotency::until_run_ends(expression, fallback)`, `Workflow::idempotency`
+    and `TaskBuilder::idempotency` for a standalone task
+    (`CreateWorkflowVersionRequest.idempotency`, field 15): lets the engine
+    compute a key from a run's input (CEL, e.g. `"input.order_id"`) and
+    refuse a second run that computes the same one. There is no per-run
+    idempotency key argument on a trigger call — the key is entirely a
+    property of the declaration. `method` is always sent (`TTL` or
+    `STATUS`), as the official Go and Python SDKs do; a blank expression or a
+    zero window is `Error::InvalidDeclaration` rather than a silent no-op.
+    Standalone-only on a task inside a `Workflow`.
+
+ -  Observed against `hatchet-lite`: idempotency is enforced on v0.107.0 (a
+    second trigger with the same key fails, and the key is released once the
+    window elapses) but **silently ignored on v0.80.0** — a second trigger
+    with the same key just starts a new run. `ttl_ms = 0` and a blank or
+    invalid CEL expression are rejected by v0.107.0 at registration; v0.80.0
+    accepts everything, which is moot since it ignores idempotency
+    altogether.
+
+ -  `StickyStrategy` (`Soft`/`Hard`), `Workflow::sticky` and
+    `TaskBuilder::sticky` for a standalone task: pins a run's tasks to the
+    worker that ran its first task (`CreateWorkflowVersionRequest.sticky`).
+    Standalone-only on a task inside a `Workflow`, like `on_events` and
+    `default_priority`. Observed against `hatchet-lite` (both supported
+    engine versions): with either strategy a run's tasks landed on the same
+    worker 4/4 times, against 2/4 (v0.107.0) and 0/4 (v0.80.0) with no
+    strategy. `Hard` strands a run when its worker disappears — a graceful
+    shutdown of the pinned worker left the run's remaining tasks never
+    running, even with another worker registered and serving the same
+    action — so it never falls back to another worker the way `Soft` does.
 
  -  `Task::run_no_wait`, `Task::run` and `Task::run_many` (and the `Workflow`
     equivalents), plus `RunHandle`, `WorkflowRunHandle` and `WorkflowResult`.

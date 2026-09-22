@@ -753,6 +753,7 @@ dependencies = [
  "base64 0.22.1",
  "hatchet-proto",
  "hatchet-testkit",
+ "prost",
  "rand 0.9.5",
  "serde",
  "serde_json",
