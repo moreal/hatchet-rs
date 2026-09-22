@@ -6,10 +6,8 @@
 use std::time::{Duration, Instant};
 
 use hatchet_client::{
-    Client, Concurrency, ConcurrencyLimitStrategy, Context, DesiredLabel, Error, RunOpts,
-    TaskBuilder, TaskError, Workflow,
-    hatchet_proto::v1::{CancelTasksRequest, admin_service_client::AdminServiceClient},
-    tonic::{Request, transport::Channel},
+    Concurrency, ConcurrencyLimitStrategy, Context, DesiredLabel, Error, RunOpts, TaskBuilder,
+    TaskError, Workflow,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -31,8 +29,8 @@ struct Waited {
 /// engine, short enough that such a failure is not a hang.
 const PATIENCE: Duration = Duration::from_secs(40);
 
-/// Criterion 5: `v1.AdminService/CancelTasks` on a running task reaches that
-/// task's handler as [`Context::cancelled`].
+/// Criterion 5: `RunsClient::cancel` on a running task reaches that task's
+/// handler as [`Context::cancelled`].
 ///
 /// Two things this test is careful about:
 ///
@@ -45,10 +43,6 @@ const PATIENCE: Duration = Duration::from_secs(40);
 /// - the run is started with `run_no_wait` and never waited on: a cancelled
 ///   run is not guaranteed to produce the FINISHED event `result()` waits
 ///   for, so waiting could only ever cost the test its time limit.
-///
-/// The SDK has no public cancellation API — out of scope for the MVP — so the
-/// call goes out over the generated client, with the token the client is
-/// configured with as its bearer credentials.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Docker"]
 async fn a_cancelled_run_signals_its_handler() {
@@ -118,10 +112,10 @@ async fn a_cancelled_run_signals_its_handler() {
 
     let cancelled = harness::within(
         "cancelling the task run",
-        cancel_tasks(engine, &client, &task_run_id),
+        client.runs().cancel([task_run_id.as_str()]),
     )
     .await
-    .expect("CancelTasks succeeds");
+    .expect("cancel succeeds");
     assert_eq!(
         cancelled,
         vec![task_run_id.clone()],
@@ -133,35 +127,6 @@ async fn a_cancelled_run_signals_its_handler() {
         .expect("the handler observes ctx.cancelled() before the channel closes");
 
     running.stop().await;
-}
-
-/// Cancels one task run over `v1.AdminService/CancelTasks` and hands back the
-/// ids the engine said it cancelled.
-///
-/// Built from the SDK's own re-exports of `tonic` and `hatchet-proto`: a
-/// separately versioned `tonic` would be a different `Channel` type.
-async fn cancel_tasks(
-    engine: &harness::Engine,
-    client: &Client,
-    task_run_id: &str,
-) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-    let channel = Channel::from_shared(format!("http://{}", engine.grpc_host_port()))?
-        .connect()
-        .await?;
-    let mut admin = AdminServiceClient::new(channel);
-    let mut request = Request::new(CancelTasksRequest {
-        external_ids: vec![task_run_id.to_string()],
-        filter: None,
-    });
-    request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {}", client.config().token()).parse()?,
-    );
-    Ok(admin
-        .cancel_tasks(request)
-        .await?
-        .into_inner()
-        .cancelled_tasks)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

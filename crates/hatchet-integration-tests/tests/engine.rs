@@ -26,6 +26,8 @@ mod idempotency;
 mod lifecycle;
 #[path = "engine/rate_limits.rs"]
 mod rate_limits;
+#[path = "engine/run_control.rs"]
+mod run_control;
 #[path = "engine/scheduling.rs"]
 mod scheduling;
 #[path = "engine/sticky.rs"]

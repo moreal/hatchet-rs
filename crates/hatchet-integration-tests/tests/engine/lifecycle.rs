@@ -377,6 +377,9 @@ const SLOT_TRIPWIRE: Duration = Duration::from_secs(20);
 /// engine has begun honouring the release and both this test and the doc
 /// comment want rewriting. One slot is the whole point — on a worker with
 /// two, a second run would prove nothing either way.
+///
+/// Re-confirmed against v0.107.0 during P4 (2026-09-22): the same behaviour
+/// holds, so this carry-over is closed for both supported engine versions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Docker"]
 async fn release_slot_is_accepted_but_does_not_free_the_worker() {
