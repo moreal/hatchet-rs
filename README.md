@@ -168,8 +168,8 @@ both. CI checks `--no-default-features`, `tls-ring` alone, and
 | Configuration and connection | Token claims, `HATCHET_CLIENT_*`, namespaces, TLS (`none`/`tls`/`mtls`), a tonic channel with keepalive, gzip (switchable off) and the auth header, unary retries |
 | Declaration and registration | Standalone tasks and workflows (DAGs via task parents), `on_failure` and `on_success` handlers, retries and backoff, execution and schedule timeouts, CEL concurrency keys (per task, per workflow, and on a standalone task's own workflow; named, tenant-scoped or limited by an expression), static and dynamic (CEL) rate limits, sticky workers, idempotency keys computed from a run's input (v0.107.0 and newer), per-task desired worker labels, event and cron triggers, cron input, default priority, task conditions — `wait_for`, `skip_if` and `cancel_if` over a sleep, an event or a parent's output, ANDed by default and ORed with `any_of` |
 | Worker runtime | `Register` with labels, slot config and runtime info; a reconnecting `ListenV2` loop with error classification; a 4-second heartbeat; a slot semaphore; per-run cancellation; panic capture; STARTED/COMPLETED/FAILED reporting; non-retryable failures; graceful shutdown; `WorkerBuilder::stream_error_drain` for a fatal (non-credential) stream error |
-| Task context | Input, parent outputs, `was_skipped`, `step_run_errors` (in an on-failure handler), additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream`, `upsert_labels`; spawning child runs and awaiting them |
-| Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels; sticky child runs (`RunOpts::sticky`); `rate_limits().put` to upsert a tenant-wide rate limit; `WorkflowResult::was_skipped`; `runs().cancel`/`replay`/`cancel_matching`/`replay_matching`/`details` and `RunHandle::cancel`/`WorkflowRunHandle::cancel` |
+| Task context | Input, parent outputs, `was_skipped`, `step_run_errors` (in an on-failure handler), additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream` (read back with `Client::runs().stream`), `upsert_labels`; spawning child runs and awaiting them |
+| Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels; sticky child runs (`RunOpts::sticky`); `rate_limits().put` to upsert a tenant-wide rate limit; `WorkflowResult::was_skipped`; `runs().cancel`/`replay`/`cancel_matching`/`replay_matching`/`details` and `RunHandle::cancel`/`WorkflowRunHandle::cancel`; `runs().stream`/`stream_by_metadata` and `RunHandle::stream`/`WorkflowRunHandle::stream` to read a run's output chunks in order |
 
 ### Not yet supported / roadmap
 
@@ -183,8 +183,6 @@ None of these exist today, and none of them are faked:
   `WorkflowRunHandle::cancel` reach the same `v1.AdminService` RPCs over gRPC
   instead, so no REST client and no second set of credentials are needed for
   those.
-- Subscribing to a run's output stream. `Context::put_stream` publishes
-  chunks; nothing here reads them back.
 - OpenTelemetry.
 - Engines older than v0.80.0 (`Listen` v1, legacy `slots`,
   `START_GET_GROUP_KEY`).
@@ -193,7 +191,7 @@ None of these exist today, and none of them are faked:
 
 ### Intentional design differences
 
-Five, recorded in [`AGENTS.md`](AGENTS.md):
+Seven, recorded in [`AGENTS.md`](AGENTS.md):
 
 1. **Graceful shutdown waits for the runs in flight.** Go does not; Python
    does, and this SDK follows Python. A worker asked to stop leaves the action
@@ -239,12 +237,30 @@ Five, recorded in [`AGENTS.md`](AGENTS.md):
    flight up to `WorkerBuilder::stream_error_drain` (30 s by default) to
    report before returning the error — the same spirit as the graceful-
    shutdown difference above, reached by a different route.
+6. **A run's output stream is reordered, deduplicated and reconnected.**
+   The official SDKs hand over `event_payload` in arrival order and nothing
+   else: Go's `Stream` (`pkg/client/listener.go:402-430`) filters on the
+   event type, drops the `event_index` the engine sends, does not
+   reconnect, and ignores `hangup`; Python's listener reads `hangup` but
+   also ignores the index. This SDK puts chunks back in `event_index`
+   order per task run, drops a chunk it has already delivered, reports a
+   chunk that never arrived as `Error::StreamGap` rather than hiding it,
+   and resubscribes under the same stream backoff the rest of the SDK
+   uses. Verified against real engines: both v0.80.0 and v0.107.0 send
+   `event_index` exactly as `put_stream` claimed it (0-based, no gaps, no
+   reversal within a task run's own sequence), which is why
+   `REORDER_BUFFER` is 1 rather than a larger guess.
+7. **A chunk carries its ids.** `StreamChunk` has `run_id`, `task_run_id`
+   and `index` beside the payload, where the official SDKs' stream
+   callbacks receive the payload alone — without them a subscription that
+   covers several runs (`stream_by_metadata`) cannot say which run said
+   what.
 
 ### Other user-visible behavioural differences
 
 These are implementation choices, not design goals:
 
-6. **Cancelling, replaying and inspecting a run go over gRPC, not REST.**
+8. **Cancelling, replaying and inspecting a run go over gRPC, not REST.**
    The official Go SDK's `RunsClient.Cancel` and `.Replay` call the REST API
    (`V1TaskCancelWithBodyWithResponse`/`V1TaskReplayWithBodyWithResponse`,
    `sdks/go/features/runs.go:129-152`), and only `.GetDetails` uses gRPC
@@ -254,13 +270,13 @@ These are implementation choices, not design goals:
    and one fewer client to configure, at the cost of a `TasksFilter` that is
    this SDK's own encoding of a wire message neither official SDK's gRPC
    path fills in (see Known limitations).
-7. **A cancelled run is its own error, not an empty-message failure.** Both
+9. **A cancelled run is its own error, not an empty-message failure.** Both
    official SDKs report a cancelled run through the same path as a failed
    one, with nothing distinguishing the two beyond an empty message. This
    SDK reports it as `Error::RunCancelled` instead, matched against the wire
    shape described in Known limitations rather than a status field the
    result stream does not carry.
-8. **`cancel_matching`/`replay_matching` refuse a filter with no narrowing
+10. **`cancel_matching`/`replay_matching` refuse a filter with no narrowing
    criterion.** Neither official SDK does this in its own validation — the
    Python SDK's `BulkCancelReplayOpts` only checks that `ids` or `filters` is
    given, not that the filter itself narrows anything
@@ -268,49 +284,49 @@ These are implementation choices, not design goals:
    additionally requires at least one of `statuses`, `workflow_ids` or
    `additional_metadata`, because `since`/`until` alone still match every run
    of the whole tenant in the window — see Known limitations.
-9. **A run handle keeps its `Client` alive.** `RunHandle` and
+11. **A run handle keeps its `Client` alive.** `RunHandle` and
    `WorkflowRunHandle` now hold a clone of the `Client` they were started
    from (an `Arc`, so the cost is a reference) so they can cancel and wait on
    their own; the official SDKs' equivalents are not a design this SDK is
    diverging from so much as a consequence of adding `cancel()` to the
    handle itself.
-10. **A namespace that already ends in `_` is not given another one.**
+12. **A namespace that already ends in `_` is not given another one.**
    `dev_` stays `dev_`; Go turns it into `dev__`. Python and TypeScript behave
    as this SDK does.
-11. **`run_many` stops at the chunk that failed** and returns the ids it
+13. **`run_many` stops at the chunk that failed** and returns the ids it
    already started as `Error::PartialBulkTrigger` (or the plain error, when
    nothing was started). Go sends every remaining chunk and joins the errors,
    which costs the positional correspondence between ids and inputs. Verified
    against real engines: on success, `run_many` pairs results with inputs by
    position.
-12. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
+14. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
    and the engine *rejects* `Register` with `UNKNOWN` (`invalid sdk: UNKNOWN`)
    — observed against a real engine during development. The SDK sends `extra = "rust"` instead,
    and omits `language_version` too.
-13. **The heartbeat interval starts when a beat completes**, not when it was
+15. **The heartbeat interval starts when a beat completes**, not when it was
    due — 4 seconds either way, and the same as Python. Go measures start to
    start, which follows a slow beat with one right behind it.
-14. **An engine below v0.80.0, or one whose version string will not parse, is
+16. **An engine below v0.80.0, or one whose version string will not parse, is
    an error at worker startup** (`Error::UnsupportedEngine` /
    `Error::InvalidEngineVersion`). Go treats a version it cannot parse as
    supported.
-15. **No fallback to the v1 action stream.** Stream errors are classified as
+17. **No fallback to the v1 action stream.** Stream errors are classified as
     in Go (including `Unimplemented` as fatal), with one exception: Go's action
     listener answers `Unimplemented` on `ListenV2` by falling back to the older
     `Listen` stream, while this SDK requires `ListenV2` — every supported
     engine (v0.80.0 and later) has it — and surfaces the error.
-16. **An on-failure or on-success task keeps the name it was declared with.**
+18. **An on-failure or on-success task keeps the name it was declared with.**
     All three SDKs differ here: Go overwrites the on-failure task's readable id
     with `on-failure` and its action with `<workflow>:on-failure`, Python
     appends `-on-failure` / `-on-success` to the declared name, and this SDK
     sends the name as written. So the name in `Register.actions`, in the keys
     of `Context::step_run_errors`, and in the dashboard is the one in the
     source.
-17. **On-failure handlers are declared on a workflow, not on a task.**
+19. **On-failure handlers are declared on a workflow, not on a task.**
     `Workflow::on_failure` is the only way to declare one; Go additionally lets
     a standalone task carry one (`StandaloneTask.OnFailure`). A standalone task
     that needs one becomes a one-task `Workflow`.
-18. **A condition's event key carries the namespace.** The official Go SDK
+20. **A condition's event key carries the namespace.** The official Go SDK
     sends it exactly as written (`pkg/worker/condition/condition.go:137`); the
     official Python SDK applies the namespace
     (`sdks/python/hatchet_sdk/conditions.py`,
@@ -319,13 +335,13 @@ These are implementation choices, not design goals:
     same treatment a namespaced client could never satisfy its own condition.
     A key that already starts with the namespace is left alone, so another
     namespace's events can still be waited on by their full key.
-19. **`cancel_if` exists, because Python has it and the current Go SDK does
+21. **`cancel_if` exists, because Python has it and the current Go SDK does
     not.** `sdks/go` exposes only `WithWaitFor` and `WithSkipIf`; there is no
     `WithCancelIf` anywhere in the official repository at v0.107.0, and the
     `CancelIf` field survives only on the deprecated `pkg/client/create` task
     struct. The official Python SDK exposes all three gates, and so does this
     SDK.
-20. **A sleep or event `skip_if`/`cancel_if` with no sleep or event `wait_for`
+22. **A sleep or event `skip_if`/`cancel_if` with no sleep or event `wait_for`
     beside it is rejected** as an `Error::InvalidDeclaration`, where both
     official SDKs accept the declaration (Python's only check over the three
     gates is that their readable keys are unique). Verified against real
@@ -334,18 +350,18 @@ These are implementation choices, not design goals:
     finishes — no error, anywhere. Having parents does not help, and neither
     does a `wait_for` made only of parent conditions, which an integration
     test pins on both versions against a control task that does run.
-21. **An or-group id is minted while the registration request is built**, not
+23. **An or-group id is minted while the registration request is built**, not
     when the condition is declared. Go and Python give each condition a fresh
     UUID at construction and overwrite it when it joins an or-group; a
     `Condition` here carries no id at all, so two identical declarations
     compare equal and what a declaration maps to can be tested by value.
-22. **A parent condition's default key includes its expression.** The engine
+24. **A parent condition's default key includes its expression.** The engine
     tells one task's conditions apart by a `readable_data_key`: Go uses the
     bare parent name, so two conditions reading the same parent collide, and
     Python appends the expression *and* the current time, so the same
     declaration never maps twice to the same request. This SDK uses the
     parent's name, plus `:<expression>` when there is one.
-23. **`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` is this SDK's own name.** The
+25. **`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` is this SDK's own name.** The
     official Go SDK has a configuration field `DisableGzipCompression`
     (`pkg/client/client.go:153`, v1 option `WithDisableGzipCompression`) and
     no environment variable at all; Python and TypeScript have neither.
@@ -353,15 +369,15 @@ These are implementation choices, not design goals:
     compressed answers, which is exactly what Go does (it registers the gzip
     codec unconditionally with `grpc.UseCompressor("gzip")` only skipped when
     disabled, `pkg/client/client.go:354-357`).
-24. **`RunOpts::desired_worker_id` is honoured on its own.** The official
+26. **`RunOpts::desired_worker_id` is honoured on its own.** The official
     Python SDK drops a `desired_worker_id` unless `sticky` is also set
     (`sdks/python/hatchet_sdk/clients/admin.py:388-390`); the official Go SDK
     has no explicit id at all, only `WithRunSticky`. Naming a worker here
     sends it, because an option that is silently dropped is worse than one
     that fails.
-25. **`RunOpts::sticky()` from a client is an error, not a no-op** — there is
+27. **`RunOpts::sticky()` from a client is an error, not a no-op** — there is
     no worker to stick to.
-26. **A static rate limit's wire is Go's, not Python's.** The official
+28. **A static rate limit's wire is Go's, not Python's.** The official
     Python SDK always sends `limit_values_expr = "-1"` and
     `duration = MINUTE` for a static limit
     (`sdks/python/hatchet_sdk/types/rate_limit.py`, `to_proto`); this SDK
@@ -384,7 +400,7 @@ These are implementation choices, not design goals:
   hang: the engine ran the child on a different worker in both directions
   (both engine versions). Naming a worker the child is not registered on is a
   silent no-op from the engine's side, even though this SDK still sends it
-  (see Differences #24).
+  (see Differences #26).
 - **Idempotency keys are only enforced on v0.107.0.** This SDK refuses to
   register a workflow that uses `Idempotency` against an older engine
   (`Error::UnsupportedFeature`, gated at `IDEMPOTENCY_MIN_ENGINE_VERSION`);
@@ -467,7 +483,7 @@ These are implementation choices, not design goals:
   UNIX_EPOCH` — and a filter with `since`/`until` as its only narrowing
   still matches every run of the whole tenant in that window, cancelled or
   replayed ones included; `cancel_matching`/`replay_matching` refuse such a
-  filter rather than send it (see Differences #8). `statuses` must be the
+  filter rather than send it (see Differences #10). `statuses` must be the
   engine's own enumerator names in upper case (`RunStatus::as_str`); anything
   else, including a lowercase name or a numeric code, comes back as a bare
   `Internal` error. A `statuses` filter also matches the engine's *own*
@@ -518,6 +534,56 @@ These are implementation choices, not design goals:
   `hatchet-lite`**, at v0.80.0 and v0.107.0. Non-lite deployments were not
   tested; slot accounting and scheduling are engine-side decisions that a
   different deployment may make differently.
+- **A run's output stream does not replay past chunks.** A subscription
+  only ever sees what is published after the engine registers it, so a run
+  id subscription opened after the trigger can miss a handler's first
+  chunks — observed on v0.80.0: subscribing 4 s after the trigger began at
+  chunk 1, and chunk 0 was never delivered. Subscribing by metadata
+  (`RunsClient::stream_by_metadata`) *before* triggering is the only
+  race-free pattern, because it does not need a run id that only exists
+  once the run has started.
+- **Metadata subscription works on both supported engines.** Both v0.80.0
+  and v0.107.0 deliver chunks from every run whose additional metadata
+  matches, opened before any of those runs is triggered, told apart by
+  `StreamChunk::run_id` — despite the official Python SDK's warning that
+  streaming by additional metadata "is currently not supported on the V1
+  engine" (`sdks/python/hatchet_sdk/clients/listeners/run_event_listener.py:271`),
+  which does not hold for `hatchet-lite`.
+- **`event_index` arrives on both engines, 0-based and exact**, matching
+  what `Context::put_stream` claimed — this is why `StreamChunk::index` is
+  `Some` for every stream chunk observed and `REORDER_BUFFER` is 1 rather
+  than a larger, unmeasured guess. It stays `Option<i64>` because the wire
+  field is `optional` and a future engine could omit it.
+- **A hang-up does not mean every chunk was delivered.** A multi-task
+  workflow run on v0.80.0 was observed to mark its `WorkflowRun` `COMPLETED`
+  and hang up the subscription before either of its tasks had streamed
+  anything at all; re-subscribing afterward delivered the missed chunks.
+  This SDK never auto-reconnects after a hang-up (a fresh subscription to an
+  already-finished run gets nothing, so an automatic retry there would spin
+  forever) — treat a hang-up as "the engine closed this subscription", not
+  as "the output is complete".
+- **The engine can silently drop chunks `put_stream` accepted.** Two
+  ~64 KiB chunks pushed back-to-back with no gap between them were both
+  silently dropped on v0.107.0 (`put_stream` returned `Ok(())` for both;
+  the subscription saw neither) — a size sweep from 64 B to 128 KiB and a
+  boundary sweep around 64 KiB found no size cap, so this looks like a
+  size-and-rate interaction rather than a hard limit, but the exact
+  mechanism was not determined. This is exactly what `Error::StreamGap`
+  exists to surface rather than hide.
+- **A non-UTF-8 `put_stream` payload poisons the run's output stream.** The
+  engine's `WorkflowEvent.event_payload` is a `string`, not `bytes`, so
+  bytes that are not valid UTF-8 marshal to an `Internal` error on the
+  subscription side (`grpc: error while marshaling: string field contains
+  invalid UTF-8`) — every valid chunk before it still arrives, but the
+  stream ends there without a `hangup`, and on v0.80.0 a later `subscribe`
+  call can fail outright with the same error if unmarshalled chunks are
+  still queued. `Context::put_stream` takes `impl Into<Vec<u8>>`, so this
+  cannot be refused at compile time; see its rustdoc.
+- **A metadata subscription hangs up once the runs it has matched *so far*
+  are all finished**, even though later runs could still match — observed
+  identically on both engines. A long-lived `stream_by_metadata` therefore
+  needs to re-subscribe after a hang-up to keep watching for new runs,
+  rather than treating one hang-up as permanent.
 
 ## Development
 

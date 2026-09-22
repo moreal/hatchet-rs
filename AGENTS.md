@@ -21,9 +21,15 @@ each crate's own README.
   lowercased (Go and Python lowercase only the action id), so triggers must go
   through the same name function; `Workflow::on_success` follows Python
   (an ordinary task parented on every leaf), because the wire has no
-  `on_success_task` field and Go has no equivalent; and a non-credential fatal
+  `on_success_task` field and Go has no equivalent; a non-credential fatal
   stream error drains the runs in flight (`WorkerBuilder::stream_error_drain`,
-  default 30 s) instead of dropping them, which is what Go does.
+  default 30 s) instead of dropping them, which is what Go does; a run's
+  output stream (`RunsClient::stream`/`stream_by_metadata`) is reordered by
+  `event_index`, deduplicated and reconnected on transient errors, where Go's
+  `Stream` (`pkg/client/listener.go:402-430`) hands over arrival order as-is,
+  drops the index, never reconnects and ignores `hangup`; and each
+  `StreamChunk` carries `run_id`/`task_run_id`/`index`, which the official
+  SDKs' stream callbacks do not.
 - Documentation states only what the code does. Anything called "verified
   against a real engine" must have an integration test behind it; say so
   explicitly where something was *not* verified.

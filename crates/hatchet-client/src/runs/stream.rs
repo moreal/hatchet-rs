@@ -64,6 +64,16 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// (`PutStreamEventRequest.message` is `bytes`, `WorkflowEvent.event_payload`
 /// is `string`); see [`put_stream`](crate::Context::put_stream) for what that
 /// does to bytes that are not UTF-8.
+///
+/// ```no_run
+/// # async fn example(client: hatchet_client::Client) -> hatchet_client::Result<()> {
+/// let mut chunks = client.runs().stream("d627fab0-385f-4eb4-98f9-59a783bc8631").await?;
+/// if let Some(Ok(chunk)) = chunks.next().await {
+///     println!("run {} task {}: [{:?}] {}", chunk.run_id, chunk.task_run_id, chunk.index, chunk.payload);
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamChunk {
     /// The run the chunk belongs to. Worth reading when one subscription
@@ -130,6 +140,16 @@ impl OutputStream {
     /// was that error).
     ///
     /// Cancel-safe: dropping the returned future loses nothing.
+    ///
+    /// ```no_run
+    /// # async fn example(client: hatchet_client::Client) -> hatchet_client::Result<()> {
+    /// let mut chunks = client.runs().stream("d627fab0-385f-4eb4-98f9-59a783bc8631").await?;
+    /// while let Some(chunk) = chunks.next().await {
+    ///     print!("{}", chunk?.payload);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn next(&mut self) -> Option<Result<StreamChunk>> {
         self.chunks.recv().await
     }

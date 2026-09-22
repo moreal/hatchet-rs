@@ -16,10 +16,17 @@
 //! [`TasksFilter`], and [`RunHandle::cancel`]/[`WorkflowRunHandle::cancel`]
 //! stop the run a handle names, with a cancelled run reported to a waiter as
 //! its own error ([`Error::RunCancelled`]) rather than an empty-message
-//! failure. Durable tasks are not implemented, and neither is the REST
-//! management API — but run control does not need it, since cancelling,
-//! replaying and inspecting a run are all gRPC here; the repository's README
-//! lists the whole roadmap and the differences from the official Go SDK.
+//! failure. Also here: reading a run's output back — [`Client::runs`]
+//! subscribes to the chunks a handler publishes with
+//! [`Context::put_stream`], by run id ([`RunsClient::stream`]) or, to be
+//! sure of catching the first one, by a metadata pair opened before the
+//! trigger ([`RunsClient::stream_by_metadata`]); the chunks come back in
+//! order as [`StreamChunk`]s, with a skipped one reported rather than
+//! hidden ([`Error::StreamGap`]). Durable tasks are not implemented, and
+//! neither is the REST management API — but run control does not need it,
+//! since cancelling, replaying and inspecting a run are all gRPC here; the
+//! repository's README lists the whole roadmap and the differences from the
+//! official Go SDK.
 //!
 //! The oldest engine this SDK works with is [`MIN_ENGINE_VERSION`].
 //!

@@ -3,7 +3,7 @@
 > **실행하는 에이전트에게:** 이 문서는 단계(P1–P11)별 작업 분해다. 각 단계를 시작할 때 superpowers:writing-plans로 **코드 수준 계획**(파일·테스트 코드·구현 코드·명령)을 `docs/plans/`에 먼저 쓰고, superpowers:subagent-driven-development(권장) 또는 superpowers:executing-plans로 실행한다. 단계마다 합격 기준을 모두 통과하고 보고한 뒤 다음 단계로 간다. 단계 간 이월 사항은 `docs/plans/carryover.md`에 적고, 처리하면 지운다.
 
 - 작성일: 2026-09-22
-- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)**, **P3 완료 (2026-09-22)** — 아래 각 절 참조.
+- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)**, **P3 완료 (2026-09-22)**, **P4 완료 (2026-09-22)**, **P5 완료 (2026-09-22)** — 아래 각 절 참조.
 - 기준선: MVP(H0–H9) 완료. `main`의 `8715526` (`chore(changelog): manage the changelog with Sacho`). 크레이트 `hatchet-client`, `hatchet-proto`, `hatchet-testkit`, `hatchet-integration-tests`, `xtask`.
 - 목표: README "Not yet supported / roadmap"의 **모든 항목**과 `docs/plans/carryover.md`의 `## MVP 이후` **모든 항목**을 마일스톤에 배정해 구현한다. 구현하지 않기로 하는 항목은 이유와 함께 "결정 필요/보류"로 남긴다.
 - 제약: `AGENTS.md`와 동일. 특히 **커뮤니티 Rust SDK(eswolinsky3241, jakubadamw) 코드 참조·복사 금지**, 참고는 공식 Hatchet 저장소 v0.107.0(proto·Go·Python·TypeScript SDK)뿐. proto는 `api-contracts/`에 수정 없이 두고 생성 코드는 커밋한다(사용자에게 `protoc` 불필요). 최소 엔진 v0.80.0. 라이선스 MIT OR Apache-2.0. 게시·태그 푸시·공개 설정 변경은 대표 승인 없이 하지 않는다.
@@ -377,7 +377,9 @@ impl WorkerBuilder { pub fn stream_error_drain(self, timeout: Duration) -> Self;
 
 ---
 
-## P5. 실행 출력 스트림 구독
+## P5. 실행 출력 스트림 구독 — **완료 (2026-09-22)**
+
+> 합격 기준 1–8 전부 통과(기준 6·7은 v0.80.0·v0.107.0 양쪽 실제 엔진, 게이트 없이 같은 결과). 계획과 달라진 점: (1) `StreamChunk`에 `index`·`task_run_id`·`payload` 외에 `run_id`가 더 있다 — 메타데이터 구독은 실행 여럿을 한 스트림에 실어 오므로 `run_id` 없이는 어느 조각이 어느 실행 것인지 알 수 없다. (2) `index`는 `i64`가 아니라 `Option<i64>`다 — 와이어가 `optional int64`이고, `None`인 조각은 정리 없이 즉시 흘린다. (3) 반환 타입은 `impl Stream + '_`가 아니라 `'static`·`Send`·`Unpin`인 이름 있는 구조체 `OutputStream`이다(수명이 핸들에 묶이지 않고, 태스크로 넘길 수 있다) — `tokio_stream::Stream`(= `futures_core::Stream`의 재노출) 하나만 구현하고 새 의존성은 없다. (4) `RunsClient::stream`/`stream_by_metadata`, `RunHandle::stream`, `WorkflowRunHandle::stream` 넷 모두 `async fn`이고 `Result<OutputStream>`을 돌려준다 — 첫 연결을 `OPEN_TIMEOUT`(5초) 안에서 기다리고, Fatal 분류(알 수 없는 실행 id 등)는 그 자리에서 `Err`, 그 밖의 실패는 스트림을 손에 쥔 채 백그라운드 태스크가 재시도한다. (5) 필터는 `event_type == STREAM` 하나뿐이다 — `resource_type`은 보지 않는다(공식 Go와 같은 선택이고, 엔진 구현이 공식 저장소에 없어 `resource_type`을 두 번째 조건으로 걸면 조용히 조각을 잃을 위험이 있었다). (6) 실행 id로 연 구독도 메타데이터 구독도 **둘 다 재연결한다** — 공식 Go는 실행 id 구독을 재연결하지 않는다(의도적 차이, README·AGENTS.md에 기록). (7) `REORDER_BUFFER`는 빌더로 노출하지 않고 상수 **1**이다 — 스파이크(Task 0)에서 한 작업 실행 안의 뒤집힘·중복을 한 번도 관찰하지 못했다(100조각·간격 0 포함); 빈틈 감지는 버퍼 크기와 무관하게 그대로 남는다. (8) `stream_by_metadata`는 계획이 우려한 "V1 엔진에서 지원 안 됨"(공식 Python SDK의 경고) 없이 **v0.80.0·v0.107.0 둘 다에서 동작**했다 — 대체 경로(fallback)를 만들 필요가 없었다. (9) `hangup`은 "출력이 끝났다"는 신호가 아니다 — v0.80.0의 다중 작업 워크플로에서 조각이 하나도 오기 전에 `hangup`이 먼저 온 것을 관찰했다(재구독하면 조각이 따라온다); 그래서 `hangup` 뒤 자동 재구독은 절대 하지 않는다(빈 실행에 다시 구독하면 재시도가 영원히 돈다). (10) 새 의존성·`Cargo.toml`/`Cargo.lock` 변경은 없다.
 
 ### 목표
 `Context::put_stream`이 올리는 조각을 클라이언트에서 순서대로 읽는다. MVP가 `put_stream`만 있고 읽는 쪽이 없어 반쪽인 기능을 닫는다.
@@ -903,7 +905,7 @@ SDK 쪽 스팬 생성·traceparent 전파는 엔진 버전과 무관하다. 엔�
 | 15 | REST: workers, filters, webhooks, logs, metrics, rate limits, tenant | 로드맵 6 | **P9** | Go `features/*`가 부르는 37개 오퍼레이션이 범위. |
 | 16 | REST 생성 전략·크레이트 배치·TLS·base URL·테스트 접근 | 로드맵 6 | **P9** | **직접 작성한 reqwest 클라이언트 + `xtask check-rest` 검증**. 새 크레이트 `hatchet-rest`, `hatchet-client`의 `rest` feature로 연결. base URL은 명시 > 환경변수 > 토큰 클레임. 통합 테스트는 하네스의 8888 매핑 포트. |
 | 17 | 공개 취소 API | 로드맵 6 / 이월 | **P4** | `/v1.AdminService/CancelTasks`(gRPC **존재**). `RunHandle::cancel()`도. **P4 완료.** |
-| 18 | 실행 출력 스트림 구독 | 로드맵 7 | **P5** | `SubscribeToWorkflowEvents` + `event_index` 재정렬 + `hangup`. |
+| 18 | 실행 출력 스트림 구독 | 로드맵 7 | **P5** | `SubscribeToWorkflowEvents` + `event_index` 재정렬 + `hangup`. **P5 완료** — 메타데이터 구독은 두 버전 모두 동작, `event_index`는 두 버전 모두 0-based·정확, `REORDER_BUFFER = 1`, `hangup`은 출력 완료 신호가 아니다. |
 | 19 | OpenTelemetry | 로드맵 8 | **P10** | 선택 feature `otel`. 스팬 이름·속성은 Go와 동일, traceparent는 `additional_metadata["traceparent"]`. |
 | 20 | 구버전 엔진(<v0.80.0): `Listen` v1, 레거시 `slots`, `START_GET_GROUP_KEY` | 로드맵 9 | **P11 — 대표 결정 필요** | **권고: 선택 A**(폴백과 `slots`만, 미검증 표기). `START_GET_GROUP_KEY`와 v0 등록 경로는 하지 않기를 권고. |
 | 21 | gzip 끄기 | 로드맵 10 | **P3** | 공식 이름은 **설정 필드 `DisableGzipCompression`**이고 **환경변수는 존재하지 않는다**(Go/Python/TS 전수 grep). `ClientBuilder::gzip(bool)` + 새 환경변수 `HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION`. |

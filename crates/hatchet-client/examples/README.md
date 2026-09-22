@@ -1,6 +1,6 @@
 # Running the examples against hatchet-lite
 
-These seven examples are runnable `cargo` examples in `hatchet-client`. They
+These eight examples are runnable `cargo` examples in `hatchet-client`. They
 need a real Hatchet engine to talk to; this walkthrough brings up
 `hatchet-lite` v0.107.0 in Docker, points the examples at it, runs each one,
 and cleans up afterwards.
@@ -146,6 +146,15 @@ process via `client.runs().cancel([run_id])`/`handle.cancel()`, or from the
 dashboard — is what exercises `Context::cancelled()`. `Ctrl-C` (or a second
 `Ctrl-C`, if you are not willing to wait out a run still in flight) stops the
 worker either way.
+
+```sh
+cargo run -p hatchet-client --example output_stream
+```
+Expected final line (the run id is different every run):
+`read 5 chunk(s) of run <run id> while it worked; it summarised 5 word(s)`
+(the example subscribes by a metadata tag *before* triggering, which is the
+only way to be sure of catching the first chunk, then prints each chunk's
+index and payload as it arrives)
 
 ## 5. Clean up
 
