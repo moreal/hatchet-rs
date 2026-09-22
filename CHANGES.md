@@ -193,6 +193,53 @@ To be released.
     CEL syntax error. An empty static key is also `Error::InvalidDeclaration`,
     and so is a blank dynamic key expression.
 
+ -  `RunHandle::cancel()` and `WorkflowRunHandle::cancel()` stop the run the
+    handle names. Each is one `CancelTasks` call carrying that run id and
+    nothing else — measured on both supported engine versions: a workflow run
+    id cancels every task of the run that exists when the call arrives, so no
+    lookup of the run's tasks is needed first. A task the engine has not
+    created yet is *not* covered and will still run, so a run that fans out
+    over time may need cancelling more than once. Nothing is handed back,
+    because there would be nothing to check: the engine echoes the ids it was
+    given, and a run that is already over — or an id that names nothing at
+    all — comes back as "cancelled" too. The run's handler sees the
+    cancellation as `Context::cancelled`; a waiter sees
+    `Error::RunCancelled`.
+
+ -  **breaking (behaviour, not signatures):** a run handle now holds a clone
+    of the `Client` it was started from, which is what lets it cancel and
+    wait on its own. No signature changes, and a `Client` is one `Arc`, so
+    the cost is a reference. What changes is lifetime: a handle used to
+    *borrow* the client's subscription, so once the last `Client` clone was
+    dropped, `result()` failed with `Error::ResultStream` however long you
+    waited. That trap is gone — a handle stays usable after the client it
+    came from goes out of scope. Code that relied on the old failure (there
+    is no good reason to) would now wait for the run instead. Nothing leaks:
+    the client's result listener holds no `Client`, so a handle cannot make a
+    reference cycle.
+
+    Before:
+
+    ~~~~ rust
+    let handle = {
+        let client = Client::builder().build()?;
+        task.run_no_wait(&client, &input, RunOpts::default()).await?
+    };
+    // Err(Error::ResultStream(..)): the subscription went with the client.
+    let output = handle.result().await;
+    ~~~~
+
+    After:
+
+    ~~~~ rust
+    let handle = {
+        let client = Client::builder().build()?;
+        task.run_no_wait(&client, &input, RunOpts::default()).await?
+    };
+    // Waits for the run, and can stop it: the handle kept the client alive.
+    let output = handle.result().await?;
+    ~~~~
+
  -  `RunOpts::sticky()` and `RunOpts::desired_worker_id(id)`
     (`TriggerWorkflowRequest.desired_worker_id`, field 8): pin a child run
     (started with `Context::spawn`, `Context::spawn_workflow` or
@@ -375,6 +422,42 @@ To be released.
 
  -  `ShutdownHandle`, for stopping a worker from anywhere.
 
+ -  `WorkerBuilder::stream_error_drain(Duration)`: how long `Worker::run`
+    gives the runs in flight to report when the engine ends the action stream
+    in a way reconnecting cannot fix. Defaults to 30 seconds, the same as
+    `shutdown_grace`, because it is the drain of a graceful shutdown reached
+    by another route. `Duration::ZERO` restores the old behaviour.
+
+ -  **breaking (behaviour):** a fatal stream error no longer drops the runs in
+    flight without reporting them. Only the credential codes still do:
+    `Unauthenticated` and `PermissionDenied` mean nothing this worker says
+    would be accepted over that connection, so its runs are dropped where
+    they stand and no `Unsubscribe` is attempted. Every other fatal end —
+    `InvalidArgument`, `FailedPrecondition`, `NotFound`, `Unimplemented`, or
+    too many unclassified failures in a row — leaves a working connection:
+    the worker unsubscribes at once, keeps heartbeating so the engine does
+    not give it up for dead and hand its runs to someone else, waits up to
+    `stream_error_drain` for the runs to report, asks the stragglers to stop,
+    and only then returns the error. Work that could have been reported was
+    being thrown away in four of the six fatal cases, which is the more
+    expensive of the two mistakes.
+
+    The *classification* of stream errors is unchanged and still matches the
+    official Go SDK (`pkg/client/retry/stream.go:77-79`); what differs is
+    what happens after a fatal one. The Go SDK's listen loop surfaces the
+    error and drops what was in flight, so this is a deliberate difference,
+    in the same spirit as the graceful-shutdown one already listed.
+
+    ~~~~ rust
+    let worker = client
+        .worker("mac-studio-1")
+        .register(&task)
+        // Long runs: give them longer than the default half-minute.
+        .stream_error_drain(Duration::from_secs(120))
+        .build()
+        .await?;
+    ~~~~
+
  -  `Workflow::on_failure(&Task)`: runs a task once, with the workflow's own
     input, when the workflow fails. It is not one of the workflow's tasks — it
     cannot have parents, nothing depends on it, and it maps to
@@ -426,6 +509,65 @@ To be released.
     let workflow = Workflow::new("pipeline").task(&fetch);
     let total: u32 = workflow.run(&client, &input, RunOpts::default()).await?.output(&fetch)?;
     ~~~~
+
+ -  **breaking:** a run that was cancelled now arrives as
+    `Error::RunCancelled { run_id, tasks }` instead of an
+    `Error::RunFailed` whose messages were all empty. Every path that waits
+    for a result can return it: `Task::run`, `RunHandle::result`,
+    `Workflow::run`, `WorkflowRunHandle::result` and `Context::run`. Code
+    that matches on the error has to name the new variant to keep telling a
+    cancellation from a failure — retrying a cancellation would undo
+    someone's decision to stop the run, which is why it is no longer spelled
+    as a failure.
+
+    Before:
+
+    ~~~~ rust
+    match task.run(&client, &input, RunOpts::default()).await {
+        Ok(output) => Ok(output),
+        // A cancellation landed here too, as a failure with an empty message.
+        Err(Error::RunFailed { run_id, errors }) => retry(&run_id, &errors),
+        Err(other) => Err(other),
+    }
+    ~~~~
+
+    After:
+
+    ~~~~ rust
+    match task.run(&client, &input, RunOpts::default()).await {
+        Ok(output) => Ok(output),
+        Err(Error::RunCancelled { run_id, tasks }) => {
+            // Someone stopped it on purpose; do not start it again.
+            Err(Error::RunCancelled { run_id, tasks })
+        }
+        Err(Error::RunFailed { run_id, errors }) => retry(&run_id, &errors),
+        Err(other) => Err(other),
+    }
+    ~~~~
+
+    How the two are told apart, measured on both supported engine versions
+    rather than guessed: the result stream offers nothing else to go on — it
+    has a single event type (`FINISHED`) and its rows carry no status field —
+    so the signal is the shape of a row. A cancelled task is recorded with an
+    `error` the engine never filled in *and* no output. Both halves matter,
+    because cancelling by workflow run id adds a blank-error row for a task
+    that had already succeeded, right next to that task's own success row: on
+    "blank error" alone, a run that finished would have been reported as
+    cancelled. A run that holds both a real failure and a cancelled task is
+    still `Error::RunFailed`, naming only the task that really failed — that
+    is the part someone has to fix, and the cancellation is usually its
+    consequence. This SDK's own worker cannot produce the cancelled shape by
+    failing: it sends a failure message as a JSON string, so even an empty
+    one goes out as `"\"\""`.
+
+ -  The rustdoc for `Concurrency` and `TaskBuilder::cancel_if`, which said a
+    cancellation surfaces as an empty-message `RunFailed`, is corrected, and
+    two things it left open are now measured. A concurrency limit with no
+    `strategy` cancels the run **already under way** and lets the newcomer
+    through. A `cancel_if` condition is a queuing gate, not a stop button: a
+    condition that becomes true after the handler has started does not
+    interrupt it, and `Context::cancelled` does not fire — for a handler that
+    has to be able to stop, cancel the run.
 
  -  `client.rate_limits().put(key, limit, duration)`: creates or raises a
     tenant's static rate-limit allowance (v0 `WorkflowService/PutRateLimit`),

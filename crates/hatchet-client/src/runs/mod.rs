@@ -14,7 +14,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::error::{Error, Result, TaskFailure};
-use crate::runs::listener::RunListener;
 use crate::{Client, RunOpts, Task, Workflow, retry, trigger};
 
 pub(crate) mod bulk;
@@ -75,7 +74,7 @@ impl<I, O> Task<I, O> {
         Ok(RunHandle {
             run_id,
             task_name: self.name().to_string(),
-            listener: client.run_listener().clone(),
+            client: client.clone(),
             _output: PhantomData,
         })
     }
@@ -204,7 +203,7 @@ impl<I, O> Task<I, O> {
             .map(|run_id| RunHandle {
                 run_id,
                 task_name: self.name().to_string(),
-                listener: client.run_listener().clone(),
+                client: client.clone(),
                 _output: PhantomData,
             })
             .collect())
@@ -228,7 +227,7 @@ impl Workflow {
         let run_id = trigger(client, self.name(), input, &opts).await?;
         Ok(WorkflowRunHandle {
             run_id,
-            listener: client.run_listener().clone(),
+            client: client.clone(),
         })
     }
 
@@ -292,7 +291,7 @@ impl Workflow {
             .into_iter()
             .map(|run_id| WorkflowRunHandle {
                 run_id,
-                listener: client.run_listener().clone(),
+                client: client.clone(),
             })
             .collect())
     }
@@ -304,28 +303,28 @@ impl Workflow {
 /// [`result`](RunHandle::result) is awaited, and closed again once nothing is
 /// waiting for anything.
 ///
-/// It does not keep its [`Client`] alive either. The subscription belongs to
-/// the client, so once the last `Client` clone is dropped every
-/// [`result`](RunHandle::result) call fails with [`Error::ResultStream`] and
-/// waiting again will not reconnect — keep a `Client` alive for as long as
-/// anything might wait on this handle. The run itself is unaffected and goes
-/// on in the engine.
+/// It does keep a clone of the [`Client`] it was started from, which is what
+/// lets it wait ([`result`](RunHandle::result)) and cancel
+/// ([`cancel`](RunHandle::cancel)) on its own. A `Client` is one `Arc`, so
+/// that costs a reference — and it means a handle stays usable after the
+/// client it came from goes out of scope. There is no reference cycle: the
+/// client's result listener never holds a `Client` (see `client.rs`).
 #[must_use = "a run handle waits for nothing until `result` is awaited"]
 pub struct RunHandle<O> {
     run_id: String,
     task_name: String,
-    listener: RunListener,
+    client: Client,
     _output: PhantomData<fn() -> O>,
 }
 
-/// Cloning a handle costs a string and a reference; both clones wait on the
+/// Cloning a handle costs two strings and a reference; both clones wait on the
 /// same run.
 impl<O> Clone for RunHandle<O> {
     fn clone(&self) -> Self {
         Self {
             run_id: self.run_id.clone(),
             task_name: self.task_name.clone(),
-            listener: self.listener.clone(),
+            client: self.client.clone(),
             _output: PhantomData,
         }
     }
@@ -346,6 +345,41 @@ impl<O> RunHandle<O> {
     pub fn id(&self) -> &str {
         &self.run_id
     }
+
+    /// Stops this run.
+    ///
+    /// One `CancelTasks` call naming this run. Measured on both supported
+    /// engine versions: a workflow run id cancels every task of that run that
+    /// exists when the call arrives — a task the engine has not created yet
+    /// is *not* covered and will still run, so a run that fans out over time
+    /// may need cancelling more than once.
+    ///
+    /// Cancelling a run that is already over is not an error, and neither is
+    /// cancelling one the engine has never heard of: the engine answers both
+    /// by echoing the id back. There is therefore nothing to check — the
+    /// answer is not proof of effect — and this hands back nothing.
+    ///
+    /// The run's own handler sees the cancellation as
+    /// [`Context::cancelled`](crate::Context::cancelled); a waiter on
+    /// [`result`](RunHandle::result) sees [`Error::RunCancelled`].
+    ///
+    /// ```no_run
+    /// # use hatchet_client::{Client, RunOpts, TaskBuilder};
+    /// # async fn example(client: &Client) -> hatchet_client::Result<()> {
+    /// # let task = TaskBuilder::<(), u32>::new("count")
+    /// #     .handler(|_ctx, _input| async { Ok(1) });
+    /// let run = task.run_no_wait(client, &(), RunOpts::default()).await?;
+    /// run.cancel().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Grpc`] when the call fails.
+    pub async fn cancel(&self) -> Result<()> {
+        cancel_run(&self.client, &self.run_id).await
+    }
 }
 
 impl<O: DeserializeOwned> RunHandle<O> {
@@ -361,11 +395,9 @@ impl<O: DeserializeOwned> RunHandle<O> {
     /// Awaiting it more than once waits again, and a run that has already
     /// finished is answered straight away.
     ///
-    /// **A handle does not keep its [`Client`] alive.** The subscription is
-    /// the client's, so once the last `Client` clone is dropped this fails
-    /// with [`Error::ResultStream`], and waiting again will not reconnect —
-    /// hold on to a `Client` for as long as you mean to wait. (The run is
-    /// unaffected: a later client can wait for the same id.)
+    /// The subscription is the client's, and a handle holds a clone of that
+    /// client, so this goes on working after the `Client` the run was started
+    /// from goes out of scope.
     ///
     /// ```no_run
     /// # use std::time::Duration;
@@ -388,12 +420,16 @@ impl<O: DeserializeOwned> RunHandle<O> {
     /// # Errors
     ///
     /// [`Error::RunFailed`] when a task of the run reported an error,
+    /// [`Error::RunCancelled`] when the run was cancelled before it finished
+    /// — by [`cancel`](RunHandle::cancel), by
+    /// [`RunsClient::cancel`], by a [`Concurrency`](crate::Concurrency) limit
+    /// that cancels rather than queues, or from the dashboard —
     /// [`Error::RunOutput`] when the run produced no output for this task or
     /// its output is not an `O`, and [`Error::ResultStream`] when the
     /// subscription was given up on — the run itself is unaffected by that
     /// last one, and waiting again opens a new subscription.
     pub async fn result(&self) -> Result<O> {
-        let event = self.listener.wait(self.run_id.clone()).await?;
+        let event = self.client.run_listener().wait(self.run_id.clone()).await?;
         output_of(&event, &self.task_name)
     }
 }
@@ -404,14 +440,13 @@ impl<O: DeserializeOwned> RunHandle<O> {
 /// untyped and each output is deserialized on the way out; see
 /// [`WorkflowResult`].
 ///
-/// Like [`RunHandle`], it does not keep its [`Client`] alive: after the last
-/// `Client` clone is dropped, [`result`](WorkflowRunHandle::result) only ever
-/// fails with [`Error::ResultStream`].
+/// Like [`RunHandle`], it holds a clone of the [`Client`] it was started
+/// from, so it can wait and cancel after that client goes out of scope.
 #[must_use = "a run handle waits for nothing until `result` is awaited"]
 #[derive(Clone)]
 pub struct WorkflowRunHandle {
     run_id: String,
-    listener: RunListener,
+    client: Client,
 }
 
 impl fmt::Debug for WorkflowRunHandle {
@@ -428,21 +463,46 @@ impl WorkflowRunHandle {
         &self.run_id
     }
 
-    /// Waits for every task of the run to finish.
+    /// Stops this run.
     ///
-    /// Waits without a time limit, exactly like [`RunHandle::result`], and
-    /// like it needs a live [`Client`]: once the last `Client` clone is
-    /// dropped this only fails, with [`Error::ResultStream`], however long it
-    /// is waited on.
+    /// Exactly [`RunHandle::cancel`], which documents what a run id does and
+    /// does not reach.
+    ///
+    /// ```no_run
+    /// # use hatchet_client::{Client, RunOpts, Workflow};
+    /// # async fn example(client: &Client) -> hatchet_client::Result<()> {
+    /// # let task = hatchet_client::TaskBuilder::<(), ()>::new("t")
+    /// #     .handler(|_ctx, _input| async { Ok(()) });
+    /// # let workflow = Workflow::new("pipeline").task(&task);
+    /// let run = workflow.run_no_wait(client, &(), RunOpts::default()).await?;
+    /// run.cancel().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
-    /// [`Error::RunFailed`] when any task of the run reported an error, and
+    /// [`Error::Grpc`] when the call fails.
+    pub async fn cancel(&self) -> Result<()> {
+        cancel_run(&self.client, &self.run_id).await
+    }
+
+    /// Waits for every task of the run to finish.
+    ///
+    /// Waits without a time limit, exactly like [`RunHandle::result`], and
+    /// like it goes on working after the [`Client`] the run was started from
+    /// goes out of scope.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RunFailed`] when any task of the run reported an error,
+    /// [`Error::RunCancelled`] when the run was cancelled before it finished
+    /// (the same sources as for [`RunHandle::result`]), and
     /// [`Error::ResultStream`] when the subscription was given up on. Reading
     /// an output is what can fail with [`Error::RunOutput`], and that happens
     /// in [`WorkflowResult::output`] rather than here.
     pub async fn result(&self) -> Result<WorkflowResult> {
-        let event = self.listener.wait(self.run_id.clone()).await?;
+        let event = self.client.run_listener().wait(self.run_id.clone()).await?;
         succeeded(&event)?;
         Ok(WorkflowResult {
             run_id: event.workflow_run_id,
@@ -539,29 +599,85 @@ fn listed(results: &[StepRunResult]) -> String {
         .join(", ")
 }
 
-/// Fails if any task of the run reported an error.
+/// Cancels the run called `run_id`, whatever kind of handle asked.
+///
+/// One call, and the answer is discarded: the engine echoes back the ids it
+/// was given — a run that is already over, and even an id that names nothing
+/// at all, come back as "cancelled" (measured on v0.107.0) — so there is
+/// nothing in it a handle could report. Kept in one place so both handles
+/// cancel the same way.
+async fn cancel_run(client: &Client, run_id: &str) -> Result<()> {
+    client.runs().cancel([run_id]).await?;
+    Ok(())
+}
+
+/// Fails if any task of the run reported an error, and tells a cancellation
+/// apart from a failure.
 ///
 /// One failed task fails the whole run, whatever the others did: a workflow
-/// whose last step could not run has not done what it was asked.
+/// whose last step could not run has not done what it was asked. A run with
+/// both a real failure and a cancelled task is reported as the failure — the
+/// cancellation is usually a consequence of it, and the failure is the part
+/// someone has to fix.
 fn succeeded(event: &WorkflowRunEvent) -> Result<()> {
-    let errors: Vec<TaskFailure> = event
-        .results
-        .iter()
-        .filter_map(|result| {
-            result.error.as_ref().map(|message| TaskFailure {
+    let mut errors: Vec<TaskFailure> = Vec::new();
+    let mut cancelled: Vec<String> = Vec::new();
+    for result in &event.results {
+        match result.error.as_deref() {
+            // A message the engine did fill in is a failure, whatever else
+            // the row holds.
+            Some(message) if !message.trim().is_empty() => errors.push(TaskFailure {
                 task_name: result.task_name.clone(),
-                message: message.clone(),
-            })
-        })
-        .collect();
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::RunFailed {
+                message: message.to_string(),
+            }),
+            _ if cancelled_shape(result) => cancelled.push(result.task_name.clone()),
+            // An empty error next to an output is neither: the engine fills
+            // `error` in with the empty string on rows that succeeded too.
+            _ => {}
+        }
+    }
+    if !errors.is_empty() {
+        return Err(Error::RunFailed {
             run_id: event.workflow_run_id.clone(),
             errors,
-        })
+        });
     }
+    if !cancelled.is_empty() {
+        return Err(Error::RunCancelled {
+            run_id: event.workflow_run_id.clone(),
+            tasks: cancelled,
+        });
+    }
+    Ok(())
+}
+
+/// Whether one result records a task the engine **cancelled** rather than one
+/// that failed or succeeded.
+///
+/// The result stream gives nothing else to go on: `WorkflowRunEventType` has
+/// a single value (`FINISHED` —
+/// `api-contracts/dispatcher/dispatcher.proto:419-421`) and `StepRunResult`
+/// carries no status (`:434-444`). What is left is the shape of the row, and
+/// a cancelled task is recorded with an `error` the engine never filled in
+/// *and* no output — measured on both supported engine versions, for an
+/// explicit `CancelTasks` (by workflow run id and by task run id) and for a
+/// concurrency limit that cancels rather than queues.
+///
+/// Both halves are needed. Cancelling by workflow run id adds a blank-error
+/// row for a task that had already *succeeded*, next to that task's real
+/// success row, so "the error is blank" alone would report a finished run as
+/// cancelled; the success row carries its output, and the cancel row carries
+/// none.
+///
+/// This SDK's own worker cannot produce this shape by failing: it sends a
+/// failure message as a JSON string (`worker::events::failed`), so even an
+/// empty one goes out as `"\"\""` — two characters, not none.
+fn cancelled_shape(result: &StepRunResult) -> bool {
+    result.output.is_none()
+        && result
+            .error
+            .as_deref()
+            .is_some_and(|message| message.trim().is_empty())
 }
 
 /// The output a single-task run produced, as `O`.
@@ -779,6 +895,94 @@ mod tests {
                 message: "boom".to_string(),
             }]
         );
+    }
+
+    /// The shape a cancelled run arrives in, verbatim from what a real engine
+    /// sent when a run was cancelled by its task run id.
+    #[test]
+    fn a_blank_error_with_no_output_is_a_cancellation() {
+        let event = event(vec![
+            result("lead", Some(r#"{"ok":true}"#), None),
+            result("hold", None, Some("")),
+        ]);
+        let error = succeeded(&event).unwrap_err();
+        let Error::RunCancelled { run_id, tasks } = &error else {
+            panic!("expected a cancellation: {error:?}")
+        };
+        assert_eq!(run_id, "run-1");
+        assert_eq!(tasks, &["hold".to_string()]);
+    }
+
+    /// Cancelling by *workflow* run id adds a blank-error row for a task that
+    /// had already succeeded, next to that task's own success row. The run is
+    /// still a cancellation, and the task that really finished is not named
+    /// twice for it.
+    #[test]
+    fn a_success_row_and_a_cancel_row_for_one_task_is_still_a_cancellation() {
+        let event = event(vec![
+            result("lead", Some(r#"{"ok":true}"#), None),
+            result("lead", None, Some("")),
+            result("hold", None, Some("")),
+        ]);
+        let error = succeeded(&event).unwrap_err();
+        let Error::RunCancelled { tasks, .. } = &error else {
+            panic!("expected a cancellation: {error:?}")
+        };
+        assert_eq!(tasks, &["lead".to_string(), "hold".to_string()]);
+    }
+
+    /// A real failure outranks a cancellation: the run is reported as the
+    /// failure, and only the task that really failed is named.
+    #[test]
+    fn a_real_failure_next_to_a_cancelled_task_is_a_failure() {
+        let event = event(vec![
+            result("fetch", None, Some("boom")),
+            result("report", None, Some("")),
+        ]);
+        let error = succeeded(&event).unwrap_err();
+        let Error::RunFailed { errors, .. } = &error else {
+            panic!("expected a failure: {error:?}")
+        };
+        assert_eq!(
+            errors,
+            &[TaskFailure {
+                task_name: "fetch".to_string(),
+                message: "boom".to_string(),
+            }]
+        );
+    }
+
+    /// What this SDK's own worker sends for a failure with nothing to say: an
+    /// empty JSON string, which is not empty. A blank-message failure must not
+    /// be reported to waiters as someone's decision to stop the run.
+    #[test]
+    fn a_json_encoded_empty_failure_message_is_a_failure_not_a_cancellation() {
+        let event = event(vec![result("agent-run", None, Some("\"\""))]);
+        let error = succeeded(&event).unwrap_err();
+        let Error::RunFailed { errors, .. } = &error else {
+            panic!("expected a failure: {error:?}")
+        };
+        assert_eq!(errors[0].message, "\"\"");
+    }
+
+    /// The engine fills `error` in with the empty string on rows that
+    /// succeeded, too — it is the missing output that makes a row a
+    /// cancellation.
+    #[test]
+    fn a_blank_error_next_to_an_output_is_neither_a_failure_nor_a_cancellation() {
+        let event = event(vec![result("agent-run", Some(r#"{"pr":null}"#), Some(""))]);
+        succeeded(&event).expect("a row with an output is not a cancellation");
+        let out: Out = output_of(&event, "agent-run").unwrap();
+        assert_eq!(out, Out { pr: None });
+    }
+
+    /// A single-task run's cancellation reaches the same waiter that would
+    /// have read its output.
+    #[test]
+    fn a_cancelled_run_is_reported_before_any_output_is_read() {
+        let event = event(vec![result("agent-run", None, Some(""))]);
+        let error = output_of::<Out>(&event, "agent-run").unwrap_err();
+        assert!(matches!(error, Error::RunCancelled { .. }), "{error:?}");
     }
 
     #[test]

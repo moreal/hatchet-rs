@@ -271,12 +271,17 @@ impl<I, O> TaskBuilder<I, O> {
     /// task was cancelled before its handler ever ran — so the handler's
     /// [`Context::cancelled`](crate::Context::cancelled) token never
     /// triggered either. A caller waiting on the run then gets
-    /// [`Error::RunFailed`](crate::Error::RunFailed), with an empty message
-    /// for the cancelled task. Whether a condition that becomes true *after*
-    /// the handler has started can still interrupt it was not measured —
-    /// do not rely on either answer. For a handler that has to stop what it
-    /// is doing, watch `Context::cancelled`, which a cancellation from the
-    /// dashboard or the API triggers.
+    /// [`Error::RunCancelled`](crate::Error::RunCancelled).
+    ///
+    /// **This is a queuing gate, not a stop button.** A condition that
+    /// becomes true *after* the handler has started does not interrupt it:
+    /// measured on both supported engines, a task that had reported itself
+    /// started ran to completion and its run succeeded, with
+    /// `Context::cancelled` never triggering. For a handler that has to be
+    /// able to stop what it is doing, cancel the run —
+    /// [`RunHandle::cancel`](crate::RunHandle::cancel),
+    /// [`RunsClient::cancel`](crate::RunsClient::cancel), or the dashboard —
+    /// and watch `Context::cancelled`.
     ///
     /// The same pairing rule as [`skip_if`](TaskBuilder::skip_if) applies,
     /// and for the same reason.

@@ -24,7 +24,7 @@ use hatchet_proto::v1;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
 use tokio_util::sync::CancellationToken;
-use tonic::{Request, Status};
+use tonic::{Code, Request, Status};
 
 use crate::declare::{ErasedHandler, Register, WorkflowDef};
 use crate::worker::runner::{Reporter, Runner};
@@ -36,6 +36,13 @@ const DEFAULT_SLOTS: u32 = 100;
 
 /// How long a shutting-down worker waits for the runs in flight by default.
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+/// How long a worker whose action stream failed fatally waits for the runs in
+/// flight to report, unless it says otherwise.
+///
+/// The same 30 seconds as [`DEFAULT_SHUTDOWN_GRACE`], for the same reason: it
+/// is the drain of a graceful shutdown, reached by another route.
+const DEFAULT_STREAM_ERROR_DRAIN: Duration = Duration::from_secs(30);
 
 /// How long the farewell `Unsubscribe` is given, in total.
 ///
@@ -80,6 +87,7 @@ pub struct WorkerBuilder {
     labels: BTreeMap<String, LabelValue>,
     declarations: Vec<WorkflowDef>,
     grace: Duration,
+    stream_error_drain: Duration,
 }
 
 impl fmt::Debug for WorkerBuilder {
@@ -90,6 +98,7 @@ impl fmt::Debug for WorkerBuilder {
             .field("labels", &self.labels)
             .field("declarations", &self.declarations.len())
             .field("shutdown_grace", &self.grace)
+            .field("stream_error_drain", &self.stream_error_drain)
             .finish_non_exhaustive()
     }
 }
@@ -103,6 +112,7 @@ impl WorkerBuilder {
             labels: BTreeMap::new(),
             declarations: Vec::new(),
             grace: DEFAULT_SHUTDOWN_GRACE,
+            stream_error_drain: DEFAULT_STREAM_ERROR_DRAIN,
         }
     }
 
@@ -135,6 +145,43 @@ impl WorkerBuilder {
     #[must_use = "this returns the builder to carry on from"]
     pub fn shutdown_grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
+        self
+    }
+
+    /// How long [`Worker::run`] waits for the runs in flight when the engine
+    /// ends the action stream in a way reconnecting cannot fix. Defaults to 30
+    /// seconds.
+    ///
+    /// Two cases are deliberately different. When the engine refuses this
+    /// worker's credentials (`Unauthenticated` or `PermissionDenied`) nothing
+    /// could be reported over that connection anyway, so the runs are dropped
+    /// at once and this timeout is not used. For every other fatal end —
+    /// `InvalidArgument`, `FailedPrecondition`, `NotFound`, `Unimplemented`,
+    /// or too many unclassified failures in a row — the connection still
+    /// works: the worker unsubscribes, keeps heartbeating, and gives the runs
+    /// in flight up to this long to report before it exits with the error.
+    ///
+    /// [`Duration::ZERO`] asks the runs to stop straight away, which is close
+    /// to what the official Go SDK does (it never drains here).
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # async fn example(client: hatchet_client::Client) -> hatchet_client::Result<()> {
+    /// # let task = hatchet_client::TaskBuilder::<(), ()>::new("t")
+    /// #     .handler(|_ctx, _input| async { Ok(()) });
+    /// let worker = client
+    ///     .worker("mac-studio-1")
+    ///     .register(&task)
+    ///     .stream_error_drain(Duration::from_secs(120))
+    ///     .build()
+    ///     .await?;
+    /// # let _ = worker;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use = "this returns the builder to carry on from"]
+    pub fn stream_error_drain(mut self, timeout: Duration) -> Self {
+        self.stream_error_drain = timeout;
         self
     }
 
@@ -217,6 +264,7 @@ impl WorkerBuilder {
             id: worker_id,
             slots: self.slots,
             grace: self.grace,
+            stream_error_drain: self.stream_error_drain,
             runner: Arc::new(runner),
             shutdown: CancellationToken::new(),
         })
@@ -272,6 +320,7 @@ pub struct Worker {
     id: String,
     slots: u32,
     grace: Duration,
+    stream_error_drain: Duration,
     runner: Arc<Runner>,
     shutdown: CancellationToken,
 }
@@ -283,6 +332,7 @@ impl fmt::Debug for Worker {
             .field("slots", &self.slots)
             .field("in_flight", &self.runner.in_flight())
             .field("shutdown_grace", &self.grace)
+            .field("stream_error_drain", &self.stream_error_drain)
             .field("shutting_down", &self.shutdown.is_cancelled())
             .finish_non_exhaustive()
     }
@@ -309,8 +359,16 @@ impl Worker {
     /// and waits up to [`shutdown_grace`](WorkerBuilder::shutdown_grace) for
     /// the runs in flight — it keeps heartbeating meanwhile, so the engine
     /// does not give the worker up for dead — before it asks the stragglers to
-    /// stop. A fatal stream error drops the runs in flight instead: with the
-    /// connection in that state, nothing could be reported about them anyway.
+    /// stop.
+    ///
+    /// A fatal stream error comes down the same way, with one exception. If
+    /// the engine refused this worker's credentials (`Unauthenticated` or
+    /// `PermissionDenied`), nothing could be reported over that connection, so
+    /// the runs in flight are dropped where they stand and no `Unsubscribe` is
+    /// attempted. Any other fatal end leaves a working connection, so the
+    /// worker unsubscribes and drains for up to
+    /// [`stream_error_drain`](WorkerBuilder::stream_error_drain) before
+    /// returning the error.
     ///
     /// # Cancellation
     ///
@@ -354,12 +412,30 @@ impl Worker {
                 Ok(())
             }
             Err(error) => {
-                tracing::error!(
-                    worker_id = %self.id,
-                    %error,
-                    "the worker's action stream ended for good; dropping the runs in flight",
-                );
-                self.runner.abort_all().await;
+                if refuses_this_worker(&error) {
+                    // Nothing this worker says will be accepted over that
+                    // connection, so there is nothing to drain for.
+                    tracing::error!(
+                        worker_id = %self.id,
+                        %error,
+                        runs = self.runner.in_flight(),
+                        "the engine refused this worker's credentials; dropping the runs in flight",
+                    );
+                    self.runner.abort_all().await;
+                } else {
+                    // The stream is done for, but the connection is not: the
+                    // runs in flight can still report, and dropping work that
+                    // could have been reported is the more expensive mistake.
+                    tracing::error!(
+                        worker_id = %self.id,
+                        %error,
+                        runs = self.runner.in_flight(),
+                        drain = ?self.stream_error_drain,
+                        "the worker's action stream ended for good; draining the runs in flight",
+                    );
+                    self.unsubscribe().await;
+                    self.runner.drain(self.stream_error_drain).await;
+                }
                 Err(error)
             }
         };
@@ -493,6 +569,26 @@ impl ShutdownHandle {
     pub fn shutdown(&self) {
         self.token.cancel();
     }
+}
+
+/// Whether an error that ended the action stream means the engine will not
+/// accept anything else from this worker.
+///
+/// Only the credential codes qualify. Every other fatal end — a bad request,
+/// a worker the engine has forgotten, a missing RPC, or a run of unclassified
+/// failures — leaves a connection that can still carry the reports of the
+/// runs in flight. The *classification* of stream errors is unchanged and
+/// still matches the official Go SDK (`pkg/client/retry/stream.go:77-79`);
+/// what differs is what happens afterwards.
+fn refuses_this_worker(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Grpc(status)
+            if matches!(
+                status.code(),
+                Code::Unauthenticated | Code::PermissionDenied
+            )
+    )
 }
 
 /// Opens one `ListenV2` stream for `worker_id`.
@@ -723,6 +819,30 @@ mod tests {
             .expect("the worker's task panicked")
     }
 
+    /// The whole drain policy turns on this one predicate, so both sides of
+    /// it are pinned — including the fatal codes that are *not* about
+    /// credentials, and the unclassified ones a run of failures gives up on.
+    #[test]
+    fn only_the_credential_codes_mean_nothing_can_be_reported() {
+        for code in [Code::Unauthenticated, Code::PermissionDenied] {
+            let error = Error::from(Status::new(code, "no"));
+            assert!(refuses_this_worker(&error), "{code:?}");
+        }
+        for code in [
+            Code::InvalidArgument,
+            Code::FailedPrecondition,
+            Code::NotFound,
+            Code::Unimplemented,
+            Code::Unknown,
+            Code::Internal,
+        ] {
+            let error = Error::from(Status::new(code, "no"));
+            assert!(!refuses_this_worker(&error), "{code:?}");
+        }
+        // Not every error that ends `run` is a gRPC status.
+        assert!(!refuses_this_worker(&Error::Config("no slots".to_string())));
+    }
+
     /// One shutdown signal is the graceful path: the run in flight finishes
     /// and is reported before `run_until` returns.
     #[tokio::test]
@@ -943,6 +1063,7 @@ mod tests {
             id: "worker-1".to_string(),
             slots: 4,
             grace: DEFAULT_SHUTDOWN_GRACE,
+            stream_error_drain: DEFAULT_STREAM_ERROR_DRAIN,
             runner: Arc::new(Runner::new(
                 "worker-1".to_string(),
                 Some(client.clone()),

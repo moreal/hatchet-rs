@@ -740,6 +740,8 @@ impl Context {
     ///
     /// Those of [`spawn`](Context::spawn), plus
     /// [`Error::RunFailed`](crate::Error::RunFailed) when the child failed,
+    /// [`Error::RunCancelled`](crate::Error::RunCancelled) when the child was
+    /// cancelled before it finished,
     /// [`Error::RunOutput`](crate::Error::RunOutput) when its output is not an
     /// `O`, and [`Error::ResultStream`](crate::Error::ResultStream) when the
     /// subscription the result would have arrived on was given up on.

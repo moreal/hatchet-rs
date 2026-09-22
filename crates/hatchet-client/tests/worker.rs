@@ -561,6 +561,229 @@ async fn an_unauthenticated_stream_ends_the_worker_with_that_error() {
     );
 }
 
+/// An `InvalidArgument` on the action stream is fatal — reconnecting cannot
+/// fix it — but the connection still works, so the runs in flight get to
+/// report before the worker gives up. The official Go SDK drops them; this is
+/// a deliberate difference (see the README).
+#[tokio::test]
+async fn a_non_auth_fatal_stream_error_lets_the_runs_in_flight_report() {
+    let engine = MockEngine::start().await;
+    let gate = Arc::new(Semaphore::new(0));
+    let g = gate.clone();
+    let gated = TaskBuilder::<Value, Value>::new("gated").handler(move |_ctx, _input| {
+        let g = g.clone();
+        async move {
+            g.acquire().await.unwrap().forget();
+            Ok(json!("done"))
+        }
+    });
+    let worker = client_for(&engine)
+        .worker("w")
+        .register(&gated)
+        .build()
+        .await
+        .unwrap();
+    let running = running(&engine, worker).await;
+    engine.push_action(start("in-flight", "dev_gated:gated", json!({})));
+    wait_for_event(
+        &engine,
+        "in-flight",
+        StepActionEventType::StepEventTypeStarted,
+    )
+    .await;
+
+    engine.disconnect_listeners_with(Status::invalid_argument("the engine forgot this worker"));
+
+    // The worker unsubscribes at once and then waits, exactly like a graceful
+    // shutdown.
+    engine.wait_for_calls("Unsubscribe", 1).await;
+    assert!(
+        !running.is_finished(),
+        "the worker must wait for the run in flight"
+    );
+    gate.add_permits(1);
+
+    let error = stopped(running).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Grpc(status) if status.code() == Code::InvalidArgument),
+        "{error:?}"
+    );
+    assert!(
+        has(
+            &engine,
+            "in-flight",
+            StepActionEventType::StepEventTypeCompleted
+        ),
+        "the run reported its outcome before the worker exited"
+    );
+}
+
+/// The other side of the same policy: nothing can be reported over a
+/// connection that refuses this worker's credentials, so the runs are dropped
+/// and no `Unsubscribe` is attempted. (`Unauthenticated` is the same class,
+/// pinned by `an_unauthenticated_stream_ends_the_worker_with_that_error`.)
+#[tokio::test]
+async fn a_permission_denied_stream_drops_the_runs_in_flight() {
+    let engine = MockEngine::start().await;
+    let gate = Arc::new(Semaphore::new(0));
+    let g = gate.clone();
+    let gated = TaskBuilder::<Value, Value>::new("gated").handler(move |_ctx, _input| {
+        let g = g.clone();
+        async move {
+            g.acquire().await.unwrap().forget();
+            Ok(json!("done"))
+        }
+    });
+    let worker = client_for(&engine)
+        .worker("w")
+        .register(&gated)
+        .build()
+        .await
+        .unwrap();
+    let running = running(&engine, worker).await;
+    engine.push_action(start("in-flight", "dev_gated:gated", json!({})));
+    wait_for_event(
+        &engine,
+        "in-flight",
+        StepActionEventType::StepEventTypeStarted,
+    )
+    .await;
+
+    engine.disconnect_listeners_with(Status::permission_denied("no"));
+
+    let error = stopped(running).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Grpc(status) if status.code() == Code::PermissionDenied),
+        "{error:?}"
+    );
+    assert!(
+        engine.calls_to("Unsubscribe").is_empty(),
+        "no unsubscribe when the credentials are the problem"
+    );
+    // The handler is still parked; releasing it must not report anything
+    // either, because its task was dropped.
+    gate.add_permits(1);
+    assert!(
+        !has(
+            &engine,
+            "in-flight",
+            StepActionEventType::StepEventTypeCompleted
+        ),
+        "the run was dropped, not drained"
+    );
+}
+
+/// A drain of zero is the old behaviour, for anyone who wants it back: the
+/// runs are asked to stop at once rather than waited for.
+#[tokio::test(start_paused = true)]
+async fn a_zero_drain_does_not_wait_for_the_runs_in_flight() {
+    let _pin = hatchet_testkit::pin_paused_clock();
+    let engine = MockEngine::start().await;
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let flag = saw_cancel.clone();
+    let parked = TaskBuilder::<Value, Value>::new("parked").handler(move |ctx, _input| {
+        let flag = flag.clone();
+        async move {
+            ctx.cancelled().await;
+            flag.store(true, Ordering::SeqCst);
+            Err(TaskError::non_retryable("asked to stop"))
+        }
+    });
+    let worker = client_for(&engine)
+        .worker("w")
+        .register(&parked)
+        .stream_error_drain(Duration::ZERO)
+        .build()
+        .await
+        .unwrap();
+    let running = running(&engine, worker).await;
+    engine.push_action(start("in-flight", "dev_parked:parked", json!({})));
+    wait_for_event(
+        &engine,
+        "in-flight",
+        StepActionEventType::StepEventTypeStarted,
+    )
+    .await;
+
+    let began = tokio::time::Instant::now();
+    engine.disconnect_listeners_with(Status::not_found("unknown worker"));
+
+    let error = stopped(running).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Grpc(status) if status.code() == Code::NotFound),
+        "{error:?}"
+    );
+    // No waiting: only the second's grace a cancelled handler gets to finish.
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "a zero drain must not wait: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        saw_cancel.load(Ordering::SeqCst),
+        "the run was asked to stop rather than waited for"
+    );
+}
+
+/// The drain is bounded like the shutdown one: a handler that will not finish
+/// is asked to stop when the timeout expires, and the worker still exits with
+/// the error that ended the stream.
+#[tokio::test(start_paused = true)]
+async fn runs_that_outlive_the_stream_error_drain_are_cancelled() {
+    let _pin = hatchet_testkit::pin_paused_clock();
+    let engine = MockEngine::start().await;
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let flag = saw_cancel.clone();
+    let stubborn = TaskBuilder::<Value, Value>::new("stubborn").handler(move |ctx, _input| {
+        let flag = flag.clone();
+        async move {
+            ctx.cancelled().await;
+            flag.store(true, Ordering::SeqCst);
+            Ok(json!(null))
+        }
+    });
+    let worker = client_for(&engine)
+        .worker("w")
+        .stream_error_drain(Duration::from_secs(5))
+        .register(&stubborn)
+        .build()
+        .await
+        .unwrap();
+    let running = running(&engine, worker).await;
+    engine.push_action(start("stubborn", "dev_stubborn:stubborn", json!({})));
+    wait_for_event(
+        &engine,
+        "stubborn",
+        StepActionEventType::StepEventTypeStarted,
+    )
+    .await;
+
+    let began = tokio::time::Instant::now();
+    engine.disconnect_listeners_with(Status::failed_precondition("the engine says no"));
+
+    let error = stopped(running).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Grpc(status) if status.code() == Code::FailedPrecondition),
+        "{error:?}"
+    );
+    assert!(
+        began.elapsed() >= Duration::from_secs(5),
+        "the drain was waited out: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(8),
+        "and no longer than it: {:?}",
+        began.elapsed()
+    );
+    assert!(saw_cancel.load(Ordering::SeqCst));
+    assert!(!has(
+        &engine,
+        "stubborn",
+        StepActionEventType::StepEventTypeCompleted
+    ));
+}
+
 #[tokio::test(start_paused = true)]
 async fn heartbeats_start_immediately_and_repeat_every_four_seconds() {
     let _pin = hatchet_testkit::pin_paused_clock();

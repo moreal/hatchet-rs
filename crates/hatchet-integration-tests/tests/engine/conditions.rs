@@ -781,8 +781,11 @@ async fn a_skipped_leaf_skips_the_on_success_hook() {
 ///
 /// Paired with a `wait_for` sleep long enough that the task cannot have
 /// started on its own, the pushed event ends the run before the handler ever
-/// runs: the awaiting client gets [`Error::RunFailed`] with an empty message,
-/// and the handler's channel stays silent.
+/// runs: the awaiting client gets [`Error::RunCancelled`] naming the task the
+/// engine cancelled, and the handler's channel stays silent. (Before P4 the
+/// same event arrived as `Error::RunFailed` with an empty message; the shape
+/// on the wire is unchanged — `error: Some("")` and no output — and it is the
+/// SDK that now reads it as the cancellation it is.)
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn a_cancel_if_event_ends_the_run_before_the_task_starts() {
@@ -846,16 +849,12 @@ async fn a_cancel_if_event_ends_the_run_before_the_task_starts() {
     let result = finished(outcome).await;
     running.stop().await;
 
-    let Err(Error::RunFailed { errors, .. }) = &result else {
-        panic!("a cancelled task ends the run as a failure: {result:?}");
+    let Err(Error::RunCancelled { tasks, .. }) = &result else {
+        panic!("a cancelled task ends the run as a cancellation: {result:?}");
     };
-    let failure = errors
-        .iter()
-        .find(|failure| failure.task_name == "doomed")
-        .unwrap_or_else(|| panic!("the cancelled task is named: {errors:?}"));
-    assert_eq!(
-        failure.message, "",
-        "an engine-side cancellation carries no message: {errors:?}"
+    assert!(
+        tasks.iter().any(|task| task == "doomed"),
+        "the cancelled task is named: {tasks:?}"
     );
     assert!(
         handler_starts.try_recv().is_err(),

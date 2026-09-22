@@ -240,6 +240,188 @@ async fn a_result_with_an_error_is_a_run_failure() {
     assert_eq!(errors[0].message, "boom");
 }
 
+/// The engine records a task it cancelled with an `error` it never filled in
+/// and no output. That is the only signal there is: the result stream has one
+/// event type (`FINISHED`) and its rows carry no status field.
+#[tokio::test]
+async fn a_cancelled_run_is_its_own_error_not_a_failure() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let task = agent_run("agent-run");
+
+    let (waited, run_id) = together(
+        task.run(&client, &input("hatchet-rs"), RunOpts::default()),
+        async {
+            let run_id = subscribed_run(&engine).await;
+            engine.send_run_event(finished(&run_id, vec![result("agent-run", None, Some(""))]));
+            run_id
+        },
+    )
+    .await;
+
+    let error = waited.unwrap_err();
+    let Error::RunCancelled {
+        run_id: cancelled,
+        tasks,
+    } = &error
+    else {
+        panic!("expected a cancellation, got {error:?}");
+    };
+    assert_eq!(*cancelled, run_id);
+    assert_eq!(tasks, &["agent-run".to_string()]);
+    assert!(error.to_string().contains("cancelled"), "{error}");
+}
+
+/// The rows below are verbatim what a real engine sent (both supported
+/// versions) when a two-task run was cancelled by its **workflow** run id
+/// while its second task was running: the task that had already succeeded
+/// gets a *second* row with a blank error, next to its own success row. So
+/// "every row has a blank error" is not the test — "some row is a cancelled
+/// row and none really failed" is.
+#[tokio::test]
+async fn a_cancelled_workflow_run_is_reported_from_the_engines_own_rows() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let lead = TaskBuilder::<Value, Value>::new("lead")
+        .handler(|_ctx, _input| async move { Ok(json!({"ok": true})) });
+    let hold = TaskBuilder::<Value, Value>::new("hold")
+        .handler(|_ctx, _input| async move { Ok(json!({"ok": true})) })
+        .parent(&lead);
+    let workflow = Workflow::new("pipeline").task(&lead).task(&hold);
+
+    let (waited, run_id) = together(
+        workflow.run(&client, &json!({"repo": "hatchet-rs"}), RunOpts::default()),
+        async {
+            let run_id = subscribed_run(&engine).await;
+            engine.send_run_event(finished(
+                &run_id,
+                vec![
+                    result("lead", Some(r#"{"ok":true}"#), None),
+                    result("lead", None, Some("")),
+                    result("hold", None, Some("")),
+                ],
+            ));
+            run_id
+        },
+    )
+    .await;
+
+    let error = waited.unwrap_err();
+    let Error::RunCancelled {
+        run_id: cancelled,
+        tasks,
+    } = &error
+    else {
+        panic!("expected a cancellation, got {error:?}");
+    };
+    assert_eq!(*cancelled, run_id);
+    assert_eq!(tasks, &["lead".to_string(), "hold".to_string()]);
+}
+
+/// A real failure outranks a cancellation: a run with one of each is reported
+/// as the failure, because that is the part someone has to fix.
+#[tokio::test]
+async fn a_run_with_a_real_failure_and_a_cancelled_task_is_a_failure() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let fetch = TaskBuilder::<Value, Value>::new("fetch")
+        .handler(|_ctx, _input| async move { Ok(json!(null)) });
+    let report = TaskBuilder::<Value, Value>::new("report")
+        .handler(|_ctx, _input| async move { Ok(json!(null)) })
+        .parent(&fetch);
+    let workflow = Workflow::new("pipeline").task(&fetch).task(&report);
+
+    let waited = together(
+        workflow.run(&client, &json!({"repo": "hatchet-rs"}), RunOpts::default()),
+        async {
+            let run_id = subscribed_run(&engine).await;
+            engine.send_run_event(finished(
+                &run_id,
+                vec![
+                    result("fetch", None, Some("boom")),
+                    result("report", None, Some("")),
+                ],
+            ));
+        },
+    )
+    .await
+    .0;
+
+    let error = waited.unwrap_err();
+    let Error::RunFailed { errors, .. } = &error else {
+        panic!("expected a failure, got {error:?}");
+    };
+    assert_eq!(
+        errors.len(),
+        1,
+        "only the task that really failed: {errors:?}"
+    );
+    assert_eq!(errors[0].task_name, "fetch");
+}
+
+/// What this SDK's own worker sends for a failure with nothing to say: the
+/// message is encoded as a JSON string, so an empty one arrives as `"\"\""`.
+/// That must stay a failure — reporting it as a cancellation would tell every
+/// waiter that someone stopped the run on purpose.
+#[tokio::test]
+async fn a_json_encoded_empty_failure_message_stays_a_failure() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let task = agent_run("agent-run");
+
+    let waited = together(
+        task.run(&client, &input("hatchet-rs"), RunOpts::default()),
+        async {
+            let run_id = subscribed_run(&engine).await;
+            engine.send_run_event(finished(
+                &run_id,
+                vec![result("agent-run", None, Some("\"\""))],
+            ));
+        },
+    )
+    .await
+    .0;
+
+    let error = waited.unwrap_err();
+    let Error::RunFailed { errors, .. } = &error else {
+        panic!("expected a failure, got {error:?}");
+    };
+    assert_eq!(errors[0].message, "\"\"");
+}
+
+/// A skipped task is not a cancelled one: its output is the engine's
+/// `{"skipped": true}` marker and it carries no error at all.
+#[tokio::test]
+async fn a_skipped_task_does_not_make_a_run_cancelled() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let fetch = TaskBuilder::<Value, Value>::new("fetch")
+        .handler(|_ctx, _input| async move { Ok(json!(null)) });
+    let report = TaskBuilder::<Value, Value>::new("report")
+        .handler(|_ctx, _input| async move { Ok(json!(null)) })
+        .parent(&fetch);
+    let workflow = Workflow::new("pipeline").task(&fetch).task(&report);
+
+    let waited = together(
+        workflow.run(&client, &json!({"repo": "hatchet-rs"}), RunOpts::default()),
+        async {
+            let run_id = subscribed_run(&engine).await;
+            engine.send_run_event(finished(
+                &run_id,
+                vec![
+                    result("fetch", Some(r#"{"pr":"1"}"#), None),
+                    result("report", Some(r#"{"skipped":true}"#), None),
+                ],
+            ));
+        },
+    )
+    .await
+    .0;
+
+    let result = waited.expect("a skipped task does not fail or cancel the run");
+    assert!(result.was_skipped(&report));
+}
+
 #[tokio::test]
 async fn an_output_of_the_wrong_shape_is_a_run_output_error() {
     let engine = MockEngine::start().await;
@@ -653,31 +835,34 @@ async fn a_short_bulk_answer_keeps_the_ids_it_did_return() {
     assert_eq!(engine.calls_to("BulkTriggerWorkflow").len(), 1);
 }
 
-/// A handle borrows its client's subscription rather than keeping the client
-/// alive, so waiting after the last clone is gone fails — clearly, and without
-/// hanging.
+/// A handle holds a clone of the client it was started from, so a run can
+/// still be waited for after the `Client` in scope is dropped. P4 changed
+/// this: before, the wait failed with `Error::ResultStream`.
 #[tokio::test]
-async fn a_handle_that_outlives_its_client_fails_clearly() {
+async fn a_handle_can_still_wait_after_its_client_is_dropped() {
     let engine = MockEngine::start().await;
-    let client = client_for(&engine);
     let task = agent_run("agent-run");
+    let handle = {
+        let client = client_for(&engine);
+        task.run_no_wait(&client, &input("hatchet-rs"), RunOpts::default())
+            .await
+            .expect("the trigger succeeds")
+        // The only clone there is goes out of scope here.
+    };
 
-    let handle = task
-        .run_no_wait(&client, &input("hatchet-rs"), RunOpts::default())
-        .await
-        .unwrap();
-    // The only clone there is.
-    drop(client);
+    let (waited, _) = together(handle.result(), async {
+        let run_id = subscribed_run(&engine).await;
+        engine.send_run_event(produced(&run_id, "agent-run", r#"{"pr":"42"}"#));
+    })
+    .await;
 
-    let error = tokio::time::timeout(NEVER, handle.result())
-        .await
-        .expect("a handle whose client is gone must fail rather than wait for ever")
-        .expect_err("nothing is left to answer it");
-
-    assert!(matches!(error, Error::ResultStream(_)), "{error:?}");
-    // The run was triggered all the same, and nothing subscribed to it.
+    assert_eq!(
+        waited.unwrap(),
+        Out {
+            pr: Some("42".to_string())
+        }
+    );
     assert_eq!(engine.calls_to("TriggerWorkflow").len(), 1);
-    assert!(engine.calls_to("SubscribeToWorkflowRuns").is_empty());
 }
 
 #[tokio::test]
@@ -1192,4 +1377,75 @@ async fn details_of_a_blank_run_id_is_an_invalid_argument_and_makes_no_call() {
     let error = client.runs().details("  ").await.unwrap_err();
     assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
     assert!(engine.calls_to("GetRunDetails").is_empty());
+}
+
+/// A handle cancels its own run with one call naming exactly that run, and a
+/// waiter then sees the cancellation rather than a failure. Measured on both
+/// supported engines: a workflow run id is enough — no lookup of the run's
+/// tasks first.
+#[tokio::test]
+async fn a_handle_cancels_its_own_run_and_the_waiter_is_told() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let task = agent_run("agent-run");
+    let handle = task
+        .run_no_wait(&client, &input("hatchet-rs"), RunOpts::default())
+        .await
+        .expect("the trigger succeeds");
+    let run_id = handle.id().to_string();
+
+    tokio::time::timeout(NEVER, handle.cancel())
+        .await
+        .expect("cancel answers")
+        .expect("the mock engine accepts it");
+
+    let requests = engine.requests_to::<v1::CancelTasksRequest>("CancelTasks");
+    assert_eq!(requests.len(), 1, "one call, naming the run");
+    assert_eq!(requests[0].external_ids, vec![run_id.clone()]);
+    assert!(requests[0].filter.is_none(), "a handle names its own run");
+    assert!(
+        engine.calls_to("GetRunDetails").is_empty(),
+        "no lookup first"
+    );
+
+    let (waited, _) = together(handle.result(), async {
+        let subscribed = subscribed_run(&engine).await;
+        assert_eq!(subscribed, run_id, "the handle waits for its own run");
+        engine.send_run_event(finished(
+            &subscribed,
+            vec![result("agent-run", None, Some(""))],
+        ));
+    })
+    .await;
+
+    let error = waited.unwrap_err();
+    let Error::RunCancelled {
+        run_id: cancelled, ..
+    } = &error
+    else {
+        panic!("expected a cancellation, got {error:?}");
+    };
+    assert_eq!(*cancelled, run_id);
+}
+
+/// The same for a workflow's handle, which cancels the whole run.
+#[tokio::test]
+async fn a_workflow_handle_cancels_its_own_run() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let workflow = Workflow::new("pipeline").task(&agent_run("lead"));
+    let handle = workflow
+        .run_no_wait(&client, &input("hatchet-rs"), RunOpts::default())
+        .await
+        .expect("the trigger succeeds");
+    let run_id = handle.id().to_string();
+
+    tokio::time::timeout(NEVER, handle.cancel())
+        .await
+        .expect("cancel answers")
+        .expect("the mock engine accepts it");
+
+    let requests = engine.requests_to::<v1::CancelTasksRequest>("CancelTasks");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].external_ids, vec![run_id]);
 }

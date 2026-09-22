@@ -65,12 +65,12 @@ impl StickyStrategy {
 ///
 /// Set a [`strategy`](Concurrency::strategy) if runs beyond the limit should
 /// *wait*: without one the engine applies its own default, and that default
-/// does not queue. Observed against `hatchet-lite`: with
-/// [`max_runs(1)`](Concurrency::max_runs), no strategy and two runs sharing a
-/// key, one of the two ended as
-/// [`Error::RunFailed`](crate::Error::RunFailed) with an empty message —
-/// cancelled rather than queued (which of the two it was, was not
-/// determined). With
+/// does not queue. Observed against `hatchet-lite`, on both supported engine
+/// versions: with [`max_runs(1)`](Concurrency::max_runs), no strategy and two
+/// runs sharing a key, the run **already under way** was cancelled and the
+/// newcomer went through — the cancelled one ending as
+/// [`Error::RunCancelled`](crate::Error::RunCancelled) for its waiter, and
+/// its handler seeing [`Context::cancelled`](crate::Context::cancelled). With
 /// [`ConcurrencyLimitStrategy::GroupRoundRobin`] the second run waits for the
 /// first and then runs.
 ///
@@ -119,9 +119,10 @@ impl Concurrency {
     ///
     /// Leaving this unset leaves the choice to the engine, which cancels
     /// rather than queues: observed against `hatchet-lite`, the run that lost
-    /// ended as [`Error::RunFailed`](crate::Error::RunFailed) with an empty
-    /// message. [`ConcurrencyLimitStrategy::GroupRoundRobin`] is the strategy
-    /// that makes a run wait its turn.
+    /// was the one already under way, and it ended as
+    /// [`Error::RunCancelled`](crate::Error::RunCancelled) for its waiter.
+    /// [`ConcurrencyLimitStrategy::GroupRoundRobin`] is the strategy that
+    /// makes a run wait its turn.
     pub fn strategy(mut self, strategy: ConcurrencyLimitStrategy) -> Self {
         self.strategy = Some(strategy);
         self

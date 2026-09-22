@@ -152,6 +152,34 @@ mod tests {
         assert!(event.event_timestamp.is_some());
     }
 
+    /// A blank message is how the *engine* records a task it cancelled, and
+    /// the client side tells a cancellation from a failure by exactly that
+    /// shape (`crate::runs::cancelled_shape`). Encoding the message as a JSON
+    /// string is what keeps the two apart: a failure with nothing to say goes
+    /// out as `"\"\""`, which is not blank, so it is never mistaken for
+    /// someone's decision to stop the run. Pinned here because that safety
+    /// now rests on it.
+    #[test]
+    fn a_blank_failure_message_is_never_sent_blank() {
+        for blank in ["", "   ", "\n"] {
+            let event = failed(&action(), "worker-1", &TaskError::new(blank));
+            assert_eq!(
+                event.event_payload,
+                Value::String(blank.to_string()).to_string(),
+                "{blank:?}"
+            );
+            assert!(
+                !event.event_payload.trim().is_empty(),
+                "a blank message must not go out blank: {:?}",
+                event.event_payload
+            );
+        }
+        assert_eq!(
+            failed(&action(), "worker-1", &TaskError::new("")).event_payload,
+            "\"\"",
+        );
+    }
+
     #[test]
     fn non_retryable_failures_say_so() {
         let event = failed(

@@ -86,12 +86,52 @@ pub enum Error {
     Json(String),
 
     /// A run that was waited for finished with at least one failed task.
+    ///
+    /// A run that was *cancelled* is [`Error::RunCancelled`] instead, except
+    /// when something in it really failed as well: a run with one of each is
+    /// reported here, because the failure is the part that needs fixing.
     #[error("workflow run {run_id} failed: {}", failures(.errors))]
     RunFailed {
         /// The run that failed.
         run_id: String,
         /// Every task of that run that reported an error.
         errors: Vec<TaskFailure>,
+    },
+
+    /// A run that was waited for was cancelled before it finished: by
+    /// [`RunsClient::cancel`](crate::RunsClient::cancel), by
+    /// [`RunHandle::cancel`](crate::RunHandle::cancel), by a
+    /// [`Concurrency`](crate::Concurrency) limit that cancels rather than
+    /// queues, or from the dashboard.
+    ///
+    /// Told apart from [`Error::RunFailed`] by what the engine records for a
+    /// cancelled task: an `error` it never filled in (the empty string) and
+    /// no output at all. That is the only signal there is — the result stream
+    /// has one event type (`FINISHED`) and its rows carry no status field —
+    /// and it was measured on both supported engine versions, for an explicit
+    /// `CancelTasks` and for a concurrency limit. A run whose tasks both
+    /// failed and were cancelled is reported as [`Error::RunFailed`] instead.
+    ///
+    /// ```
+    /// use hatchet_client::Error;
+    ///
+    /// fn report(result: Result<u32, Error>) {
+    ///     match result {
+    ///         Ok(count) => println!("counted {count}"),
+    ///         // Not a failure: someone stopped it on purpose. Retrying
+    ///         // would undo their decision.
+    ///         Err(Error::RunCancelled { run_id, .. }) => println!("{run_id} was stopped"),
+    ///         Err(other) => println!("failed: {other}"),
+    ///     }
+    /// }
+    /// ```
+    #[error("workflow run {run_id} was cancelled{}", cancelled(.tasks))]
+    RunCancelled {
+        /// The run that was cancelled.
+        run_id: String,
+        /// The tasks of that run the engine recorded as cancelled, as
+        /// declared. Empty when the engine named none.
+        tasks: Vec<String>,
     },
 
     /// A finished run's output is not there, or does not deserialize into the
@@ -233,6 +273,14 @@ fn failures(errors: &[TaskFailure]) -> String {
         .join("; ")
 }
 
+/// `" (cancelled: a, b)"`, or nothing when the engine named no tasks.
+fn cancelled(tasks: &[String]) -> String {
+    if tasks.is_empty() {
+        return String::new();
+    }
+    format!(" (cancelled: {})", tasks.join(", "))
+}
+
 /// Joins an error's message with the messages of its whole `source()` chain,
 /// separated by `": "`, so the underlying cause is not lost behind a generic
 /// top-level message (e.g. tonic's "transport error").
@@ -309,6 +357,29 @@ mod tests {
             error.to_string(),
             "workflow run run-1 failed: fetch: boom; report: no input"
         );
+    }
+
+    #[test]
+    fn a_cancelled_run_names_the_tasks_the_engine_recorded() {
+        let error = Error::RunCancelled {
+            run_id: "run-1".to_string(),
+            tasks: vec!["fetch".to_string(), "report".to_string()],
+        };
+        assert_eq!(
+            error.to_string(),
+            "workflow run run-1 was cancelled (cancelled: fetch, report)"
+        );
+    }
+
+    /// The engine can cancel a run before it has any task to name, and the
+    /// message must still read as a sentence.
+    #[test]
+    fn a_cancelled_run_with_no_named_tasks_still_reads() {
+        let error = Error::RunCancelled {
+            run_id: "run-1".to_string(),
+            tasks: Vec::new(),
+        };
+        assert_eq!(error.to_string(), "workflow run run-1 was cancelled");
     }
 
     #[test]
