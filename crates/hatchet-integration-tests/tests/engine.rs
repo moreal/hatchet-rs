@@ -20,7 +20,13 @@ mod conditions;
 mod declaration;
 #[path = "engine/harness.rs"]
 mod harness;
+#[path = "engine/idempotency.rs"]
+mod idempotency;
 #[path = "engine/lifecycle.rs"]
 mod lifecycle;
+#[path = "engine/rate_limits.rs"]
+mod rate_limits;
 #[path = "engine/scheduling.rs"]
 mod scheduling;
+#[path = "engine/sticky.rs"]
+mod sticky;

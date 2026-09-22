@@ -242,10 +242,8 @@ struct Containers {
 impl Engine {
     /// The version the engine reports over `Dispatcher/GetVersion`.
     ///
-    /// No current test reads this, but a future one gating an assertion on
-    /// the engine version (v0.80.0 vs. v0.107.0 behave differently in a few
-    /// places already documented on the client) will need it.
-    #[allow(dead_code, reason = "kept for tests that branch on the engine version")]
+    /// Used by tests that branch on the engine version (v0.80.0 vs. v0.107.0
+    /// behave differently in a few places already documented on the client).
     pub fn version(&self) -> &str {
         &self.reported_version
     }
@@ -267,13 +265,20 @@ impl Engine {
     /// Panics if the token or address do not make a valid configuration,
     /// which would be a harness bug, or if called outside a tokio runtime.
     pub fn client(&self, namespace: &str) -> Client {
+        self.client_builder(namespace)
+            .build()
+            .expect("the harness token and address make a valid client")
+    }
+
+    /// A [`ClientBuilder`] for `namespace`, pre-filled with the harness's
+    /// token and address, for a test that needs to change something [`client`](Engine::client)
+    /// does not expose (e.g. `gzip(false)`).
+    pub fn client_builder(&self, namespace: &str) -> hatchet_client::ClientBuilder {
         Client::builder()
             .token(self.token.as_str())
             .host_port(self.grpc_host_port.as_str())
             .namespace(namespace)
             .tls(TlsStrategy::None)
-            .build()
-            .expect("the harness token and address make a valid client")
     }
 
     /// Removes both containers (and, with them, the network). Idempotent.

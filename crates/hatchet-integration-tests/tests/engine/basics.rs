@@ -496,3 +496,57 @@ async fn drain(attempts: &mut mpsc::UnboundedReceiver<u32>) -> Vec<u32> {
     }
     seen
 }
+
+/// P3 gzip smoke test: a client that does not compress its requests still
+/// registers and runs a task. `hatchet-lite` accepts uncompressed gRPC on
+/// both supported versions — the header-level assertion that gzip is really
+/// off (and that the response side still accepts it) lives in the mock-engine
+/// tests already, since only a real transport gets in the way of reading
+/// request headers back out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Docker"]
+async fn a_client_with_gzip_turned_off_still_works() {
+    let engine = harness::engine().await;
+    let namespace = harness::namespace("no-gzip");
+    let client = engine
+        .client_builder(&namespace)
+        .gzip(false)
+        .build()
+        .expect("the client builds");
+    let greet = greet();
+
+    let worker = harness::within(
+        "registering the worker",
+        client
+            .worker(format!("worker-{namespace}"))
+            .slots(2)
+            .register(&greet)
+            .build(),
+    )
+    .await
+    .expect("the worker registers with the engine");
+    let running = harness::spawn(worker);
+
+    let greeted = harness::within(
+        "the standalone run",
+        greet.run(
+            &client,
+            &Greeting {
+                name: "no-gzip".to_string(),
+            },
+            RunOpts::default(),
+        ),
+    )
+    .await
+    .expect("the run succeeds even without request compression");
+
+    assert_eq!(
+        greeted,
+        Greeted {
+            message: "hello, no-gzip".to_string(),
+            length: 7,
+        }
+    );
+
+    running.stop().await;
+}
