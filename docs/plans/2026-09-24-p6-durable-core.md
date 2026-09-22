@@ -1152,79 +1152,98 @@ P1–P5의 교훈이 그대로 걸린다: **수용 ≠ 동작**, **부정 증명
 
 > **채우는 규칙:** 관찰만 적는다. 돌리지 못한 칸은 `미실측`. **수용(`요청이 거부되지 않았다`)과 동작(`완료가 왔다`)을 절대 한 줄에 섞지 않는다.** 결론 (a)–(i)는 뒤 태스크가 근거로 삼으므로 **관찰에서 곧바로 따라 나오는 것만** 적는다.
 
+> **실측 환경:** `crates/hatchet-integration-tests/tests/engine/spike_p6.rs`(태스크 끝에 삭제), 원시 `V1Dispatcher.DurableTask` 호출. 워크플로는 `CreateTaskOpts{is_durable: true, slot_requests: {"durable": 1}}`, 워커는 `Register{slot_config: {"default": 10, "durable": 1000}}`. 프로브 A–F는 계획대로, **G·H는 D와 F가 놀라운 값을 내서 더한 판별 프로브**다. 두 버전을 각각 별도 프로세스(별도 엔진)로 돌렸다.
+
+> **배선에서 먼저 배운 것(스파이크 두 번을 날린 값이다 — Task 2가 그대로 걸린다):**
+> **`DurableTask`는 보낼 말이 생기기 전에는 응답 헤더를 주지 않는다.** 요청을 하나도 큐에 넣지 않은 채 `durable_task(..)`의 future를 await하면 영영 돌아오지 않는다(30초 예산으로 두 번 확인). `register_worker`를 **요청 스트림에 먼저 넣고** 그 다음에 응답을 기다려야 한다. `ListenV2`도 같다(배정할 액션이 생길 때까지 헤더가 없다).
+
 ### Probe A — sleep 한 바퀴
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| `DurableTask`가 응답 헤더를 준 시각 | | |
-| `register_worker`에 응답이 오는가 / 지연 | | |
-| 첫 `wait_for_ack`의 `node_id` / `branch_id` / `invocation_count` | | |
-| 두 번째 `wait_for_ack`의 `node_id` | | |
-| `entry_completed`가 온 시각(요청 대비) | | |
-| `entry_completed.payload` 원문 | | |
-| `label`을 채운 요청이 받아들여지는가 | | |
+| `DurableTask`가 응답 헤더를 준 시각 | 첫 요청(`register_worker`)을 큐에 넣고 **5.3 ms** 뒤. 요청 없이는 주지 않는다 | 약 5 ms, 같음 |
+| `register_worker`에 응답이 오는가 / 지연 | 온다. `DurableTaskResponseRegisterWorker{worker_id: <보낸 것과 같은 id>}`, 헤더와 같은 5 ms 안 | 온다, 같은 모양 |
+| 첫 `wait_for_ack`의 `node_id` / `branch_id` / `invocation_count` | `node_id: 1`, `branch_id: 1`, `invocation_count: 1` (요청 후 31 ms) | 같음 (요청 후 6.5 ms) |
+| 두 번째 `wait_for_ack`의 `node_id` | `node_id: 2` (`branch_id: 1` 그대로) | 같음 |
+| `entry_completed`가 온 시각(요청 대비) | 6초 sleep에 **7.52 s** / 두 번째 7.01 s | **6.30 s** / 6.99 s |
+| `entry_completed.payload` 원문 | `{"CREATE": {"sleep:6000ms": [{"sleep_duration": "6000ms"}]}}` | 같은 문자열 |
+| `label`을 채운 요청이 받아들여지는가 | 받아들인다(`label: Some("second sleep")`로 보낸 요청이 평소대로 ack되었다). 응답에는 `label`이 없으므로 **쓰였는지는 관찰하지 못했다** | 같음 |
 
 ### Probe B — memo
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 첫 `memo_ack`의 `ref` / `memo_already_existed` / `payload` | | |
-| `complete_memo` 전에 memo 노드의 `entry_completed`가 오는가 | | |
-| `complete_memo` 뒤에 오는가 | | |
-| 두 번째 `memo_ack`의 `node_id`(새 노드인가) / `already_existed` / payload 원문 | | |
-| `payload`를 실어 보낸 `memo`의 동작 | | |
+| 첫 `memo_ack`의 `ref` / `memo_already_existed` / `payload` | `node=1 branch=1 invocation=1` / `false` / `None` | 같음 |
+| `complete_memo` 전에 memo 노드의 `entry_completed`가 오는가 | **10초 안에 오지 않았다** | 오지 않았다 |
+| `complete_memo` 뒤에 오는가 | **10초 안에 오지 않았다** | 오지 않았다 |
+| 두 번째 `memo_ack`의 `node_id`(새 노드인가) / `already_existed` / payload 원문 | **새 노드 `node=2`** / `false` / `None` — 같은 invocation 안에서는 같은 키를 다시 물어도 **노드가 하나 더 생기고 값이 돌아오지 않는다** | 같음 |
+| `payload`를 실어 보낸 `memo`의 동작 | ack `node=3`, `already_existed: false`, `memo_result_payload: Some({"amount":7})`, **그리고 곧바로 그 노드의 `entry_completed`**(같은 바이트) | 같음 |
 
 ### Probe C — 이벤트 대기의 페이로드
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| `wait_for_ack`의 ref | | |
-| 이벤트를 push한 뒤 완료까지 | | |
-| `entry_completed.payload` **원문 전체** | | |
-| 바깥 키 철자 / 안쪽 키가 네임스페이스 붙은 쪽인가 | | |
-| push한 값이 페이로드에 들어 있는가 (P2의 작업 조건과 다른가) | | |
+| `wait_for_ack`의 ref | variant 1 `node=1 branch=1 invocation=1`, variant 2 `node=2` | 같음 |
+| 이벤트를 push한 뒤 완료까지 | 21 ms / 35 ms | 25 ms / (같은 자릿수) |
+| `entry_completed.payload` **원문 전체** | variant 1: `{"CREATE": {"approve": [{"by": "spike", "amount": 42}]}}`<br>variant 2: `{"CREATE": {"it-spikec-vdmcq0_approve": [{"by": "spike-2", "amount": 7}]}}` | 같은 모양 (`it-spikec-oaz9hz_…`) |
+| 바깥 키 철자 / 안쪽 키가 네임스페이스 붙은 쪽인가 | 바깥은 `CREATE`. 안쪽 키는 **우리가 보낸 `readable_data_key` 그대로**다 — 네임스페이스를 안 붙여 보내면 안 붙은 채로(`approve`), 붙여 보내면 붙은 채로 돌아온다. `user_event_key`(네임스페이스가 붙는 쪽)는 페이로드에 나타나지 않는다 | 같음 |
+| push한 값이 페이로드에 들어 있는가 (P2의 작업 조건과 다른가) | **들어 있다.** 배열의 항목이 push한 본문 그대로다 → **P2의 작업 조건과 다르다** | **들어 있다** |
 
-### Probe D — 재연결
+### Probe D — 재연결 (`worker_status`를 **한 번만** 보냈을 때)
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| `worker_status` **없이** 새 스트림에 완료가 오는가 / 지연 | | |
-| `worker_status` **보내고** 오는가 / 지연 | | |
+| `worker_status` **없이** 새 스트림에 완료가 오는가 / 지연 | **오지 않았다**(6초 sleep, 45초 관찰) | 오지 않았다 |
+| `worker_status` **보내고** 오는가 / 지연 | **오지 않았다.** 새 스트림을 열고 `register_worker` 직후 대기 항목을 실은 `worker_status`를 한 번 보냈는데 45초 동안 아무 프레임도 오지 않았다 | 오지 않았다 |
+
+### Probe G — 재연결 (판별 프로브: `worker_status`를 **1초마다**)
+
+| 관찰 | v0.107.0 | v0.80.0 |
+|---|---|---|
+| 1초 주기 `worker_status`로 완료가 오는가 | **온다.** 20초 sleep이 **21.04 s**에 `entry_completed`로 왔고 ref는 **끊기기 전의 그 노드**(`node=1 branch=1 invocation=1`), payload도 온전하다 | **온다**, 21.04 s |
+| 같은 `wait_for`를 새 스트림에서 다시 보내면 | **재생이 아니다 — 새 노드(`node=2`)가 생기고** 20초를 다시 기다려 완료된다 | 같음 |
 
 ### Probe E — 재실행과 NONDETERMINISM
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 워커가 죽고 재배정까지 걸린 시간 | | |
-| 두 번째 배정의 `durable_task_invocation_count` | | |
-| 재생한 memo가 첫 invocation의 값을 돌려주는가 | | |
-| 어긋난 요청에 대한 응답의 모양(`error_type`·`ref`·메시지 원문) | | |
-| 그 뒤 스트림이 살아 있는가 | | |
-| 이미 끝난 sleep 노드가 재생에서 즉시 완료되는가 | | |
+| 워커가 죽고 재배정까지 걸린 시간 | **29.40 s** (Probe H의 같은 측정 30.17 s) | **28.66 s** (Probe H 29.02 s) |
+| 두 번째 배정의 `durable_task_invocation_count` | `Some(2)`. **첫 배정은 `Some(1)`이다**(없지 않다). 재배정된 액션은 `retry_count = 1`도 함께 온다(`retries: 0`인데도) | 같음 |
+| 재생한 memo가 첫 invocation의 값을 돌려주는가 | **돌려준다.** `already_existed: true`, `memo_result_payload: Some({"value": "first invocation"})` — 곧 `complete_memo`는 기록되었고 **같은 invocation 안에서만 보이지 않았던 것**이다 | 같음 |
+| 어긋난 요청에 대한 응답의 모양(`error_type`·`ref`·메시지 원문) | `Error(DurableTaskErrorResponse{ ref: {task, invocation_count: 2, branch_id: 1, node_id: 3}, error_type: Nondeterminism, error_message: "non-determinism error in task <task id> at node 3:1\n  expected: sleep(10m0s)\n  received: memo" })` | 같은 `error_type`·같은 ref 모양, **메시지 문구만 다르다**: `"… at node 3:1\n  expected: waitFor(sleep(600000ms))\n  received: memo"` |
+| 그 뒤 스트림이 살아 있는가 | **살아 있다.** 이어서 `worker_status`와 또 다른 어긋난 `memo`를 보냈더니 같은 오류가 한 번 더 왔고 스트림은 닫히지 않았다 | 같음 |
+| 이미 끝난 sleep 노드가 재생에서 즉시 완료되는가 | **즉시 완료된다.** 같은 조건을 그대로 다시 보내니 `wait_for_ack{node=2, invocation=2}` 뒤 **63.6 ms** 만에 원래의 sleep 페이로드로 `entry_completed` | **5.4 ms** |
 
 ### Probe F — 분기 지원과 동시 대기
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| `wait_for` 둘을 연달아 보냈을 때의 ack 둘(node id) | | |
-| 완료가 둘 다 오는가 / 순서 | | |
-| `worker_status`에 대한 응답(또는 침묵) | | |
-| `evict_invocation`에 대한 응답 | | |
-| `server_evict`를 관찰했는가 / 모양 | | |
-| `Unimplemented`가 나는 분기 | | |
+| `wait_for` 둘을 연달아 보냈을 때의 ack 둘(node id) | 둘 다 ack된다 — `node=1`, `node=2` | 같음 |
+| 완료가 둘 다 오는가 / 순서 | **둘 다 온다.** 6초 것이 6.78 s에, 12초 것이 그 6.01 s 뒤에 — **노드 순서대로** | 같음(6.84 s, +6.00 s) |
+| `worker_status`에 대한 응답(또는 침묵) | 대기 항목이 빈 `worker_status`에는 **침묵**(8초 관찰) | 침묵 |
+| `evict_invocation`에 대한 응답 | `EvictionAck{invocation_count, durable_task_external_id}` | **Probe F에서는 미실측**(바로 앞의 `trigger_runs`가 스트림을 이미 죽였다). **Probe H에서 깨끗한 스트림으로 다시 재니 `EvictionAck`가 온다** |
+| `trigger_runs`에 대한 응답 | `TriggerRunsAck{durable_task_external_id, invocation_count, run_entries: [{node_id: 3, branch_id: 1, workflow_run_external_id}]}` — **노드를 하나 쓴다** | **스트림이 죽는다**: `Internal: An internal error occurred` 뒤 스트림 종료 |
+| `server_evict`를 관찰했는가 / 모양 | **관찰하지 못했다**(A–H 어느 프로브에서도 한 번도) | 관찰하지 못했다 |
+| `Unimplemented`가 나는 분기 | 없다 | 없다 (`trigger_runs`는 `Unimplemented`가 아니라 `Internal`이다) |
+
+### Probe H — `server_evict` 유발 시도와 깨끗한 스트림의 `evict_invocation` (판별 프로브)
+
+| 관찰 | v0.107.0 | v0.80.0 |
+|---|---|---|
+| invocation 1의 스트림을 **열어 둔 채** 하트비트만 끊고 invocation 2가 다른 워커에 배정된 뒤 20초 동안 그 낡은 스트림에 온 것 | **아무것도 오지 않았다**(`server_evict` 없음) | 아무것도 오지 않았다 |
+| 아무것도 건드리지 않은 스트림에서 `evict_invocation` | `EvictionAck{invocation_count: 2, …}`, 3.6 ms | `EvictionAck`, 0.8 ms |
 
 ### 결론 (뒤 태스크가 이 줄들을 근거로 삼는다)
 
-- **(a) ref 값의 규칙** — `node_id`는 (0부터 / 1부터), `branch_id`는 (항상 0 / …). → 목의 기본 규칙(`DurableReplies::next_ref`)이 같은 규칙을 쓰고, `DurableEvent`·`Error::Nondeterminism`의 rustdoc이 이 사실을 적는다. **SDK는 어느 쪽이든 값을 만들지 않는다**(「Corrections」 1번은 관찰과 무관하게 성립한다).
-- **(b) memo 노드의 완료** — (온다 / 오지 않는다). 오면 `DurableStream`의 TTL 버퍼가 그것을 받아 만료시키는 경로가 **실제로 쓰이므로** Task 2의 버퍼 테스트가 회귀 테스트가 된다. 오지 않으면 버퍼는 ack↔대기 등록 사이의 경쟁만 막는다(그래도 남긴다).
-- **(c) 이벤트 페이로드** — (돌려준다 / 빈 껍데기다). 돌려주면 `DurableEvent::payload`가 값이고 합격 기준 10을 그대로 간다. 아니면 **기준 10을 "완료된다 + 페이로드는 비어 있다는 관찰"로 고쳐 쓰고** rustdoc·README·carryover(P2 항목)에 적는다. 어느 쪽이든 `DurableEvent`의 모양은 바뀌지 않는다.
-- **(d) `worker_status`의 필요성** — (없어도 온다 / 없으면 안 온다). 「Corrections」 7번의 정책(재연결 직후 + 1초 주기 + 대기 등록 시)은 어느 쪽이든 유지하되, "없으면 안 온다"면 **재연결 직후의 `worker_status`가 정확성의 일부**이므로 Task 2의 단위 테스트가 그것을 고정한다.
-- **(e) NONDETERMINISM의 모양** — `error_type`·`ref`·메시지. → `Error::Nondeterminism`의 필드와 `Display`, 목의 `durable_nondeterminism`이 같은 모양을 쓴다. 그 뒤 스트림이 죽으면 재연결 정책에 한 줄이 붙는다.
-- **(f) 재실행** — 재배정까지 `N`초, `invocation_count`는 (1 → 2). → **Task 6 기준 11의 시간 예산**이 이 수치의 3배 이상이어야 한다. `unwrap_or(1)` 규칙(「Corrections」 9번)이 실제로 필요한지도 여기서 확인된다(첫 배정에 필드가 없으면 필요하다).
-- **(g) 동시 대기** — (여럿 가능 / 하나만). 여럿이면 `wait_for`를 `join!`으로 겹쳐 쓸 수 있다는 뜻이지만, **ack 표는 여전히 invocation당 하나**(「Corrections」 2번)이므로 SDK는 요청만 직렬화하고 대기는 겹치게 둔다. 하나만 가능하면 rustdoc에 "durable 대기는 한 번에 하나"를 적고 Task 4의 테스트가 그것을 고정한다.
-- **(h) v0.80.0의 분기 지원** — (전부 안다 / 모르는 것: …). 모르는 분기가 있으면 「Corrections」 10번을 뒤집고 `feature_versions`에 게이트를 만든 뒤 **게이트 동작 자체를 v0.80.0에서 검증하는 테스트**를 둔다(전 단계 공통 규칙).
-- **(i) `server_evict`** — (관찰했다: 모양 … / 관찰하지 못했다). P7이 쓴다. 관찰하지 못했어도 목은 그 분기를 밀어 넣을 수 있어야 하고(합격 기준 8), 관찰했다면 **무엇이 그것을 유발했는지**를 적어 P7의 계획에 넘긴다.
-
+- **(a) ref 값의 규칙** — `node_id`는 **1부터**이고, `(task, invocation)`마다 **노드를 만드는 요청 하나에 1씩** 는다(`wait_for`·`memo`·`trigger_runs` 모두 노드를 쓴다). 키가 같아도 요청이 둘이면 노드가 둘이다. `branch_id`는 **관찰한 모든 프레임에서 1**이었다(branch를 나누는 `AdminService.BranchDurableTask`는 이 스파이크가 부르지 않았다). ack의 `invocation_count`는 요청에 실은 값 그대로다. → 목의 `DurableReplies::next_ref`는 **`branch_id = 1`, `node_id`를 1부터** 센다. **SDK는 어느 쪽이든 값을 만들지 않는다**(「Corrections」 1번은 관찰과 무관하게 성립하고, 실측이 이를 확인했다).
+- **(b) memo 노드의 완료** — **형태에 따라 갈린다.** 조회형 memo(`payload: None`)는 **`complete_memo` 전에도 뒤에도 완료가 오지 않았다**. 반대로 **payload를 실어 보낸 memo는 곧바로 `entry_completed`를 낳는다**. → `DurableStream`의 TTL 버퍼는 **남긴다**: 실제로 주인 없는 완료를 만드는 경로가 있고(인라인 memo), ack↔대기 등록 사이의 경쟁도 여전히 막아야 한다. 「Corrections」 6번의 "memo 노드도 완료를 낳는다"는 **조회형에는 해당하지 않는다** — 파이썬의 "삼키는 대기"를 흉내 내면 조회형 memo마다 영영 안 오는 완료를 기다리게 되므로 **Go의 버퍼 방식이 맞다**.
+- **(c) 이벤트 페이로드** — **돌려준다.** `{"CREATE": {<보낸 readable_data_key>: [<push한 본문 그대로>]}}`. → 합격 기준 10을 그대로 간다. `DurableEvent::payload`는 값이고, **안쪽 키는 우리가 보낸 readable key**이므로 `Condition::readable_data_key`(네임스페이스를 붙이지 않는다)가 그대로 짝이 된다. carryover의 P2 항목에 **"durable 이벤트 대기는 작업 조건과 달리 페이로드를 준다"**를 더한다.
+- **(d) `worker_status`의 필요성** — **한 번으로는 안 온다. 1초 주기로 보내야 온다.** 재연결 직후에 대기 항목을 실은 `worker_status`를 **한 번만** 보내면 45초 동안 완료가 오지 않았고(두 버전 모두), **1초마다** 보내면 완료 시각에 맞춰 정확히 왔다(두 버전 모두). → 「Corrections」 7번의 정책(재연결 직후 + 1초 주기 + 대기 등록 시)은 **정확성의 일부**다. Task 2의 단위 테스트가 **주기 송신 자체**를 고정해야 하고(한 번만 보내는 구현은 실제 엔진에서 조용히 멈춘다), rustdoc에 그 이유를 적는다. 덧붙여 **복구 수단으로 같은 `wait_for`를 다시 보내면 안 된다** — 재생이 아니라 **새 노드**가 생겨 다음 invocation의 결정성이 깨진다.
+- **(e) NONDETERMINISM의 모양** — `error{ref: <어긋난 그 노드>(현재 시도의 `invocation_count`, `branch_id: 1`, `node_id: N`), error_type: NONDETERMINISM, error_message: "non-determinism error in task <task id> at node <node>:<branch>\n  expected: …\n  received: …"}`. **문구는 엔진 버전마다 다르다**(v0.107.0 `expected: sleep(10m0s)` vs v0.80.0 `expected: waitFor(sleep(600000ms))`) → **테스트는 메시지를 문자열로 단언하지 않는다.** 오류 뒤에도 **스트림은 살아 있고** 다음 어긋난 요청에 같은 오류를 다시 준다 → 재연결 정책에 더할 줄은 없다. `Error::Nondeterminism{task_run_id, invocation_count, node_id, message}`는 ref의 네 값 중 `branch_id`만 버리는 셈인데, 메시지가 `node:branch`를 담고 있으므로 그대로 둔다.
+- **(f) 재실행** — 하트비트가 끊긴 뒤 **28.7–30.2초**에 재배정되었다(두 버전, 네 번 측정). `invocation_count`는 **1 → 2**이고, **첫 배정에도 `Some(1)`이 실려 온다**(Go 주석의 "첫 invocation에는 없다"는 재현되지 않았다) → 「Corrections」 9번의 `unwrap_or(1).max(1)`은 **관찰상 필요하지는 않지만 그대로 둔다**(엔진이 생략해도 안전하다). 재배정된 액션은 **`retry_count = 1`**도 함께 온다(`retries: 0`인데도) → **재실행을 재시도 횟수로 세지 말 것.** **Task 6 기준 11의 시간 예산은 120초 이상**으로 둔다(관측치의 4배).
+- **(g) 동시 대기** — **여럿 가능하다.** `wait_for` 둘을 연달아 보내면 둘 다 ack되고(노드 1·2) 둘 다 완료가 오며, 완료는 **노드 순서대로** 왔다. → SDK는 「Corrections」 2번대로 **요청만 직렬화하고 대기는 겹치게 둔다**. rustdoc에 "durable 대기는 한 번에 하나"를 적을 필요가 없다.
+- **(h) v0.80.0의 분기 지원** — **P6가 쓰는 다섯 분기(`register_worker`, `memo`, `complete_memo`, `wait_for`, `worker_status`)는 v0.107.0과 완전히 같게 동작한다.** `evict_invocation`도 답한다(`EvictionAck`). **`trigger_runs`만 v0.80.0에서 깨진다**: `Unimplemented`가 아니라 **스트림 레벨 `Internal: An internal error occurred`로 스트림이 통째로 닫힌다**(v0.107.0은 `TriggerRunsAck`를 준다). → **「Corrections」 10번은 P6에 대해 그대로 성립한다**(게이트 없음). **P7이 `trigger_runs`를 더할 때는 반드시 버전 게이트를 만들어야 하고**, 그 게이트는 "엔진이 모른다"가 아니라 "**스트림이 죽는다**"를 막는 것이므로 더 급하다 — P7 계획에 넘긴다.
+- **(i) `server_evict`** — **관찰하지 못했다.** 스트림을 죽이는 평범한 경로(Probe D·G)뿐 아니라, **낡은 invocation의 스트림을 열어 둔 채 하트비트만 끊고 invocation 2가 다른 워커에 배정되기를 기다린 뒤 20초를 더 읽어 본**(Probe H) 경우에도 아무 프레임도 오지 않았다. → 목은 그 분기를 밀어 넣을 수 있어야 하고(합격 기준 8), **어떤 조건이 실제로 그것을 보내게 하는지는 P7이 다시 찾아야 한다**(후보: `evict_invocation`을 보낸 워커가 아닌 **다른** 스트림, 또는 대시보드/취소 경로).
 ---
 ### Task 1: 목 엔진이 `V1Dispatcher.DurableTask`를 답한다 (합격 기준 1–8의 전제)
 
