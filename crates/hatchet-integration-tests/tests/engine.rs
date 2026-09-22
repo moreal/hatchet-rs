@@ -14,6 +14,8 @@
 // cargo looks for test binaries.
 #[path = "engine/basics.rs"]
 mod basics;
+#[path = "engine/batch.rs"]
+mod batch;
 #[path = "engine/conditions.rs"]
 mod conditions;
 #[path = "engine/declaration.rs"]
