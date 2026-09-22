@@ -1220,59 +1220,92 @@ P1–P6의 교훈이 그대로 걸린다: **수용 ≠ 동작**, **부정 증명
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 자식 하나짜리 요청의 `run_entries` 길이 / `node_id` / `branch_id` | | (Probe E로 대체 — 스트림이 죽는다) |
-| 자식 셋짜리 요청의 `run_entries` 길이 / 노드 번호들 | | |
-| `run_entries`의 순서가 `trigger_opts` 순서와 같은가 | | |
-| `eviction_ack` → 재배정까지 / `invocation_count` | | |
-| 재실행 위치 1(같은 `child_index`)에서 **같은 `workflow_run_external_id`** 가 오는가 | | |
-| 재실행 위치 2(`child_index`를 +100)에서 같은 id가 오는가 | | |
-| 결정성의 축(노드 / `child_index` / 둘 다) | | |
+| 자식 하나짜리 요청의 `run_entries` 길이 / `node_id` / `branch_id` | 1 / `node_id=1` / `branch_id=1` | 1 / `node_id=1` / `branch_id=1` — **단 `workflow_run_external_id`가 빈 문자열** |
+| 자식 셋짜리 요청의 `run_entries` 길이 / 노드 번호들 | 3 / `node_id` **2, 3, 4**(`branch_id` 전부 1) → **`trigger_opts` 항목마다 노드 하나** | 3 / `node_id` **2, 3, 4** — 노드 소비는 같고 **id는 셋 다 빈 문자열** |
+| `run_entries`의 순서가 `trigger_opts` 순서와 같은가 | 같다(입력 `{"n":0..2}`·`child_index` 1..3과 짝이 맞는다) | 같다(노드 번호 기준; id가 비어 있어 id로는 확인 불가) |
+| `eviction_ack` → 재배정까지 / `invocation_count` | **7.71초**(그 중 6초는 대기 중이던 sleep) / `invocation_count=2`, 같은 `task_run` | **6.43초** / `invocation_count=2`, 같은 `task_run` |
+| 재실행 위치 1(같은 `child_index`)에서 **같은 `workflow_run_external_id`** 가 오는가 | **온다** — `node_id=1`, id가 첫 시도와 동일 | 둘 다 빈 문자열이라 **판별 불가**(노드는 1로 같다) |
+| 재실행 위치 2(`child_index`를 +100)에서 같은 id가 오는가 | **온다** — `node_id` 2,3,4, id 셋 다 첫 시도와 동일. **`child_index`를 바꿔도 달라지지 않는다** | 노드는 2,3,4로 같다; id는 빈 문자열 |
+| 같은 invocation 안에서 **같은 `child_index`를 새 위치에 다시 보내면** | **원래 노드(`node_id=1`)와 원래 id가 그대로 돌아온다** — 새 노드를 만들지 않는다 | **새 노드(`node_id=5`)를 만든다** — `child_index` 중복 제거가 없다 |
+| 대조군: 같은 위치에 **새 `child_index`(50)** | 새 노드 `node_id=5` + 새 id | 새 노드 `node_id=6` + 빈 id |
+| 결정성의 축(노드 / `child_index` / 둘 다) | **둘 다, 층이 다르다.** 재실행(새 invocation)은 **노드 위치**로 재생되고(`child_index`를 바꿔도 같은 id), 한 invocation 안의 중복 요청은 **`child_index`** 로 접힌다 | **노드만.** 재실행은 노드 위치로 재생되지만 `child_index` 중복 제거가 없다 |
+
+ack 원문(v0.107.0, 자식 셋):
+
+```
+TriggerRunsAck(DurableTaskEventTriggerRunsAckResponse {
+  durable_task_external_id: "b2d7f7a5-7bf0-488b-aaae-cc99c6cfa8c6", invocation_count: 1,
+  run_entries: [
+    DurableTaskRunAckEntry { node_id: 2, branch_id: 1, workflow_run_external_id: "7087f157-bfab-451d-8a09-d821ce93635c" },
+    DurableTaskRunAckEntry { node_id: 3, branch_id: 1, workflow_run_external_id: "1fd1155c-11a4-4cc8-b748-dc76d579d3ee" },
+    DurableTaskRunAckEntry { node_id: 4, branch_id: 1, workflow_run_external_id: "eca77e84-292a-41fc-a15a-982d9703a01e" }]})
+```
+
+같은 요청의 v0.80.0 답(**id가 전부 빈 문자열**):
+
+```
+TriggerRunsAck(DurableTaskEventTriggerRunsAckResponse {
+  durable_task_external_id: "a71c1a59-02a8-40af-be00-ca45cc005c1e", invocation_count: 1,
+  run_entries: [
+    DurableTaskRunAckEntry { node_id: 2, branch_id: 1, workflow_run_external_id: "" },
+    DurableTaskRunAckEntry { node_id: 3, branch_id: 1, workflow_run_external_id: "" },
+    DurableTaskRunAckEntry { node_id: 4, branch_id: 1, workflow_run_external_id: "" }]})
+```
+
+ack 지연: v0.107.0 12–48 ms, v0.80.0 8–18 ms.
 
 ### Probe B — 자식 결과의 모양
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 완료의 `ref`가 run entry의 `node_id`/`branch_id`와 같은가 | | (미실측 — 스트림이 죽는다) |
-| 성공한 자식의 `payload` **원문 전체** | | |
-| 실패한 자식의 `is_failure` / `error_message` 원문 | | |
-| 완료가 띄운 순서대로 오는가 / 지연 | | |
-| `worker_status` 없이도 오는가(대조: P6 결론 (d)) | | |
+| 완료의 `ref`가 run entry의 `node_id`/`branch_id`와 같은가 | **같다.** `ref`는 `{durable_task_external_id: 부모 task run, invocation_count, branch_id, node_id}`로 run entry의 node/branch를 그대로 쓴다 | **같다** |
+| 자식이 실제로 만들어지는가(대조) | 만들어진다 — 자식 액션이 워커에 배정된다 | **만들어진다** — ack의 id가 비어 있어도 자식 실행은 생기고 배정된다 |
+| 성공한 자식의 `payload` **원문 전체** | `{"from":"child","n":0}` — 워커가 보낸 `event_payload` **그대로**. 봉투가 **없다**(`{"run": …}`도 `{"CREATE": …}`도 아니다) | `{"from":"child","n":0}` — 같다 |
+| 실패한 자식의 `is_failure` / `error_message` 원문 | `is_failure=true`, `error_message=Some("the child said no")`(워커가 보낸 실패 문자열 그대로), `payload`는 빈 바이트열 | **`is_failure=false`, `error_message=None`, `payload`가 빈 바이트열** — 실패가 실패로 오지 않는다 |
+| 완료가 띄운 순서대로 오는가 / 지연 | **아니다 — 끝난 순서대로 온다**(먼저 끝난 자식의 노드가 먼저 왔다). 첫 완료까지 193 ms | 같다(끝난 순서) |
+| `worker_status` 없이도 오는가(대조: P6 결론 (d)) | 미실측(항상 1 Hz로 알렸다) | 미실측 |
+| 같은 엔트리가 **다시** 오는가 | **온다.** `worker_status`가 이미 끝난 엔트리를 계속 알리면 **알릴 때마다(여기서는 1 Hz) 같은 `entry_completed`가 다시 온다**. 알림은 level-triggered다 | 같다 |
+| 재전송된 payload의 바이트 | **첫 전달만 원문**이고, 재전송분은 Postgres `jsonb`로 정규화된다(`{"n": 0, "from": "child"}`) → **바이트 동등성에 기대면 안 된다** | 같다 |
 
 ### Probe C — eviction 한 바퀴
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| `eviction_ack`의 지연 / 모양 | | |
-| eviction 직후 `details()`의 실행 상태 / `is_evicted` | | |
-| 작업(`TaskRunDetail`)의 상태 / `is_evicted` | | |
-| eviction 뒤 20초 동안 스트림에 온 것(**`server_evict`?**) | | |
-| 대기를 풀었을 때 재배정 여부 / 지연 / `invocation_count` / `retry_count` | | |
-| 재실행에서 끝난 대기가 즉시 답해지는가 | | |
+| `eviction_ack`의 지연 / 모양 | **5.58 ms** / `EvictionAck(DurableTaskEvictionAckResponse { invocation_count: 1, durable_task_external_id: "297b4d09-…" })` — `ref` 없음 | **4.74 ms** / 같은 모양 |
+| eviction 직후 `details()`의 실행 상태 / `is_evicted` | `status=Running`, `is_evicted=true` | `status=Running`, `is_evicted=true` |
+| 작업(`TaskRunDetail`)의 상태 / `is_evicted` | 작업 `run`: `status=Running`, `is_evicted=true` | 같다 |
+| eviction 뒤 20초 동안 스트림에 온 것(**`server_evict`?**) | **아무것도 오지 않았다.** `server_evict`는 이 흐름에서 관찰되지 않았다 | **아무것도 오지 않았다** |
+| 대기를 풀었을 때 재배정 여부 / 지연 / `invocation_count` / `retry_count` | **재배정된다.** 이벤트 push 뒤 **57 ms**, `invocation_count=2`, `retry_count=0`, 같은 `task_run_external_id` | **재배정된다.** **40 ms**, `invocation_count=2`, `retry_count=0`, 같은 id |
+| 재실행에서 끝난 대기가 즉시 답해지는가 | **즉시.** 새 invocation에서 같은 `wait_for`를 보내면 `ref{invocation_count: 2, node_id: 1}`로 ack되고 **11.9 ms 만에** `entry_completed`가 온다. payload는 `{"CREATE": {"<namespace>approve": [{"by": "spike"}]}}` | **즉시**(5.5 ms), 같은 payload 모양 |
+| 재배정 뒤 `details()` | `status=Running`, **`is_evicted=false`** — 플래그가 도로 내려간다 | 같다 |
+| 대기가 **없는** invocation을 evict하면(Probe A 1차 실행의 대조) | **120초 안에 재배정되지 않았다** — 깨울 것이 없으면 돌아오지 않는다 | 미실측 |
 
 ### Probe D — `RestoreEvictedTask`
 
 | 관찰 | v0.107.0 | v0.80.0 |
 |---|---|---|
-| 쫓겨난 작업에 부른 결과(`requeued` / 오류 코드) | | |
-| 부른 뒤 재배정이 일어나는가 / 지연 | | |
-| 쫓겨나지 않은(없는) id로 불렀을 때 | | |
+| 쫓겨난 작업에 부른 결과(`requeued` / 오류 코드) | `requeued=true`(오류 없음) | `requeued=true` |
+| 부른 뒤 재배정이 일어나는가 / 지연 | **일어난다 — 21.9 ms 뒤**, `invocation_count=2`, `retry_count=0`, 같은 `task_run`. **600초짜리 sleep이 아직 걸린 채로도** 돌아온다 | **일어난다 — 18.9 ms 뒤**, 같은 값 |
+| 쫓겨나지 않은(없는) id로 불렀을 때 | **무작위 UUID에도 `requeued=true`** 를 돌려준다(오류가 아니다) → **`requeued`는 판단 근거가 못 된다** | 같다 |
 
 ### Probe E — `trigger_runs` 게이트
 
-| 관찰 | v0.107.0 | v0.80.0 | v0.90.0(선택) | v0.100.0(선택) |
-|---|---|---|---|---|
-| `trigger_runs`에 대한 응답 | | | | |
-| 그 **뒤에** 보낸 `wait_for`가 ack되는가(스트림 생존) | | | | |
+| 관찰 | v0.107.0 | v0.100.0 | v0.95.0 | v0.90.0 | v0.85.0 | v0.80.0 |
+|---|---|---|---|---|---|---|
+| `trigger_runs`에 대한 응답 | `TriggerRunsAck`, `workflow_run_external_id` **채워짐** | 미실측 | `TriggerRunsAck`, id **채워짐**(`79ae1d20-…`) | `TriggerRunsAck`, id **채워짐**(`7f0e5873-…`) | `TriggerRunsAck`, id **채워짐**(`d0844669-…`) | `TriggerRunsAck`, **id가 빈 문자열** |
+| 그 **뒤에** 보낸 `wait_for`가 ack되는가(스트림 생존) | ack된다(`node_id=3`) | 미실측 | ack된다(`node_id=3`) | ack된다(`node_id=3`) | ack된다(`node_id=3`) | **ack된다**(`node_id=3`) — **스트림은 죽지 않는다** |
+
+> **P6 결론 (h)를 실측으로 뒤집는다.** P6은 "v0.80.0에서 `trigger_runs`가 스트림을 통째로 죽인다"고 적었지만, 이 스파이크에서 v0.80.0은 요청을 받아 **노드를 소비하고 ack까지 보내며 스트림을 유지**한다. 다른 것은 **ack의 `workflow_run_external_id`가 비어 있다**는 것뿐이다(자식 실행 자체는 만들어진다 — Probe B). 곧 v0.80.0의 문제는 "죽는다"가 아니라 **"조용히 쓸모가 없다"** 이다: SDK가 자식의 실행 id를 알 수 없다.
 
 ### 결론 (뒤 태스크가 이 줄들을 근거로 삼는다)
 
-- **(a) `trigger_runs`의 노드 소비와 ack 짝짓기** — *채울 것.* 목의 기본 규칙(Task 2)과 `spawn_many`의 ref 짝짓기(Task 3)가 이 줄을 따른다.
-- **(b) 재실행 결정성의 축** — *채울 것.* 노드 기반이면 `child_index`는 안전망일 뿐이고, `child_index` 기반이면 **`DurableContext::spawn`의 수열 재현이 정확성의 핵심**이 되어 rustdoc·테스트의 무게가 달라진다.
-- **(c) 자식 결과의 모양** — *채울 것.* `DurableRunHandle::result`의 역직렬화(통째로 `O`인가, 작업 이름으로 한 겹 벗기는가)와 실패 오류 문구가 이 줄을 따른다.
-- **(d) eviction 뒤의 엔진 동작** — *채울 것.* 재배정이 되는가, `details()`가 무엇을 보이는가(합격 기준 7의 단언), **`server_evict`를 이 흐름에서 보았는가**(carryover `:26`을 닫을지 말지).
-- **(e) `RestoreEvictedTask`** — *채울 것.* 긍정이면 `RunsClient::restore_evicted`를 만들고(Task 6), 부정이면 만들지 않고 이월에 관찰만 남긴다.
-- **(f) spawn 게이트의 임계값** — *채울 것.* `DURABLE_SPAWN_MIN_ENGINE_VERSION`의 값과 그 rustdoc이 이 줄을 인용한다.
-- **(g) v0.80.0에서 eviction이 쓸모 있는가** — *채울 것.* 재배정이 없다면 v0.80.0에서 eviction 정책은 "슬롯을 비우고 실행을 잃는" 것이므로 **경고 문구와 README의 Known limitations가 달라진다.**
+- **(a) `trigger_runs`의 노드 소비와 ack 짝짓기** — **`trigger_opts` 항목마다 로그 노드 하나**를 소비하고, `run_entries`는 **입력과 같은 순서**로 같은 개수만큼 온다(자식 셋 → `node_id` 2,3,4). ack는 `(durable_task_external_id, invocation_count)`로만 라우팅할 수 있다(`ref`가 없다). → 목의 기본 규칙(Task 2)은 **항목마다 `next_ref`를 한 번씩**(「Corrections」 12번의 기본안 그대로), `spawn_many`(Task 3)는 **ack의 `run_entries`를 입력 순서로 1:1** 짝짓고 길이가 다르면 오류로 본다.
+- **(b) 재실행 결정성의 축** — **재실행은 노드 위치로 재생된다.** 새 invocation에서 같은 위치에 같은 요청을 보내면 **`child_index`를 바꿔도(+100) 같은 `workflow_run_external_id`가 그대로** 돌아왔다. `child_index`는 그 위에 얹힌 **같은 invocation 안의 중복 제거**로만 작동한다(같은 `child_index`를 새 위치에 다시 보내면 v0.107.0은 원래 노드·원래 id를 돌려준다; v0.80.0은 그 중복 제거가 없다). → `DurableContext::spawn`의 정확성은 **"재실행이 같은 순서로 같은 개수의 요청을 보낸다"** 에 달려 있고 `child_index` 수열 재현은 **두 번째 안전망**이다. rustdoc·테스트의 무게는 여기에 둔다(「Corrections」 7번의 문구는 그대로 두되 이유를 이 줄로 바꾼다).
+- **(c) 자식 결과의 모양** — `entry_completed`의 `ref`는 run entry의 `node_id`/`branch_id` **그대로**이고, `payload`는 **자식의 출력 JSON 원문**이다(봉투 없음). 실패는 v0.107.0에서 `is_failure=true` + `error_message`(워커가 보낸 문자열 그대로), payload 비어 있음. → `DurableRunHandle::result`는 **payload를 통째로 `O`로 역직렬화**하고(작업 이름으로 한 겹 벗기지 않는다), 실패는 기존 `Error::DurableEntryFailed`에 `error_message`를 싣는다. **주의 두 가지:** (1) 같은 엔트리를 계속 `worker_status`에 실으면 **완료가 반복해서 온다** — 소비한 엔트리는 알림에서 빼야 한다(P6의 `claim_entry`/완료 처리가 이미 하는 일인지 Task 1에서 확인할 것); (2) 재전송분은 `jsonb` 정규화를 거치므로 **바이트 동등성 단언 금지**.
+- **(d) eviction 뒤의 엔진 동작** — `eviction_ack`는 **5 ms 안에** 오고 `ref`가 없다(새 표가 필요하다 — 「Corrections」 2번 확정). 쫓겨난 작업은 `details()`에서 **`status=Running` + `is_evicted=true`** 로 보인다(「Corrections」 6번 확정, 합격 기준 7은 `is_evicted`만 단언한다). **대기가 끝나면 엔진이 같은 작업을 `invocation_count+1`로 다시 배정한다** — v0.107.0 57 ms, v0.80.0 40 ms(이벤트 push 기준), 재배정 뒤 `is_evicted`는 다시 `false`. 대기가 **없는** invocation을 evict하면 120초 안에 돌아오지 않았다(깨울 것이 없다). **`server_evict`는 이 흐름 어디에서도 오지 않았다**(20초 관찰, 두 버전) → carryover `:26`은 **닫지 못한다**; "워커가 보낸 eviction의 응답으로는 오지 않는다"로 좁혀 다시 적는다.
+- **(e) `RestoreEvictedTask`** — **쓸모가 있다.** 쫓겨난 작업에 부르면 **두 버전 모두** 20 ms 안에 재배정이 일어난다(600초 sleep이 아직 걸린 채로도). 다만 **`requeued`는 판단 근거가 못 된다**: 존재하지도 않는 무작위 UUID에도 `true`를 돌려준다. → 「Corrections」 11번의 **긍정 분기**: Task 6에서 `RunsClient::restore_evicted(task_run_id) -> Result<bool>`를 만들되, rustdoc에 **"엔진은 대상이 없어도 `true`를 돌려준다 — 반환값을 성공 판정에 쓰지 말 것"** 을 적는다.
+- **(f) spawn 게이트의 임계값** — v0.80.0은 **스트림을 죽이지 않는다**(P6 결론 (h) 정정). 대신 **ack의 `workflow_run_external_id`가 빈 문자열**로 와서 SDK가 자식 실행을 가리킬 수 없다(자식은 실제로 만들어진다). id가 채워지는 **가장 낮은 실측 버전은 v0.85.0** 이고(v0.90.0·v0.95.0·v0.107.0도 채워진다), v0.81.0–v0.84.0은 **미실측**이다. → `DURABLE_SPAWN_MIN_ENGINE_VERSION = "v0.85.0"`(실측된 상한; 그 아래 네 태그는 재지 않았다 — `IDEMPOTENCY_MIN_ENGINE_VERSION`과 같은 선례), rustdoc은 **"v0.80.0은 요청을 받고 ack까지 주지만 자식 실행 id를 비워 보낸다 — 거절하는 편이 조용히 쓸모없는 것보다 낫다"** 로 적는다(스트림이 죽는다는 문구는 쓰지 않는다). 게이트 미만이면 **요청을 만들지도 않고** `Error::UnsupportedFeature`(비-재시도).
+- **(g) v0.80.0에서 eviction이 쓸모 있는가** — **쓸모 있다.** v0.80.0에서도 `evict_invocation`은 4.7 ms 안에 ack되고, 대기가 끝나면 **40 ms 만에** `invocation_count=2`로 재배정되며, 재실행에서 끝난 대기가 즉시 답해진다. `details()`의 `is_evicted`도 두 버전이 같다. → eviction 정책에는 **버전 경고가 필요 없다**(「Corrections」 3번의 "게이트는 구조적으로 도달 불가"가 그대로 맞다). README의 Known limitations에는 **"v0.80.0에서는 durable 자식 spawn만 막힌다"** 만 적는다.
 
 ---
 ### Task 1: `DurableStream`의 세 확장 — `trigger_runs`, `evict_invocation`+ack, `claim_entry`
