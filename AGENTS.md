@@ -126,6 +126,30 @@ out to `libc::kill` to check whether an owner is still alive).
   caught up to `RUNNING` yet. A test that needs to narrow a filter to one run
   it just triggered should use `additional_metadata` (a unique tag per test),
   not `statuses`.
+- **Durable tests: sleeps and waits are never shorter than five seconds**, the
+  same rule as a sleep condition above and for the same reason (a one-second
+  duration was observed never to fire). **A test that needs the engine to
+  re-assign a durable task gives it a restart budget of at least 120 seconds**
+  — re-assignment after a worker goes away was measured at roughly 30 s on
+  both supported engines, and that is a floor, not a guarantee. **Stop a
+  worker under test gracefully** (`shutdown_handle().shutdown()` with a short
+  `shutdown_grace`, or drop the whole `Worker`) **rather than aborting the
+  task `Worker::run` runs on.** An abort leaves the durable stream alive —
+  still sending `worker_status` at 1 Hz — and the handler task still parked on
+  its wait, which can complete the very attempt the test means to abandon.
+  Graceful shutdown drains the run, the durable wait ends with an error, and
+  the terminal event is suppressed because the run was cancelled, reaching
+  the engine's "task run still `RUNNING` on a worker that is gone" situation
+  deterministically, in the same ~30 s the engine takes after a connection is
+  simply killed.
+
+## gRPC streams
+
+A newly opened bidirectional stream (`ListenV2`, `DurableTask`) sends no
+response headers until the server has something to say — so `await`ing the
+call itself can hang if nothing is queued on the request side first. Queue
+the first request (`register_worker` for `DurableTask`) on the request
+`mpsc` **before** awaiting the call that opens the stream, never after.
 
 ## Changelog
 

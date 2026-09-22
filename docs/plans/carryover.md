@@ -4,8 +4,7 @@
 
 ## MVP 이후
 - **`release_slot`이 엔진에서는 슬롯을 비우지 않는다**(H8에서 관찰, **P4에서 v0.107.0 재확인** — 같은 관찰): `Dispatcher/ReleaseSlot`은 v0.80.0·v0.107.0 모두 `OK`를 돌려주지만, 그 워커의 마지막 슬롯을 기다리던 실행은 **해제한 실행이 실제로 끝날 때까지** 배정되지 않는다. 로컬 세마포어를 비우는 절반만 유효하다. `lifecycle::release_slot_is_accepted_but_does_not_free_the_worker`가 이 동작을 고정한다. 상위 저장소에 문의하거나 다음 새 엔진 버전에서 다시 확인할 것.
-- `/v1.V1Dispatcher/…` 경로 테스트를 `crates/hatchet-proto/tests/grpc_paths.rs`에 추가 — durable 작업에서 처음 그 서비스를 쓴다(MVP는 쓰지 않는다).
-- **엔진은 조건을 만족시킨 이벤트의 페이로드를 워커에 전달하지 않는다**(P2 Task 0에서 v0.80.0·v0.107.0 모두 실측): Go는 `Context.TriggerData`(`pkg/worker/context.go:377-384`), Python은 `Context.trigger_data`로 노출하지만, 워커가 받는 `triggers`는 조건이 없는 평범한 실행과 똑같이 `{"filter_payload": null}` 하나뿐이었다. 그래서 P2는 `Context::trigger_data`를 만들지 않았다(언제나 빈 값을 주는 API가 된다). 새 엔진 버전에서 다시 확인하고, 전달되기 시작하면 접근자를 더한다. **P6**의 durable 대기는 같은 조건 proto를 쓰므로, 그쪽은 페이로드를 돌려주는지 따로 볼 것(Go의 `WaitResult`는 키별로 값을 준다).
+- **엔진은 조건을 만족시킨 이벤트의 페이로드를 워커에 전달하지 않는다**(P2 Task 0에서 v0.80.0·v0.107.0 모두 실측): Go는 `Context.TriggerData`(`pkg/worker/context.go:377-384`), Python은 `Context.trigger_data`로 노출하지만, 워커가 받는 `triggers`는 조건이 없는 평범한 실행과 똑같이 `{"filter_payload": null}` 하나뿐이었다. 그래서 P2는 `Context::trigger_data`를 만들지 않았다(언제나 빈 값을 주는 API가 된다). 새 엔진 버전에서 다시 확인하고, 전달되기 시작하면 접근자를 더한다. **P6에서 답이 나왔다(Task 0 결론 (c)):** durable 대기는 다르다 — `{"CREATE": {<readable_data_key>: [<push한 본문 그대로>]}}`로 이벤트 페이로드를 **그대로 돌려준다**(두 버전 모두). `DurableContext::wait_for_event`/`wait_for`가 이를 쓴다.
 - **`Condition::since`를 `scope` 없이 보냈을 때의 엔진 동작 미실측**(P2에서 이월): 지금은 `Error::InvalidDeclaration`으로 막는다(Go 문서가 "`WithEventScope`도 함께 필요하다"고 적은 것을 근거로 한 fail-closed 결정). Python은 허용한다. 엔진이 단독 `consider_events_since`를 존중한다면 우리 검증이 유효한 선언을 막고 있는 것이므로 완화한다.
 - **1초짜리 sleep 조건이 발동하지 않는 것을 관찰했다**(P2 Task 0, 두 버전 모두 — 5초는 정상): 원인을 더 파지 않았다. 통합 테스트와 예제는 5초 이상만 쓰고, rustdoc·README에 관찰로 적어 두었다. SDK는 밀리초로 0이 되는 sleep만 거부한다. 새 엔진에서 다시 확인할 것.
 - **멱등성이 실제로 언제부터 걸리는지 미실측**(P3 Task 0에서 관찰/미실측): v0.80.0은 조용히 무시하고 v0.107.0은 걸린다는 것만 실측했고, 그 사이 어느 버전에서 들어왔는지는 보지 않았다. `IDEMPOTENCY_MIN_ENGINE_VERSION`을 실측한 상한(v0.107.0)에 두었다. 두 버전 사이의 엔진을 볼 수 있게 되면 좁힌다.
@@ -21,7 +20,15 @@
 - **메타데이터 구독이 되는지, `event_index`가 오는지, 재정렬 버퍼(`REORDER_BUFFER = 1`)가 여전히 맞는지 새 엔진 버전에서 다시 확인할 것**(P5 Task 0, 결론 (a)·(b)·(d)): 두 지원 버전(v0.80.0, v0.107.0)에서는 메타데이터 구독이 동작하고 `event_index`가 0-based·정확하게 오며 한 작업 실행 안에서 뒤집힘·중복이 관찰되지 않았다. 사용자가 재정렬 버퍼를 조절해야 할 근거가 생기면(예: 새 엔진이 뒤집힌 순서로 보낸다는 것이 관찰되면) `StreamOpts` 빌더를 만든다 — 지금은 측정 위에 선 상수 하나뿐이다.
 - **`hangup`이 오는지, 그 뒤 서버가 스트림을 닫는지 새 엔진 버전에서 다시 확인할 것**(P5 Task 0, 결론 (e)·(g)): 두 지원 버전 모두 `hangup` 뒤 서버가 스트림을 닫는다. v0.80.0은 다중 작업 워크플로에서 `hangup`이 조각보다 먼저 오는 것(조기 `hangup`)이 관찰되었다 — 그 워크플로 유형에서 새 버전이 이 순서를 고쳤는지 볼 것.
 - **이미 끝난 실행에 구독하면 무엇이 오는지는 버전마다 다르다**(P5 Task 0, 결론 (f)): v0.107.0은 즉시 `hangup` 하나(지난 조각 재생 없음), v0.80.0은 이벤트 없이 즉시 종료. 새 엔진에서 재확인할 것.
-- **P6(durable)이 같은 구독(`SubscribeToWorkflowEvents`)을 쓰는지 볼 것** — durable 스트림은 `V1Dispatcher`의 별개 RPC지만, 진행 상황 보고가 이 이벤트 스트림으로도 오는지는 P6에서 확인한다.
+- ~~**P6(durable)이 같은 구독(`SubscribeToWorkflowEvents`)을 쓰는지 볼 것**~~ — **닫힘 (P6 Task 0):** durable 스트림은 완전히 별개다. `V1Dispatcher.DurableTask`(양방향, 워커당 하나)이고, 진행 상황도 그 스트림 자체의 `wait_for`/`entry_completed`로 온다 — `SubscribeToWorkflowEvents`(`RunsClient::stream`)와는 아무것도 공유하지 않는다.
+
+## P6 이후
+- **`server_evict`는 실제 엔진에서 한 번도 관찰되지 않았다**(P6 Task 0, 두 버전, 여러 프로브 — 스트림을 죽이는 평범한 경로와 낡은 invocation의 스트림을 열어 둔 채 20초를 더 읽어 본 경우 모두 포함). `DurableStream`은 이 분기를 proto와 목 서버에 맞춰 구현했을 뿐, **무엇이 실제로 그것을 보내게 하는지는 P7이 찾아야 한다**(후보: eviction을 건 워커가 아닌 다른 스트림, 또는 대시보드/취소 경로). P7의 위험 목록에 이미 올랐다.
+- **`trigger_runs`는 v0.80.0에서 스트림 전체를 죽인다** — `Unimplemented`가 아니라 스트림 레벨 `Internal: An internal error occurred`(P6 Task 0 결론 (h)). v0.107.0은 `TriggerRunsAck`를 정상적으로 준다. **P7이 durable 자식 실행(`trigger_runs`)을 더할 때는 반드시 버전 게이트가 있어야 한다** — "엔진이 모른다"가 아니라 "스트림이 죽는다"를 막는 것이므로, 이 SDK의 다른 게이트(엔진이 그냥 거부하거나 무시하는 것)보다 급하다.
+- **재배정(재실행) 지연은 두 버전 모두 대략 30초다**(P6 Task 0 결론 (f), 28.7–30.2 s, 네 번 측정; Task 6이 실제 워커 재시작으로 재확인, 28.7 s/30.7 s) — 이것은 SDK가 아니라 엔진의 스케줄링 지연이다. 새 엔진 버전에서 달라지는지 볼 것.
+- **`branch_id`는 항상 1로만 관찰되었다.** 분기를 만드는 `AdminService.BranchDurableTask`는 P6이 부르지 않았으므로(더 만들 방법이 없다), branch가 2 이상인 ref가 실제로 어떻게 생기는지는 미실측이다. P7이 durable 자식 실행/분기를 다룰 때 다시 볼 것.
+- **`DurableStream`이 Fatal(재연결 불능)에서 대기를 전부 실패시키는 정책은 목 서버로만 검증했다** — 실제 엔진에서 스트림이 영영 재연결되지 않는 상황(예: 인증 실패)을 만들어 재확인한 적은 없다. 새 엔진 버전이나 인증 변경이 있으면 다시 볼 것.
+- **durable 슬롯의 기본값 1000의 의미**: 대기 중인 durable 작업은 일을 하고 있지 않으므로 슬롯을 아낄 이유가 적어 크게 잡았다(Go SDK와 같은 값). **P7의 eviction 테스트는 `durable_slots(1)`로 좁혀서 등록해야** eviction을 유발하기 쉬운 상황(슬롯 경합)을 만들 수 있다 — P7 계획에 적어 둘 것.
 
 ## 언제든 (유지보수자 전용 경로, 낮은 우선순위)
 - `xtask`의 `vendor::install`·`codegen::run`은 대상 디렉터리를 먼저 지운다. 중간 실패 시 부분 상태가 남는다(git으로 복구 가능). 고친다면 임시 디렉터리에 만든 뒤 교체.

@@ -607,6 +607,35 @@ These are implementation choices, not design goals:
   identically on both engines. A long-lived `stream_by_metadata` therefore
   needs to re-subscribe after a hang-up to keep watching for new runs,
   rather than treating one hang-up as permanent.
+- **A durable handler runs from the top on every attempt.** The engine keeps
+  a log of the durable operations the previous attempt reached and matches
+  this attempt's against it by position, answering the ones already recorded
+  at once; reaching a different durable operation at the same position is
+  `Error::Nondeterminism`, reported non-retryable. See `DurableContext`'s
+  rustdoc for the full rule (never race a durable wait against `select!` or
+  `tokio::time::timeout`; put anything unrepeatable behind `memo`/`now`).
+- **A durable task's `sleep_for(6s)` completed, worker restart included, but
+  re-assignment after a worker goes away took roughly 30 seconds** on both
+  supported engines (`invocation_count` 1 → 2) — plan a restart-recovery
+  budget accordingly; `Unsubscribe` (a graceful shutdown) did not bring it
+  forward.
+- **`server_evict` was never observed against a real engine**, on either
+  version — only the mock server sends it in this SDK's own tests. The SDK
+  handles it (it runs the invocation's cancellation path), but what triggers
+  it on a real engine is unknown; treat `DurableContext`'s eviction handling
+  as implemented against the proto and the mock, not as measured.
+- **A memo key is sent as the user's string, unhashed, and is unique per task
+  run, not per workflow.** Asking for the same key twice within one attempt
+  is answered from an in-process cache rather than a second request — the
+  engine makes a fresh log entry per request with no dedup of its own, so a
+  second request for the same key would leave the next attempt unable to
+  match it.
+- **`DurableContext`'s methods return `TaskError`, not `Result<T, Error>`.**
+  They can only be called from inside a durable handler, whose own return
+  type is already `Result<O, TaskError>`, so `?` composes directly; a
+  diverged run's `Error::Nondeterminism` becomes a non-retryable `TaskError`
+  and everything else (a stream that ended, an eviction, an ack that never
+  arrived) becomes a retryable one.
 
 ## Development
 

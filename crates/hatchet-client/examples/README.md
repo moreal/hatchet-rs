@@ -1,6 +1,6 @@
 # Running the examples against hatchet-lite
 
-These eight examples are runnable `cargo` examples in `hatchet-client`. They
+These nine examples are runnable `cargo` examples in `hatchet-client`. They
 need a real Hatchet engine to talk to; this walkthrough brings up
 `hatchet-lite` v0.107.0 in Docker, points the examples at it, runs each one,
 and cleans up afterwards.
@@ -155,6 +155,16 @@ Expected final line (the run id is different every run):
 (the example subscribes by a metadata tag *before* triggering, which is the
 only way to be sure of catching the first chunk, then prints each chunk's
 index and payload as it arrives)
+
+```sh
+cargo run -p hatchet-client --example durable_approval
+```
+Expected final line: `order ord-durable-1 settled on quote Q-ord-durable-1; approved: true`
+(the task memoises its quote, then waits — as a *condition* of the wait, not
+a `select!` race, so a worker restart mid-wait replays the same request
+rather than a different one — for an `approved` event or an hour-long
+fallback sleep; the example pushes the event once the handler has reached
+the wait, verified against `hatchet-lite` v0.107.0)
 
 ## 5. Clean up
 
