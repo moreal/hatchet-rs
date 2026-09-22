@@ -135,6 +135,7 @@ over the claim inside the API token.**
 | `HATCHET_CLIENT_TLS_KEY_FILE` | `.tls_key_file(..)` | Client key, for `mtls`. |
 | `HATCHET_CLIENT_TLS_ROOT_CA_FILE` | `.tls_root_ca_file(..)` | Root CA to trust instead of the compiled-in root store. |
 | `HATCHET_CLIENT_TLS_SERVER_NAME` | `.tls_server_name(..)` | Name the server certificate is verified against. Defaults to the host of `host_port`. |
+| `HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` | `.gzip(..)` (note the negation) | Stops this client *sending* gzip-compressed requests; it still accepts compressed answers. Accepts `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`. **Not an official variable** — see Differences. |
 
 The token is a JWT whose payload the SDK base64-decodes without verifying the
 signature — the same thing the official SDKs do — to read those three claims.
@@ -164,19 +165,17 @@ both. CI checks `--no-default-features`, `tls-ring` alone, and
 
 | Area | What is there |
 |---|---|
-| Configuration and connection | Token claims, `HATCHET_CLIENT_*`, namespaces, TLS (`none`/`tls`/`mtls`), a tonic channel with keepalive, gzip and the auth header, unary retries |
-| Declaration and registration | Standalone tasks and workflows (DAGs via task parents), `on_failure` and `on_success` handlers, retries and backoff, execution and schedule timeouts, CEL concurrency keys (per task, per workflow, and on a standalone task's own workflow; named, tenant-scoped or limited by an expression), static rate limits, per-task desired worker labels, event and cron triggers, cron input, default priority, task conditions — `wait_for`, `skip_if` and `cancel_if` over a sleep, an event or a parent's output, ANDed by default and ORed with `any_of` |
+| Configuration and connection | Token claims, `HATCHET_CLIENT_*`, namespaces, TLS (`none`/`tls`/`mtls`), a tonic channel with keepalive, gzip (switchable off) and the auth header, unary retries |
+| Declaration and registration | Standalone tasks and workflows (DAGs via task parents), `on_failure` and `on_success` handlers, retries and backoff, execution and schedule timeouts, CEL concurrency keys (per task, per workflow, and on a standalone task's own workflow; named, tenant-scoped or limited by an expression), static and dynamic (CEL) rate limits, sticky workers, idempotency keys computed from a run's input (v0.107.0 and newer), per-task desired worker labels, event and cron triggers, cron input, default priority, task conditions — `wait_for`, `skip_if` and `cancel_if` over a sleep, an event or a parent's output, ANDed by default and ORed with `any_of` |
 | Worker runtime | `Register` with labels, slot config and runtime info; a reconnecting `ListenV2` loop with error classification; a 4-second heartbeat; a slot semaphore; per-run cancellation; panic capture; STARTED/COMPLETED/FAILED reporting; non-retryable failures; graceful shutdown |
 | Task context | Input, parent outputs, `was_skipped`, `step_run_errors` (in an on-failure handler), additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream`, `upsert_labels`; spawning child runs and awaiting them |
-| Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels; `WorkflowResult::was_skipped` |
+| Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels; sticky child runs (`RunOpts::sticky`); `rate_limits().put` to upsert a tenant-wide rate limit; `WorkflowResult::was_skipped` |
 
 ### Not yet supported / roadmap
 
 None of these exist today, and none of them are faked:
 
 - Durable tasks (the `V1Dispatcher.DurableTask` stream) and batch tasks.
-- Idempotency keys for top-level runs, and sticky workers.
-- Rate-limit *expressions* (static rate limits are supported).
 - The REST management API — runs, crons, schedules, workers, filters,
   webhooks, logs, metrics. **This includes cancelling a run from the client
   side:** a handler can only *observe* cancellation through
@@ -190,8 +189,6 @@ None of these exist today, and none of them are faked:
 - OpenTelemetry.
 - Engines older than v0.80.0 (`Listen` v1, legacy `slots`,
   `START_GET_GROUP_KEY`).
-- A switch to turn gzip off (the Go SDK's `DisableGzipCompression`). gzip is
-  always on, in both directions.
 
 ## Differences from the official Go SDK
 
@@ -304,9 +301,75 @@ These are implementation choices, not design goals:
     Python appends the expression *and* the current time, so the same
     declaration never maps twice to the same request. This SDK uses the
     parent's name, plus `:<expression>` when there is one.
+18. **`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` is this SDK's own name.** The
+    official Go SDK has a configuration field `DisableGzipCompression`
+    (`pkg/client/client.go:153`, v1 option `WithDisableGzipCompression`) and
+    no environment variable at all; Python and TypeScript have neither.
+    Turning it off stops sending compressed requests and keeps accepting
+    compressed answers, which is exactly what Go does (it registers the gzip
+    codec unconditionally with `grpc.UseCompressor("gzip")` only skipped when
+    disabled, `pkg/client/client.go:354-357`).
+19. **`RunOpts::desired_worker_id` is honoured on its own.** The official
+    Python SDK drops a `desired_worker_id` unless `sticky` is also set
+    (`sdks/python/hatchet_sdk/clients/admin.py:388-390`); the official Go SDK
+    has no explicit id at all, only `WithRunSticky`. Naming a worker here
+    sends it, because an option that is silently dropped is worse than one
+    that fails.
+20. **`RunOpts::sticky()` from a client is an error, not a no-op** — there is
+    no worker to stick to.
+21. **A static rate limit's wire is Go's, not Python's.** The official
+    Python SDK always sends `limit_values_expr = "-1"` and
+    `duration = MINUTE` for a static limit
+    (`sdks/python/hatchet_sdk/types/rate_limit.py`, `to_proto`); this SDK
+    leaves both unset for `RateLimit::new`, as Go does
+    (`pkg/client/admin.go:882-916`), unless `.limit_expr(..)` or
+    `.duration(..)` is called explicitly.
 
 ### Known limitations
 
+- **Sticky pins a run's tasks to one worker, but does not fail over.**
+  `SOFT` and `HARD` both kept every task of a run on the worker that ran its
+  first task (4/4 across four runs, on both v0.80.0 and v0.107.0, against a
+  control that split across workers). `HARD` additionally **strands the run**
+  if that worker goes away: with the worker that ran the first task shut down
+  gracefully, the remaining task never started and the run never finished, on
+  both versions — observed for 40 seconds, not indefinitely. `SOFT`'s
+  behaviour when its worker disappears was not measured.
+- **`RunOpts::desired_worker_id` on a child pinned to a worker that does not
+  serve that child workflow is silently rerouted**, not an error and not a
+  hang: the engine ran the child on a different worker in both directions
+  (both engine versions). Naming a worker the child is not registered on is a
+  silent no-op from the engine's side, even though this SDK still sends it
+  (see Differences #19).
+- **Idempotency keys are only enforced on v0.107.0.** This SDK refuses to
+  register a workflow that uses `Idempotency` against an older engine
+  (`Error::UnsupportedFeature`, gated at `IDEMPOTENCY_MIN_ENGINE_VERSION`);
+  the exact engine version that introduced enforcement, somewhere between
+  v0.80.0 and v0.107.0, was not measured, so the gate gives the newest
+  version this SDK verified rather than the oldest one that might work.
+- **A collision error carries only the existing run's id.** The engine's
+  `IdempotencyCollisionError` details also have a field for the *colliding*
+  run id, but it arrives empty on every collision observed, so
+  `Error::IdempotencyCollision` does not expose it.
+- **An idempotency collision on an event-triggered run has nowhere to
+  surface.** Two events that produce the same idempotency key still produce
+  one run, silently — there is no caller waiting on a `trigger` to hand an
+  error back to.
+- **The idempotency CEL scope is `input` and `additional_metadata`.** Both
+  can be read from the expression; on v0.80.0, where idempotency is ignored,
+  neither has any effect.
+- **Dynamic rate limits were only measured scoping by key, not bounding
+  overall throughput against a registered cap.** A `RateLimit::dynamic`
+  limit held the same key back on its second run within the window and let a
+  different key through, without a matching `rate_limits().put` — the engine
+  accepts `limit_values_expr` without a pre-registered key. Whether a dynamic
+  limit also respects a cap registered for the key it evaluates to was not
+  measured.
+- **A static rate-limit key must be created with `rate_limits().put` before
+  registering a task that uses it.** Registering with an unregistered static
+  key fails `PutWorkflow` with a bare `Internal` error (no field name, no
+  detail) on both engine versions. Rate-limit keys are tenant-global, not
+  namespaced.
 - **`Context::release_slot` frees only this process's slot.** The engine
   accepts `ReleaseSlot` with `OK`, but on `hatchet-lite` v0.80.0 and v0.107.0
   it goes on counting the run against the worker: a queued run that needs that

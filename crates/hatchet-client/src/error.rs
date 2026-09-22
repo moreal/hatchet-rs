@@ -147,7 +147,23 @@ pub enum Error {
     /// another run. The workflow declared the key with
     /// [`Workflow::idempotency`](crate::Workflow::idempotency) or
     /// [`TaskBuilder::idempotency`](crate::TaskBuilder::idempotency); no run
-    /// was started by the call that got this.
+    /// was started by the call that got this. Only enforced on engines at or
+    /// above [`IDEMPOTENCY_MIN_ENGINE_VERSION`](crate::IDEMPOTENCY_MIN_ENGINE_VERSION);
+    /// older engines silently ignore the key instead of returning this.
+    ///
+    /// ```
+    /// use hatchet_client::Error;
+    ///
+    /// fn handle(result: Result<String, Error>) {
+    ///     match result {
+    ///         Ok(run_id) => println!("started {run_id}"),
+    ///         Err(Error::IdempotencyCollision(collision)) => {
+    ///             println!("already running as {}", collision.existing_run_id);
+    ///         }
+    ///         Err(other) => println!("failed: {other}"),
+    ///     }
+    /// }
+    /// ```
     #[error(
         "a run with the same idempotency key already exists: {}",
         .0.existing_run_id

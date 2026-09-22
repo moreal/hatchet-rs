@@ -1,6 +1,6 @@
 # Running the examples against hatchet-lite
 
-These six examples are runnable `cargo` examples in `hatchet-client`. They
+These seven examples are runnable `cargo` examples in `hatchet-client`. They
 need a real Hatchet engine to talk to; this walkthrough brings up
 `hatchet-lite` v0.107.0 in Docker, points the examples at it, runs each one,
 and cleans up afterwards.
@@ -120,6 +120,14 @@ the review came back clean)
 cargo run -p hatchet-client --example worker_labels
 ```
 Expected final line: `ran on worker <id> (the linux-labelled worker is <the same id>); matched: true`
+
+```sh
+cargo run -p hatchet-client --example rate_limits
+```
+Expected final line: `both rate-limited runs completed: 1, 2`
+(the example puts a 1-per-second static rate limit before registering the
+task that spends it, then triggers two runs at once; the engine queues the
+second one behind the first instead of failing it)
 
 ```sh
 LONG_RUNNING_ONE_SHOT=1 cargo run -p hatchet-client --example long_running

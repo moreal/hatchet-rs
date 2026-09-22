@@ -89,6 +89,14 @@ impl RunOpts {
     /// v0.107.0 pointing at a worker that does not serve the child workflow
     /// at all is silently rerouted to one that does. This SDK does not guard
     /// against either case client-side, since neither one hangs.
+    ///
+    /// ```
+    /// use hatchet_client::RunOpts;
+    ///
+    /// // Inside a handler: `ctx.spawn(&child, &input, RunOpts::default().sticky())`
+    /// // asks the child to run on this task's own worker.
+    /// let opts = RunOpts::default().sticky();
+    /// ```
     pub fn sticky(mut self) -> Self {
         self.sticky = true;
         self
@@ -97,6 +105,12 @@ impl RunOpts {
     /// Asks for the triggered run to go to one named worker, whatever is
     /// running this code. [`sticky`](RunOpts::sticky) is the same thing
     /// without having to carry the id around; an id given here wins over it.
+    ///
+    /// ```
+    /// use hatchet_client::RunOpts;
+    ///
+    /// let opts = RunOpts::default().desired_worker_id("9d1f0b1e-worker-id");
+    /// ```
     pub fn desired_worker_id(mut self, worker_id: impl Into<String>) -> Self {
         self.desired_worker_id = Some(worker_id.into());
         self

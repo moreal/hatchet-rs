@@ -7,9 +7,13 @@
 //! [`Workflow::on_success`] handlers around a workflow and conditions on the
 //! tasks in it ([`TaskBuilder::wait_for`], [`skip_if`](TaskBuilder::skip_if)
 //! and [`cancel_if`](TaskBuilder::cancel_if)), and pinning a workflow's runs
-//! to one worker ([`StickyStrategy`]). Durable tasks and the REST management
-//! API are not implemented; the repository's README lists the whole roadmap
-//! and the differences from the official Go SDK.
+//! to one worker ([`StickyStrategy`]). Also here: idempotency keys
+//! ([`Idempotency`]), static and dynamic (CEL) rate limits ([`RateLimit`])
+//! including upserting a tenant-wide limit ([`Client::rate_limits`]), sticky
+//! child runs ([`RunOpts::sticky`]), and a switch to turn gzip
+//! compression off ([`ClientBuilder::gzip`]). Durable tasks and the REST
+//! management API are not implemented; the repository's README lists the
+//! whole roadmap and the differences from the official Go SDK.
 //!
 //! The oldest engine this SDK works with is [`MIN_ENGINE_VERSION`].
 //!

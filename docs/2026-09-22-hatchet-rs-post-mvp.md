@@ -3,7 +3,7 @@
 > **실행하는 에이전트에게:** 이 문서는 단계(P1–P11)별 작업 분해다. 각 단계를 시작할 때 superpowers:writing-plans로 **코드 수준 계획**(파일·테스트 코드·구현 코드·명령)을 `docs/plans/`에 먼저 쓰고, superpowers:subagent-driven-development(권장) 또는 superpowers:executing-plans로 실행한다. 단계마다 합격 기준을 모두 통과하고 보고한 뒤 다음 단계로 간다. 단계 간 이월 사항은 `docs/plans/carryover.md`에 적고, 처리하면 지운다.
 
 - 작성일: 2026-09-22
-- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)** — 아래 각 절 참조.
+- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)**, **P3 완료 (2026-09-22)** — 아래 각 절 참조.
 - 기준선: MVP(H0–H9) 완료. `main`의 `8715526` (`chore(changelog): manage the changelog with Sacho`). 크레이트 `hatchet-client`, `hatchet-proto`, `hatchet-testkit`, `hatchet-integration-tests`, `xtask`.
 - 목표: README "Not yet supported / roadmap"의 **모든 항목**과 `docs/plans/carryover.md`의 `## MVP 이후` **모든 항목**을 마일스톤에 배정해 구현한다. 구현하지 않기로 하는 항목은 이유와 함께 "결정 필요/보류"로 남긴다.
 - 제약: `AGENTS.md`와 동일. 특히 **커뮤니티 Rust SDK(eswolinsky3241, jakubadamw) 코드 참조·복사 금지**, 참고는 공식 Hatchet 저장소 v0.107.0(proto·Go·Python·TypeScript SDK)뿐. proto는 `api-contracts/`에 수정 없이 두고 생성 코드는 커밋한다(사용자에게 `protoc` 불필요). 최소 엔진 v0.80.0. 라이선스 MIT OR Apache-2.0. 게시·태그 푸시·공개 설정 변경은 대표 승인 없이 하지 않는다.
@@ -195,7 +195,9 @@ impl Context {
 
 ---
 
-## P3. sticky · 멱등성 · 속도 제한 식 · gzip 끄기
+## P3. sticky · 멱등성 · 속도 제한 식 · gzip 끄기 — **완료 (2026-09-22)**
+
+> 합격 기준 1–9b 전부 통과(기준 6–9b는 v0.80.0·v0.107.0 양쪽 실제 엔진). 계획과 달라진 점: `Error`는 이미 `#[non_exhaustive]`였으므로 새 변형(`IdempotencyCollision`, `BulkIdempotencyCollision`, `UnsupportedFeature`)을 얹는 데 별도 작업이 필요 없었다. `Idempotency`는 이 산출물 스케치의 `expr().ttl().method()` 빌더가 아니라 `Idempotency::ttl(expr, ttl)`·`Idempotency::until_run_ends(expr, fallback)` 두 생성자로 나왔다(스파이크가 밝힌 두 방식을 그대로 이름 붙인 것). `IdempotencyCollision`은 `existing_run_id` 하나만 싣는다 — 엔진의 `colliding_run_external_id`가 실측 내내 비어 왔기 때문이다(R4). 동적 속도 제한의 와이어는 이 문서의 기본 선택("Go SDK 동작을 따른다")을 **뒤집어 Python 모양**(`key` = 키 식 그 자체)으로 갔다 — Go 모양(`key = ""`)은 두 엔진 버전 모두 `PutWorkflow`가 거절했기 때문이다(R1, 스파이크 Probe A). `PutRateLimit`은 계획에 없던 것을 알게 됐다: 공식 Python SDK에도 `hatchet.rate_limits.put(..)`(`sdks/python/hatchet_sdk/features/rate_limits.py`)로 이미 있다 — 새 개념이 아니라 이식이었다. `ClientBuilder::gzip`은 부호가 **양성**(켜기, 기본 `true`)이고, 환경변수만 Go의 필드와 반대로 **끄기**(`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION`) 쪽으로 이름 붙었다 — Go 쪽 필드 이름을 그대로 따른 것이다. 버전 게이트는 멱등성에만 필요했다(v0.107.0 미만은 `Error::UnsupportedFeature`); sticky·속도 제한·`PutRateLimit`은 두 버전에서 동일하게 동작해 게이트가 없다. 기준 9는 스파이크 이후 "정적 키는 `rate_limits().put`으로 먼저 올려야 한다"는 관찰을 반영해 다시 썼다(원래 계획은 이 제약을 몰랐다).
 
 ### 목표
 등록 와이어의 남은 필드(`sticky`, `idempotency`, 동적 `rate_limits`)와 연결 옵션(gzip)을 채운다. 여기까지 하면 `CreateWorkflowVersionRequest`와 `CreateTaskOpts`에서 durable·batch를 뺀 모든 필드를 쓴다.

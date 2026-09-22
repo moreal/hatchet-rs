@@ -86,8 +86,8 @@ the two identical. `Client::from_env()` reads `HATCHET_CLIENT_TOKEN` and, for a
 local engine, `HATCHET_CLIENT_HOST_PORT` and `HATCHET_CLIENT_TLS_STRATEGY=none`;
 everything else it can take from the token's claims. The other examples
 (`conditions`, `dag_workflow`, `event_trigger`, `long_running`,
-`worker_labels`) and how to start a local `hatchet-lite` engine are described
-in `examples/README.md`.
+`rate_limits`, `worker_labels`) and how to start a local `hatchet-lite`
+engine are described in `examples/README.md`.
 
 ## Features
 
