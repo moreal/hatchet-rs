@@ -216,19 +216,25 @@ impl<I, O> TaskBuilder<I, O> {
     /// Skips the task — without failing the workflow — when these
     /// conditions are satisfied.
     ///
-    /// A skipped task produces no output, and the engine skips everything
-    /// downstream of it too, including the
+    /// A skipped task runs nothing and produces no output of its own: the
+    /// engine records `{"skipped": true}` for it instead, and skips
+    /// everything downstream of it too, including the
     /// [`on_success`](crate::Workflow::on_success) task; the run itself
-    /// still succeeds. A downstream handler tells a skipped parent apart
-    /// from one that ran with [`Context::was_skipped`](crate::Context::was_skipped);
-    /// a caller waiting on the run does the same with
+    /// still succeeds. Read that marker rather than the output — a
+    /// downstream handler tells a skipped parent apart from one that ran with
+    /// [`Context::was_skipped`](crate::Context::was_skipped), and a caller
+    /// waiting on the run does the same with
     /// [`WorkflowResult::was_skipped`](crate::WorkflowResult::was_skipped).
     ///
     /// A sleep or event condition here is weighed only while the task waits
     /// to be queued, so it must be paired with a
-    /// [`wait_for`](TaskBuilder::wait_for) — otherwise the task would wait
-    /// for ever and the declaration is rejected. A parent condition needs no
-    /// such pairing: it is weighed as soon as the parent finishes.
+    /// [`wait_for`](TaskBuilder::wait_for) *on a sleep or an event* —
+    /// otherwise the task would wait for ever, and the declaration is
+    /// rejected. Neither having parents nor a `wait_for` made only of parent
+    /// conditions counts: a task in that shape was measured, on both
+    /// supported engines, never to start while an otherwise identical
+    /// sibling did. A parent condition needs no pairing at all: it is weighed
+    /// as soon as the parent finishes.
     ///
     /// May be called repeatedly; everything given must be satisfied.
     ///
@@ -252,18 +258,25 @@ impl<I, O> TaskBuilder<I, O> {
 
     /// Cancels the task when these conditions are satisfied.
     ///
-    /// This is a gate on queueing, not a way to stop work already under way:
-    /// the engine weighs the condition while the task waits to start, and a
-    /// handler that is already running is left alone. (What a handler
-    /// watches for is [`Context::cancelled`](crate::Context::cancelled),
-    /// which a cancellation from the dashboard or the API triggers.) The
-    /// same pairing rule as [`skip_if`](TaskBuilder::skip_if) applies, and
-    /// for the same reason. A run whose task was cancelled this way ends as
-    /// [`Error::RunFailed`](crate::Error::RunFailed) with an empty message.
+    /// What was measured, on both supported engines: the engine weighs the
+    /// condition while the task is *waiting to start*, and when it fired the
+    /// task was cancelled before its handler ever ran — so the handler's
+    /// [`Context::cancelled`](crate::Context::cancelled) token never
+    /// triggered either. A caller waiting on the run then gets
+    /// [`Error::RunFailed`](crate::Error::RunFailed), with an empty message
+    /// for the cancelled task. Whether a condition that becomes true *after*
+    /// the handler has started can still interrupt it was not measured —
+    /// do not rely on either answer. For a handler that has to stop what it
+    /// is doing, watch `Context::cancelled`, which a cancellation from the
+    /// dashboard or the API triggers.
     ///
-    /// The official Go SDK has no equivalent option (its internal
-    /// declaration carries a `CancelIf` field, but no `WithCancelIf` is
-    /// exposed); this follows the official Python SDK.
+    /// The same pairing rule as [`skip_if`](TaskBuilder::skip_if) applies,
+    /// and for the same reason.
+    ///
+    /// The current official Go SDK exposes no equivalent option — only
+    /// `WithWaitFor` and `WithSkipIf`; a `CancelIf` field survives on the
+    /// deprecated `pkg/client/create` task struct. This follows the official
+    /// Python SDK.
     ///
     /// May be called repeatedly; everything given must be satisfied.
     ///

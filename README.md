@@ -165,17 +165,16 @@ both. CI checks `--no-default-features`, `tls-ring` alone, and
 | Area | What is there |
 |---|---|
 | Configuration and connection | Token claims, `HATCHET_CLIENT_*`, namespaces, TLS (`none`/`tls`/`mtls`), a tonic channel with keepalive, gzip and the auth header, unary retries |
-| Declaration and registration | Standalone tasks and workflows (DAGs via task parents), `on_failure` and `on_success` handlers, retries and backoff, execution and schedule timeouts, CEL concurrency keys (per task, per workflow, and on a standalone task's own workflow; named, tenant-scoped or limited by an expression), static rate limits, per-task desired worker labels, event and cron triggers, cron input, default priority |
+| Declaration and registration | Standalone tasks and workflows (DAGs via task parents), `on_failure` and `on_success` handlers, retries and backoff, execution and schedule timeouts, CEL concurrency keys (per task, per workflow, and on a standalone task's own workflow; named, tenant-scoped or limited by an expression), static rate limits, per-task desired worker labels, event and cron triggers, cron input, default priority, task conditions — `wait_for`, `skip_if` and `cancel_if` over a sleep, an event or a parent's output, ANDed by default and ORed with `any_of` |
 | Worker runtime | `Register` with labels, slot config and runtime info; a reconnecting `ListenV2` loop with error classification; a 4-second heartbeat; a slot semaphore; per-run cancellation; panic capture; STARTED/COMPLETED/FAILED reporting; non-retryable failures; graceful shutdown |
-| Task context | Input, parent outputs, `step_run_errors` (in an on-failure handler), additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream`, `upsert_labels`; spawning child runs and awaiting them |
-| Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels |
+| Task context | Input, parent outputs, `was_skipped`, `step_run_errors` (in an on-failure handler), additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream`, `upsert_labels`; spawning child runs and awaiting them |
+| Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels; `WorkflowResult::was_skipped` |
 
 ### Not yet supported / roadmap
 
 None of these exist today, and none of them are faked:
 
 - Durable tasks (the `V1Dispatcher.DurableTask` stream) and batch tasks.
-- Conditions: `wait_for`, `skip_if`, `cancel_if`.
 - Idempotency keys for top-level runs, and sticky workers.
 - Rate-limit *expressions* (static rate limits are supported).
 - The REST management API — runs, crons, schedules, workers, filters,
@@ -270,6 +269,41 @@ These are implementation choices, not design goals:
     `Workflow::on_failure` is the only way to declare one; Go additionally lets
     a standalone task carry one (`StandaloneTask.OnFailure`). A standalone task
     that needs one becomes a one-task `Workflow`.
+13. **A condition's event key carries the namespace.** The official Go SDK
+    sends it exactly as written (`pkg/worker/condition/condition.go:137`); the
+    official Python SDK applies the namespace
+    (`sdks/python/hatchet_sdk/conditions.py`,
+    `user_event_key=config.apply_namespace(self.event_key)`), and so does this
+    SDK — `EventsClient::push` namespaces the keys it pushes, so without the
+    same treatment a namespaced client could never satisfy its own condition.
+    A key that already starts with the namespace is left alone, so another
+    namespace's events can still be waited on by their full key.
+14. **`cancel_if` exists, because Python has it and the current Go SDK does
+    not.** `sdks/go` exposes only `WithWaitFor` and `WithSkipIf`; there is no
+    `WithCancelIf` anywhere in the official repository at v0.107.0, and the
+    `CancelIf` field survives only on the deprecated `pkg/client/create` task
+    struct. The official Python SDK exposes all three gates, and so does this
+    SDK.
+15. **A sleep or event `skip_if`/`cancel_if` with no sleep or event `wait_for`
+    beside it is rejected** as an `Error::InvalidDeclaration`, where both
+    official SDKs accept the declaration (Python's only check over the three
+    gates is that their readable keys are unique). Verified against real
+    engines: the engine weighs such a condition only while the task waits to
+    be queued, so a task in that shape never starts and its run never
+    finishes — no error, anywhere. Having parents does not help, and neither
+    does a `wait_for` made only of parent conditions, which an integration
+    test pins on both versions against a control task that does run.
+16. **An or-group id is minted while the registration request is built**, not
+    when the condition is declared. Go and Python give each condition a fresh
+    UUID at construction and overwrite it when it joins an or-group; a
+    `Condition` here carries no id at all, so two identical declarations
+    compare equal and what a declaration maps to can be tested by value.
+17. **A parent condition's default key includes its expression.** The engine
+    tells one task's conditions apart by a `readable_data_key`: Go uses the
+    bare parent name, so two conditions reading the same parent collide, and
+    Python appends the expression *and* the current time, so the same
+    declaration never maps twice to the same request. This SDK uses the
+    parent's name, plus `:<expression>` when there is one.
 
 ### Known limitations
 
@@ -291,6 +325,37 @@ These are implementation choices, not design goals:
   accepted by both supported engine versions
   (`a_task_without_an_execution_timeout_runs`), but the default the engine
   then applies was not measured.
+- **What conditions do was measured against hatchet-lite v0.80.0 and
+  v0.107.0**, by the nine `conditions::…` integration tests and by the spike
+  probes that preceded them — 21 registration probes and 12 behaviour probes,
+  each against both versions. The two behaved identically throughout, down to
+  the wording of what they rejected, so nothing here is gated on the engine
+  version. A statement below that rests on a single sighting says *observed*.
+  - **The payload of the event that released a task is not delivered to it.**
+    The Go SDK exposes `Context.TriggerData` and Python a `trigger_data`
+    property for exactly this, but on both supported engines the `triggers`
+    map a worker receives held nothing but `{"filter_payload": null}` — the
+    same as a run with no conditions at all — so this SDK has no accessor for
+    it. A task that needs to know what arrived has to be given it another way.
+  - **Skipping cascades.** Every task declared downstream of a skipped one is
+    skipped too, including the `on_success` task, which is parented on every
+    leaf. The run still *succeeds*. So `Context::was_skipped` is answered
+    from a task *beside* the skipped one rather than below it — the map it
+    reads carries tasks of the run that the reader never declared as parents.
+  - **A `cancel_if` was only ever measured cancelling a task that had not
+    started.** When it fired, the handler never ran and its
+    `Context::cancelled` token never triggered, and the caller waiting on the
+    run got `Error::RunFailed` with an empty message for that task. Whether a
+    condition that becomes true *after* the handler started can still
+    interrupt it was not measured.
+  - **CEL expressions are not checked when the workflow is registered.** The
+    engine accepted `this is not cel ((` without complaint (observed), so a
+    typo is a condition that never matches, which shows up as a task that
+    never starts rather than as an error.
+  - **Short sleep conditions are not dependable.** A one-second sleep
+    condition was observed never to fire on either version, while five
+    seconds and more fired as expected. The SDK rejects only a sleep that
+    rounds to zero milliseconds, which is what it would put on the wire.
 - **Everything verified against a real engine was verified against
   `hatchet-lite`**, at v0.80.0 and v0.107.0. Non-lite deployments were not
   tested; slot accounting and scheduling are engine-side decisions that a

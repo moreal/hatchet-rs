@@ -64,7 +64,9 @@ enum Kind {
 ///
 /// A sleep or event condition is a gate on *queueing*, so a task whose only
 /// conditions are a `skip_if` or `cancel_if` of that kind would never start
-/// at all; one is always paired with a `wait_for`.
+/// at all; one is always paired with a `wait_for` that is itself a sleep or
+/// an event. A `wait_for` made only of parent conditions does not release it
+/// — that was measured, and is why the declaration is rejected.
 ///
 /// Mistakes — an option that does not fit the kind, two conditions on one
 /// task sharing a readable key, a `skip_if` that could never be reached —
@@ -112,8 +114,15 @@ impl Condition {
 
     /// Satisfied once `duration` has passed since the task became eligible.
     ///
+    /// For a task with no parents that is the moment the run was *triggered*,
+    /// not the moment the engine got round to it: a six-second sleep was
+    /// measured firing about six seconds after the trigger even though an
+    /// unconditioned sibling in the same run did not start until four
+    /// seconds in.
+    ///
     /// The engine takes the duration as a string; this SDK sends whole
-    /// milliseconds, as the official Go SDK does. Short sleeps are not
+    /// milliseconds, as the official Go SDK does, so a duration under one
+    /// millisecond is rejected rather than rounded away. Short sleeps are not
     /// dependable: against both v0.80.0 and v0.107.0 a one-second sleep
     /// condition was observed never to fire, while a five-second one fired
     /// as expected. Prefer a few seconds or more.
@@ -131,6 +140,12 @@ impl Condition {
     /// this one — otherwise a namespaced client could never satisfy its own
     /// condition.) A key that already starts with the namespace is left
     /// alone, so another namespace's events can be waited on by full key.
+    ///
+    /// A condition still waiting is weighed against every later push of the
+    /// same key, not only the first: an [`expression`](Condition::expression)
+    /// that a push failed to satisfy leaves the condition pending, and a
+    /// subsequent push that does satisfy it releases the task (measured on
+    /// both supported engines).
     pub fn on_event(key: impl Into<String>) -> Self {
         Self::of(Kind::Event(key.into()))
     }
@@ -169,7 +184,11 @@ impl Condition {
     ///
     /// The default is `sleep:<duration>` for a sleep, the event key (before
     /// namespacing) for an event, and the parent's name for a parent
-    /// condition.
+    /// condition — plus `:<expression>` when a parent condition has one, so
+    /// that two conditions reading the same parent through different
+    /// expressions do not collide. (The official Python SDK folds the
+    /// expression *and* the current time into that key; the time is left out
+    /// here so that the same declaration always maps to the same request.)
     pub fn readable_key(mut self, key: impl Into<String>) -> Self {
         self.readable_key = Some(key.into());
         self
@@ -200,7 +219,10 @@ impl Condition {
         match &self.kind {
             Kind::Sleep(duration) => format!("sleep:{}", duration_expr(*duration)),
             Kind::Event(key) => key.clone(),
-            Kind::Parent(name) => name.clone(),
+            Kind::Parent(name) => match &self.expression {
+                Some(expression) => format!("{name}:{expression}"),
+                None => name.clone(),
+            },
         }
     }
 
@@ -221,9 +243,46 @@ impl Condition {
         matches!(self.kind, Kind::Sleep(_) | Kind::Event(_))
     }
 
+    /// The name of the first string this condition carries that is blank —
+    /// empty or nothing but whitespace — if any.
+    fn blank_field(&self) -> Option<&'static str> {
+        let blank = |value: &str| value.trim().is_empty();
+        match &self.kind {
+            Kind::Event(key) if blank(key) => return Some("event key"),
+            Kind::Parent(name) if blank(name) => return Some("parent name"),
+            _ => {}
+        }
+        if self.readable_key.as_deref().is_some_and(blank) {
+            return Some("readable key");
+        }
+        if self.expression.as_deref().is_some_and(blank) {
+            return Some("expression");
+        }
+        if self.scope.as_deref().is_some_and(blank) {
+            return Some("event scope");
+        }
+        None
+    }
+
     /// Why this condition cannot be sent, if any.
     fn invalid_reason(&self) -> Option<String> {
         let key = self.readable_data_key();
+        // Every string a condition carries names something the engine has to
+        // match on, so a blank one can only ever be a mistake — and one that
+        // shows up as a task that silently never starts rather than as an
+        // error, since the engine checks none of them.
+        if let Some(blank) = self.blank_field() {
+            return Some(if blank == "expression" {
+                "a condition was given a blank expression; leave `expression` off \
+                 to match unconditionally"
+                    .to_string()
+            } else {
+                format!(
+                    "a condition was given a blank {blank}; the engine matches on it \
+                     verbatim, so a blank one leaves the task waiting for ever"
+                )
+            });
+        }
         match &self.kind {
             Kind::Event(_) => {
                 if self.since.is_some() && self.scope.is_none() {
@@ -243,10 +302,13 @@ impl Condition {
                          parent or event condition can use"
                     ));
                 }
-                if *duration == Duration::ZERO {
+                // Whole milliseconds are what goes on the wire, so anything
+                // under one of them *is* a zero-duration sleep to the engine.
+                if duration.as_millis() == 0 {
                     return Some(format!(
-                        "the sleep condition `{key}` has a zero duration; a sleep \
-                         condition must wait for some time"
+                        "the sleep condition `{key}` rounds to zero milliseconds, which \
+                         is what the engine is sent; a sleep condition must wait for \
+                         some time"
                     ));
                 }
             }
@@ -395,7 +457,7 @@ impl<const N: usize> From<[OrGroup; N]> for ConditionSet {
     }
 }
 
-/// The gates of one task, in wire order.
+/// The gates of one task: `wait_for`, `skip_if`, `cancel_if`, in that order.
 pub(crate) type Gates<'a> = [(ConditionAction, &'a ConditionSet); 3];
 
 /// Why this task's conditions cannot be sent, if any. The caller adds the
@@ -433,13 +495,16 @@ pub(crate) fn validate(gates: Gates<'_>) -> Result<(), String> {
         }
     }
 
-    // A sleep or an event on `skip_if`/`cancel_if` gates queueing: with no
-    // `wait_for` to queue on, the task never starts and the run never
-    // finishes (observed on both v0.80.0 and v0.107.0; having parents does
-    // not help).
-    let waits = gates
-        .iter()
-        .any(|(action, set)| *action == ConditionAction::Queue && !set.is_empty());
+    // A sleep or an event on `skip_if`/`cancel_if` gates queueing: with
+    // nothing of that kind on `wait_for` to queue on, the task never starts
+    // and the run never finishes (observed on both v0.80.0 and v0.107.0).
+    // Neither parents nor a `wait_for` made only of parent conditions
+    // release it — measured, see
+    // `hatchet-integration-tests`' `conditions::a_parent_condition_wait_for_
+    // does_not_release_an_event_skip_if`.
+    let waits = gates.iter().any(|(action, set)| {
+        *action == ConditionAction::Queue && set.conditions().any(Condition::only_gates_queueing)
+    });
     if !waits {
         for (action, set) in gates {
             if action == ConditionAction::Queue {
@@ -448,10 +513,12 @@ pub(crate) fn validate(gates: Gates<'_>) -> Result<(), String> {
             if let Some(condition) = set.conditions().find(|c| c.only_gates_queueing()) {
                 return Err(format!(
                     "the `{}` condition `{}` waits on a sleep or an event, but the task \
-                     has no `wait_for`; the engine only weighs such a condition while \
-                     the task waits to be queued, so the task would never start — pair \
-                     it with a `wait_for` (a `skip_if` or `cancel_if` on a parent \
-                     condition needs no such pairing)",
+                     has no `wait_for` that does; the engine only weighs such a \
+                     condition while the task waits to be queued, so the task would \
+                     never start — add a `wait_for` on a sleep or an event (parents, \
+                     and a `wait_for` made only of parent conditions, do not count; a \
+                     `skip_if` or `cancel_if` on a parent condition needs no pairing at \
+                     all)",
                     action.gate(),
                     condition.readable_data_key()
                 ));
@@ -519,7 +586,10 @@ fn duration_expr(duration: Duration) -> String {
 }
 
 /// A `SystemTime` at or after the epoch, as the engine's timestamp.
-/// Validated earlier; an earlier time is clamped rather than panicking.
+///
+/// A time before 1970 is rejected by [`validate`], so the `unwrap_or` below
+/// is belt and braces; the nanosecond conversion cannot fail at all, since
+/// `subsec_nanos` is under a billion.
 fn timestamp(at: SystemTime) -> hatchet_proto::prost_types::Timestamp {
     let since_epoch = at.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
     hatchet_proto::prost_types::Timestamp {
@@ -638,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parent_condition_names_the_parent_and_defaults_its_key_to_that_name() {
+    fn a_parent_condition_names_the_parent_and_folds_its_expression_into_its_key() {
         let fetch = TaskBuilder::<(), u32>::new("fetch").handler(|_ctx, _input| async { Ok(1) });
         let conditions = only(
             Condition::parent(&fetch)
@@ -650,7 +720,7 @@ mod tests {
         };
         assert_eq!(parent.parent_readable_id, "fetch");
         let base = parent.base.as_ref().expect("a base condition");
-        assert_eq!(base.readable_data_key, "fetch");
+        assert_eq!(base.readable_data_key, "fetch:output.count > 0");
         assert_eq!(base.expression, "output.count > 0");
     }
 
@@ -840,6 +910,16 @@ mod tests {
                 "scope",
             ),
             (ConditionSet::from(Condition::sleep(Duration::ZERO)), "zero"),
+            // Rounds to `"0ms"` on the wire, which is the very value the
+            // zero-duration rule exists to keep off it.
+            (
+                ConditionSet::from(Condition::sleep(Duration::from_micros(500))),
+                "zero",
+            ),
+            (
+                ConditionSet::from(Condition::sleep(Duration::from_nanos(1))),
+                "zero",
+            ),
             (ConditionSet::from(any_of([])), "at least one"),
         ] {
             let Err(reason) = validate(gates(&set, &empty, &empty)) else {
@@ -900,6 +980,125 @@ mod tests {
         let empty = ConditionSet::default();
         let skip_if = ConditionSet::from(Condition::parent_by_name("fetch").expression("output.x"));
         assert!(validate(gates(&empty, &skip_if, &empty)).is_ok());
+    }
+
+    /// Measured on both supported engines: a `wait_for` made only of parent
+    /// conditions does not release a task that also carries a sleep or event
+    /// `skip_if`/`cancel_if` — it hangs exactly as one with no `wait_for` at
+    /// all does. Only a sleep or an event counts towards the pairing.
+    #[test]
+    fn a_wait_for_of_parent_conditions_alone_does_not_pair_with_an_event_skip_if() {
+        let empty = ConditionSet::default();
+        let wait_for =
+            ConditionSet::from(Condition::parent_by_name("start").expression("output.n"));
+        let skip_if = ConditionSet::from(Condition::on_event("never"));
+        let Err(reason) = validate(gates(&wait_for, &skip_if, &empty)) else {
+            panic!("a parent-only `wait_for` does not release an event `skip_if`");
+        };
+        assert!(reason.contains("skip_if"), "{reason}");
+        assert!(
+            reason.contains("sleep or an event"),
+            "the message must say what to add: {reason}"
+        );
+    }
+
+    #[test]
+    fn a_sleep_or_event_wait_for_does_pair_with_a_sleep_or_event_skip_or_cancel() {
+        let empty = ConditionSet::default();
+
+        let sleeping = ConditionSet::from(Condition::sleep(Duration::from_secs(9)));
+        let skip_if = ConditionSet::from(Condition::on_event("never"));
+        assert!(validate(gates(&sleeping, &skip_if, &empty)).is_ok());
+
+        let on_event = ConditionSet::from(Condition::on_event("go"));
+        let cancel_if = ConditionSet::from(Condition::sleep(Duration::from_secs(30)));
+        assert!(validate(gates(&on_event, &empty, &cancel_if)).is_ok());
+
+        // A parent condition beside a sleep in the same `wait_for` does not
+        // spoil the pairing.
+        let mixed = ConditionSet::from(Condition::parent_by_name("start"))
+            .and(Condition::sleep(Duration::from_secs(9)));
+        assert!(validate(gates(&mixed, &skip_if, &empty)).is_ok());
+    }
+
+    /// Two conditions on one parent, told apart by their expressions rather
+    /// than colliding on the bare parent name.
+    #[test]
+    fn parent_conditions_on_one_parent_with_different_expressions_get_different_keys() {
+        let wait_for =
+            ConditionSet::from(Condition::parent_by_name("fetch").expression("output.a"));
+        let skip_if = ConditionSet::from(Condition::parent_by_name("fetch").expression("output.b"));
+        let empty = ConditionSet::default();
+        assert!(
+            validate(gates(&wait_for, &skip_if, &empty)).is_ok(),
+            "the expression is part of the default key"
+        );
+
+        let conditions =
+            to_proto("", gates(&wait_for, &skip_if, &empty)).expect("two parent conditions");
+        let keys: Vec<&str> = conditions
+            .parent_override_conditions
+            .iter()
+            .map(|condition| condition.base.as_ref().unwrap().readable_data_key.as_str())
+            .collect();
+        assert_eq!(keys, ["fetch:output.a", "fetch:output.b"]);
+        for condition in &conditions.parent_override_conditions {
+            assert_eq!(condition.parent_readable_id, "fetch");
+        }
+    }
+
+    #[test]
+    fn a_parent_condition_without_an_expression_keeps_the_bare_parent_name() {
+        let conditions = only(Condition::parent_by_name("fetch").into());
+        let base = conditions.parent_override_conditions[0]
+            .base
+            .as_ref()
+            .expect("a base condition");
+        assert_eq!(base.readable_data_key, "fetch");
+    }
+
+    #[test]
+    fn two_identical_parent_conditions_still_need_a_readable_key_of_their_own() {
+        let wait_for =
+            ConditionSet::from(Condition::parent_by_name("fetch").expression("output.a"));
+        let skip_if = ConditionSet::from(Condition::parent_by_name("fetch").expression("output.a"));
+        let empty = ConditionSet::default();
+        let Err(reason) = validate(gates(&wait_for, &skip_if, &empty)) else {
+            panic!("the same parent and the same expression is still one key");
+        };
+        assert!(reason.contains("fetch:output.a"), "{reason}");
+        assert!(reason.contains("readable_key"), "{reason}");
+    }
+
+    #[test]
+    fn a_blank_string_on_a_condition_is_rejected() {
+        let empty = ConditionSet::default();
+        for (set, expected) in [
+            (ConditionSet::from(Condition::on_event("")), "event key"),
+            (ConditionSet::from(Condition::on_event("  ")), "event key"),
+            (
+                ConditionSet::from(Condition::parent_by_name("")),
+                "parent name",
+            ),
+            (
+                ConditionSet::from(Condition::on_event("go").readable_key("")),
+                "readable key",
+            ),
+            (
+                ConditionSet::from(Condition::parent_by_name("fetch").expression("")),
+                "expression",
+            ),
+            (
+                ConditionSet::from(Condition::on_event("go").expression(" \t")),
+                "expression",
+            ),
+        ] {
+            let Err(reason) = validate(gates(&set, &empty, &empty)) else {
+                panic!("expected a rejection mentioning {expected}");
+            };
+            assert!(reason.contains(expected), "{reason} (expected {expected})");
+            assert!(reason.contains("blank"), "{reason}");
+        }
     }
 
     #[test]

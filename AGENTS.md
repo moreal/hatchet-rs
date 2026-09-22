@@ -106,6 +106,12 @@ out to `libc::kill` to check whether an owner is still alive).
   (`harness::namespace("my_test")` → `it-my-test-k3f9qz`) and their own worker
   name, because they share one engine. Uppercase would not match: the SDK
   lowercases the whole registered workflow name.
+- **A sleep condition in a test is never shorter than five seconds**, and how
+  long it held a task back is measured from the *trigger*, never from another
+  task's arrival. A one-second sleep condition was observed never to fire on
+  either supported engine, and a sibling's start is at the engine's mercy
+  (0.4 s to 12 s into the same run), so a gap between two arrivals says
+  nothing.
 
 ## Changelog
 

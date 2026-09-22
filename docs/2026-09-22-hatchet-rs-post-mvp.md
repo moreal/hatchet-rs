@@ -3,7 +3,7 @@
 > **실행하는 에이전트에게:** 이 문서는 단계(P1–P11)별 작업 분해다. 각 단계를 시작할 때 superpowers:writing-plans로 **코드 수준 계획**(파일·테스트 코드·구현 코드·명령)을 `docs/plans/`에 먼저 쓰고, superpowers:subagent-driven-development(권장) 또는 superpowers:executing-plans로 실행한다. 단계마다 합격 기준을 모두 통과하고 보고한 뒤 다음 단계로 간다. 단계 간 이월 사항은 `docs/plans/carryover.md`에 적고, 처리하면 지운다.
 
 - 작성일: 2026-09-22
-- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)** — 아래 P1 절 참조.
+- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)** — 아래 각 절 참조.
 - 기준선: MVP(H0–H9) 완료. `main`의 `8715526` (`chore(changelog): manage the changelog with Sacho`). 크레이트 `hatchet-client`, `hatchet-proto`, `hatchet-testkit`, `hatchet-integration-tests`, `xtask`.
 - 목표: README "Not yet supported / roadmap"의 **모든 항목**과 `docs/plans/carryover.md`의 `## MVP 이후` **모든 항목**을 마일스톤에 배정해 구현한다. 구현하지 않기로 하는 항목은 이유와 함께 "결정 필요/보류"로 남긴다.
 - 제약: `AGENTS.md`와 동일. 특히 **커뮤니티 Rust SDK(eswolinsky3241, jakubadamw) 코드 참조·복사 금지**, 참고는 공식 Hatchet 저장소 v0.107.0(proto·Go·Python·TypeScript SDK)뿐. proto는 `api-contracts/`에 수정 없이 두고 생성 코드는 커밋한다(사용자에게 `protoc` 불필요). 최소 엔진 v0.80.0. 라이선스 MIT OR Apache-2.0. 게시·태그 푸시·공개 설정 변경은 대표 승인 없이 하지 않는다.
@@ -106,7 +106,9 @@ impl Context {
 
 ---
 
-## P2. 조건 — `wait_for` · `skip_if` · `cancel_if`
+## P2. 조건 — `wait_for` · `skip_if` · `cancel_if` — **완료 (2026-09-22)**
+
+> 합격 기준 1–6 전부 통과(기준 5는 v0.80.0·v0.107.0 양쪽 실제 엔진에서 `conditions::` 통합 테스트 9개). 계획과 달라진 점: (1) **`Context::trigger_data`를 만들지 않았다** — 조건을 만족시킨 이벤트의 페이로드를 엔진이 워커에 주지 않는다(두 버전 모두 `triggers`는 조건 없는 실행과 똑같이 `{"filter_payload": null}` 하나뿐이었다). (2) `cancel_if`는 **큐잉 게이트**다: 기준 5의 "실행 중 이벤트를 받으면 핸들러의 취소 신호가 발동한다"는 실제와 다르다 — 조건이 발동하면 핸들러는 아예 돌지 않고, 기다리던 쪽이 빈 메시지의 `Error::RunFailed`를 받는다(이미 실행 중인 핸들러를 중단시키는지는 미실측). (3) 그래서 sleep·이벤트 `skip_if`/`cancel_if`에는 **sleep이나 이벤트 `wait_for`가 반드시 있어야 한다**는 검증 규칙을 두었다 — 부모가 있어도, `wait_for`가 부모 조건만으로 돼 있어도 대신하지 못한다(실측: 그런 작업은 시작하지 않고 실행도 끝나지 않는다). 공식 SDK 둘 다 이 선언을 받아들인다. (4) `sleep_for`는 Go 형식인 밀리초(`"30000ms"`)로 보낸다 — 기준 1의 `"30s"`는 Python 형식이고, 엔진은 둘 다 받는다. (5) 부모 조건의 기본 `readable_data_key`는 `"<부모>:<식>"`(식이 있을 때)이다 — Go는 부모 이름뿐이라 충돌하고, Python은 현재 시각까지 넣어 매번 달라진다. (6) 이벤트 키에는 네임스페이스를 붙인다(Python을 따름, Go는 붙이지 않는다). (7) **버전 게이트는 필요 없었다** — 스파이크의 등록 프로브 21개와 동작 프로브 12개에서 두 버전의 관찰이 거부 메시지까지 같았다(기준 6은 "v0.80.0이 거부한 것 없음"으로 통과). 그 밖에: 계획의 `Condition::user_event`는 `Condition::on_event`로 나갔고, 기준 5c의 "건너뛴 작업의 자식이 관찰한다"는 건너뜀이 후손 전체로 전파되므로 "건너뛴 작업 **옆**의 작업이 관찰한다"로 바뀌었다.
 
 ### 목표
 작업이 시작·건너뛰기·취소되는 조건을 선언으로 표현한다. `CreateTaskOpts.conditions` 한 필드에 세 종류가 `Action` 값으로 구분되어 들어간다.
@@ -523,6 +525,7 @@ pub enum Error { /* ... */ Nondeterminism { task_run_id: String, invocation_coun
 
 ### 위험/미지수
 - **`node_id`·`branch_id`를 SDK가 어떻게 매기는지가 proto에 없다.** 0부터인지 1부터인지, `branch_id`가 언제 갈라지는지(`BranchDurableTask` RPC — `api-contracts/v1/workflows.proto:18, 59-69` — 는 명시적 분기용으로 보인다), 한 스트림에 여러 작업이 섞일 때의 규칙 — 전부 추정이다. **이 단계 전에 실제 엔진 스파이크가 반드시 필요하다**: Python SDK 컨테이너로 durable 작업을 돌리며 `DurableTask` 스트림을 프록시로 덤프해 실제 값을 본다(코드 복사가 아니라 와이어 관찰). 이것 없이 P6 계획을 신뢰하면 안 된다.
+- **durable 대기는 P2의 `Condition`을 다시 쓴다.** `DurableEventListenerConditions`(`api-contracts/v1/shared/condition.proto:46-49`)는 sleep·사용자 이벤트 조건을 그대로 받고 `pkg/worker/context.go:1186`이 `conditions.ToPB(v1.Action_CREATE)`로 만든다 — 공개 타입을 새로 만들지 말고 `Condition`에 `ConditionAction::Create` 경로와 별도 매핑 함수를 더한다(작업 조건의 짝맞춤 규칙은 durable 대기에 적용하면 안 된다). P2에서 실측한 사실 둘을 전제로 한다: **작업 조건에서는 엔진이 이벤트 페이로드를 워커에 주지 않는다**(그래서 `Context::trigger_data`가 없다) — durable 이벤트 대기는 값을 돌려주는지 **반드시 스파이크에서 먼저 확인한다**(Go의 `WaitResult`는 조건의 readable key — 이벤트 키나 `"sleep:<duration>"` — 별로 매칭된 페이로드를 준다: `pkg/worker/context.go:1034-1051`). 그리고 1초 이하 sleep 조건은 믿을 수 없다(테스트는 5초 이상).
 - **`wait_for`와 `entry_completed`의 짝맞춤**: 응답의 `ref`만으로 어떤 대기가 풀렸는지 구분되는지, 여러 `wait_for`가 동시에 떠 있을 수 있는지 미확인.
 - **`worker_status`를 언제 보내야 하는지** 미확인(주기적? 재연결 직후만?). 안 보내면 서버가 대기를 잃어버릴 수 있다.
 - durable 핸들러가 재실행될 때 "이미 한 일을 건너뛰는" 책임이 SDK에 있으므로, Rust의 `Future`가 중간에서 취소되는 모양(`server_evict`)과 재생이 섞이면 미묘한 버그가 나기 쉽다. 이 단계는 **테스트를 목 서버 중심으로 두껍게** 쌓는다.

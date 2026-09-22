@@ -10,8 +10,10 @@
 - **gzip 끄기 옵션**(Go의 `DisableGzipCompression`). 지금은 송수신 모두 항상 gzip이다(H9에서 이월 — TLS만 feature로 노출했다).
 - **공개 취소 API**(H9 Task 1에서 이월): `Context::cancelled()`는 취소를 *관찰*만 한다. 실행을 취소하려면 생성된 `AdminService::CancelTasks`를 직접 쓰거나 대시보드를 써야 한다(통합 테스트가 그렇게 한다). 장시간 작업 예제처럼 취소가 가장 중요한 모양에서 특히 아쉽다. REST 관리 기능과 함께 검토.
 - **취소된 실행이 `Error::RunFailed { message: "" }`로 온다**(P1 Task 5에서 관찰): 동시성 한도에 걸려 엔진이 취소한 실행은 빈 메시지의 `RunFailed`로 올라온다 — 실패와 취소를 호출자가 구분할 수 없다. 공개 취소 API(위 항목)와 함께 **P4**에서 별도 오류 변형(`Error::RunCancelled` 등)을 준다. 지금은 `Concurrency` rustdoc에 관찰 사실로 적어 두었다.
-- **`on_failure` 훅에 조건을 거는 것을 거부한다**(P1 리뷰에서 이월 → **P2**): 훅 작업도 일반 작업과 같은 `task_opts`를 지나가므로, P2에서 `wait_for`/`skip_if`/`cancel_if`가 생기면 `Workflow::on_failure`에 넘긴 작업의 조건은 `Error::InvalidDeclaration`으로 막는다(Go는 on-failure 작업을 덤프할 때 조건을 넣지 않는다).
-- **`on_success`와 건너뛴 잎 작업**(P1에서 이월 → **P2**): `on_success`는 잎 작업 전부를 부모로 둔 평범한 작업이다. P2의 `skip_if`로 잎 하나가 건너뛰어지면 `on_success`가 실행되는지(건너뛴 부모를 성공으로 보는지) 실제 엔진에서 확인하고, 필요하면 잎 계산이나 문서를 고친다.
+- **엔진은 조건을 만족시킨 이벤트의 페이로드를 워커에 전달하지 않는다**(P2 Task 0에서 v0.80.0·v0.107.0 모두 실측): Go는 `Context.TriggerData`(`pkg/worker/context.go:377-384`), Python은 `Context.trigger_data`로 노출하지만, 워커가 받는 `triggers`는 조건이 없는 평범한 실행과 똑같이 `{"filter_payload": null}` 하나뿐이었다. 그래서 P2는 `Context::trigger_data`를 만들지 않았다(언제나 빈 값을 주는 API가 된다). 새 엔진 버전에서 다시 확인하고, 전달되기 시작하면 접근자를 더한다. **P6**의 durable 대기는 같은 조건 proto를 쓰므로, 그쪽은 페이로드를 돌려주는지 따로 볼 것(Go의 `WaitResult`는 키별로 값을 준다).
+- **CANCEL 조건이 이미 실행 중인 핸들러를 중단시키는지 미실측**(P2에서 이월): 실측한 것은 "시작 전에 취소된다"뿐이다 — 조건이 발동하면 핸들러는 아예 돌지 않고 `Context::cancelled`도 발동하지 않으며, 기다리던 쪽은 빈 메시지의 `Error::RunFailed`를 받는다. `cancel_if` rustdoc과 README에 "미실측"으로 적어 두었다. 공개 취소 API(**P4**)를 만들 때 함께 재본다.
+- **`Condition::since`를 `scope` 없이 보냈을 때의 엔진 동작 미실측**(P2에서 이월): 지금은 `Error::InvalidDeclaration`으로 막는다(Go 문서가 "`WithEventScope`도 함께 필요하다"고 적은 것을 근거로 한 fail-closed 결정). Python은 허용한다. 엔진이 단독 `consider_events_since`를 존중한다면 우리 검증이 유효한 선언을 막고 있는 것이므로 완화한다.
+- **1초짜리 sleep 조건이 발동하지 않는 것을 관찰했다**(P2 Task 0, 두 버전 모두 — 5초는 정상): 원인을 더 파지 않았다. 통합 테스트와 예제는 5초 이상만 쓰고, rustdoc·README에 관찰로 적어 두었다. SDK는 밀리초로 0이 되는 sleep만 거부한다. 새 엔진에서 다시 확인할 것.
 
 ## 언제든 (유지보수자 전용 경로, 낮은 우선순위)
 - `xtask`의 `vendor::install`·`codegen::run`은 대상 디렉터리를 먼저 지운다. 중간 실패 시 부분 상태가 남는다(git으로 복구 가능). 고친다면 임시 디렉터리에 만든 뒤 교체.

@@ -620,8 +620,8 @@ fn leaf_names(tasks: &[TaskDef]) -> Vec<String> {
         .collect()
 }
 
-/// One task's three condition gates, in the order the engine's `Action` enum
-/// lists them.
+/// One task's three condition gates: `wait_for`, `skip_if`, `cancel_if`, in
+/// that order.
 fn gates(options: &TaskOptions) -> Gates<'_> {
     [
         (ConditionAction::Queue, &options.wait_for),
@@ -1602,6 +1602,28 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
         assert!(err.to_string().contains("`a`"), "{err}");
+        assert!(err.to_string().contains("parent"), "{err}");
+    }
+
+    /// Readable ids reach the engine exactly as they were declared — they are
+    /// not lowercased the way workflow and action names are — so a parent
+    /// condition whose spelling differs only in case would never match, and
+    /// is rejected rather than hanging.
+    #[test]
+    fn a_parent_condition_whose_case_differs_from_the_parent_is_an_error() {
+        let a = task("a");
+        let b = TaskBuilder::<serde_json::Value, serde_json::Value>::new("b")
+            .skip_if(Condition::parent_by_name("A").expression("output.ok"))
+            .handler(|_ctx, input| async move { Ok(input) })
+            .parent(&a);
+        let err = Workflow::new("pipeline")
+            .task(&a)
+            .task(&b)
+            .definition()
+            .to_request("")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidDeclaration(_)), "{err:?}");
+        assert!(err.to_string().contains("`A`"), "{err}");
         assert!(err.to_string().contains("parent"), "{err}");
     }
 

@@ -1,6 +1,6 @@
 # Running the examples against hatchet-lite
 
-These five examples are runnable `cargo` examples in `hatchet-client`. They
+These six examples are runnable `cargo` examples in `hatchet-client`. They
 need a real Hatchet engine to talk to; this walkthrough brings up
 `hatchet-lite` v0.107.0 in Docker, points the examples at it, runs each one,
 and cleans up afterwards.
@@ -105,6 +105,16 @@ cargo run -p hatchet-client --example event_trigger
 ```
 Expected final line: `the event-triggered task acknowledged order ord-1001`
 (the event id printed on the line before it is different every run)
+
+```sh
+cargo run -p hatchet-client --example conditions
+```
+Expected final line: `published chg-7 after the approval event; open-ticket was skipped: true`
+(the event id printed on the line before it is different every run. `publish`
+waits for an approval event *or* a ten-second sleep, whichever comes first,
+and the example pushes the event, so the run ends in well under ten seconds
+and says which of the two released the task; `open-ticket` is skipped because
+the review came back clean)
 
 ```sh
 cargo run -p hatchet-client --example worker_labels

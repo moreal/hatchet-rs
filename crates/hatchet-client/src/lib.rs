@@ -4,10 +4,11 @@
 //! configuration, connection, task/workflow declaration, the worker that runs
 //! them, the [`Context`] a handler gets, and triggering runs and pushing
 //! events from the client side, with [`Workflow::on_failure`] and
-//! [`Workflow::on_success`] handlers around a workflow. Durable tasks,
-//! conditions, sticky workers and the REST management API are not
-//! implemented; the repository's README lists the whole roadmap and the
-//! differences from the official Go SDK.
+//! [`Workflow::on_success`] handlers around a workflow and conditions on the
+//! tasks in it ([`TaskBuilder::wait_for`], [`skip_if`](TaskBuilder::skip_if)
+//! and [`cancel_if`](TaskBuilder::cancel_if)). Durable tasks, sticky workers
+//! and the REST management API are not implemented; the repository's README
+//! lists the whole roadmap and the differences from the official Go SDK.
 //!
 //! The oldest engine this SDK works with is [`MIN_ENGINE_VERSION`].
 //!

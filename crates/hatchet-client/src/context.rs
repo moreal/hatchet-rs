@@ -317,10 +317,16 @@ impl Context {
     /// Whether `parent` was skipped by its own
     /// [`skip_if`](crate::TaskBuilder::skip_if) conditions.
     ///
-    /// A skipped parent does not fail the workflow and does not hold its
-    /// children back — they run, and see this. Reading its output with
-    /// [`parent_output`](Context::parent_output) is an [`Error::ParentOutput`]
-    /// that says it was skipped.
+    /// A skipped task does not fail the workflow, and reading its output with
+    /// [`parent_output`](Context::parent_output) is an
+    /// [`Error::ParentOutput`] that says it was skipped.
+    ///
+    /// Skipping cascades, so the handler asking this is usually *beside* the
+    /// skipped task rather than below it: a task declared downstream of a
+    /// skipped one is skipped too and never runs to ask. That works because
+    /// the map this reads is not limited to the tasks declared as parents —
+    /// on both supported engines it carried tasks of the same run that the
+    /// reader had not declared at all.
     ///
     /// A parent is read as skipped when its recorded value is the JSON object
     /// `{"skipped": true}` — the marker the official Go
