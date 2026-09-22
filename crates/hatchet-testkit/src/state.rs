@@ -62,6 +62,10 @@ pub(crate) struct State {
     /// How many ids the next `BulkTriggerWorkflow` answer is short of what was
     /// asked for, if a test scripted one. Taken out by that one call.
     short_bulk_trigger: Mutex<Option<usize>>,
+    /// What a filter-only `CancelTasks`/`ReplayTasks` is answered with.
+    matching_tasks: Mutex<Vec<String>>,
+    /// What `GetRunDetails` answers, by external id.
+    run_details: Mutex<HashMap<String, hatchet_proto::v1::GetRunDetailsResponse>>,
 }
 
 /// One open `SubscribeToWorkflowRuns` subscription.
@@ -91,6 +95,8 @@ impl State {
             run_subscribers: Mutex::new(HashMap::new()),
             run_subscriptions: AtomicU64::new(0),
             short_bulk_trigger: Mutex::new(None),
+            matching_tasks: Mutex::new(Vec::new()),
+            run_details: Mutex::new(HashMap::new()),
         }
     }
 
@@ -211,6 +217,38 @@ impl State {
     /// unless a test scripted it, and scripted only for one call.
     pub(crate) fn take_short_bulk_trigger(&self) -> usize {
         lock(&self.short_bulk_trigger).take().unwrap_or(0)
+    }
+
+    pub(crate) fn set_matching_tasks(&self, ids: Vec<String>) {
+        *lock(&self.matching_tasks) = ids;
+        self.changed.notify_waiters();
+    }
+
+    /// The ids a cancel or replay is answered with: the ones asked for, or —
+    /// when the request named none, so it was a filter — whatever the test
+    /// said the filter matches.
+    pub(crate) fn answer_for(&self, asked: Vec<String>) -> Vec<String> {
+        if asked.is_empty() {
+            lock(&self.matching_tasks).clone()
+        } else {
+            asked
+        }
+    }
+
+    pub(crate) fn set_run_details(
+        &self,
+        external_id: String,
+        details: hatchet_proto::v1::GetRunDetailsResponse,
+    ) {
+        lock(&self.run_details).insert(external_id, details);
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn run_details(
+        &self,
+        external_id: &str,
+    ) -> Option<hatchet_proto::v1::GetRunDetailsResponse> {
+        lock(&self.run_details).get(external_id).cloned()
     }
 
     /// Queues an action for whichever listener asks for one next.

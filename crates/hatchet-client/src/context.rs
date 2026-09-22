@@ -752,7 +752,7 @@ impl Context {
         // engine answers a subscription for a run that has already finished
         // straight away.
         let run_id = self.trigger_child("run", task.name(), input, &opts).await?;
-        let event = self.engine("run")?.runs().wait(run_id).await?;
+        let event = self.engine("run")?.run_listener().wait(run_id).await?;
         crate::runs::output_of(&event, task.name())
     }
 

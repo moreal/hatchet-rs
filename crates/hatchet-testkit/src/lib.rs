@@ -398,6 +398,23 @@ impl MockEngine {
         self.state.short_change_next_bulk_trigger(missing);
     }
 
+    /// What the next filter-only `CancelTasks`/`ReplayTasks` is answered
+    /// with. A request that names ids is always answered with those ids.
+    pub fn set_matching_tasks(&self, ids: impl IntoIterator<Item = impl Into<String>>) {
+        self.state
+            .set_matching_tasks(ids.into_iter().map(Into::into).collect());
+    }
+
+    /// What `GetRunDetails` answers for `external_id`. Nothing is answered
+    /// for an id that was never set: the call fails with `NotFound`.
+    pub fn set_run_details(
+        &self,
+        external_id: impl Into<String>,
+        details: hatchet_proto::v1::GetRunDetailsResponse,
+    ) {
+        self.state.set_run_details(external_id.into(), details);
+    }
+
     /// Sends `event` to every `SubscribeToWorkflowRuns` stream open right now.
     ///
     /// Nobody listening means nobody hears it: unlike

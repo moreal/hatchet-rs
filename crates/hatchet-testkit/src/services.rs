@@ -49,7 +49,8 @@ impl AdminService for MockAdmin {
         request: Request<v1::CancelTasksRequest>,
     ) -> Result<Response<v1::CancelTasksResponse>, Status> {
         self.state.enter("CancelTasks", &request)?;
-        unsupported("CancelTasks")
+        let cancelled_tasks = self.state.answer_for(request.into_inner().external_ids);
+        Ok(Response::new(v1::CancelTasksResponse { cancelled_tasks }))
     }
 
     async fn replay_tasks(
@@ -57,7 +58,8 @@ impl AdminService for MockAdmin {
         request: Request<v1::ReplayTasksRequest>,
     ) -> Result<Response<v1::ReplayTasksResponse>, Status> {
         self.state.enter("ReplayTasks", &request)?;
-        unsupported("ReplayTasks")
+        let replayed_tasks = self.state.answer_for(request.into_inner().external_ids);
+        Ok(Response::new(v1::ReplayTasksResponse { replayed_tasks }))
     }
 
     async fn trigger_workflow_run(
@@ -73,7 +75,13 @@ impl AdminService for MockAdmin {
         request: Request<v1::GetRunDetailsRequest>,
     ) -> Result<Response<v1::GetRunDetailsResponse>, Status> {
         self.state.enter("GetRunDetails", &request)?;
-        unsupported("GetRunDetails")
+        let external_id = request.into_inner().external_id;
+        // Not found rather than an empty answer: a test that forgot to set
+        // the details must fail, not pass on a run with no tasks.
+        self.state
+            .run_details(&external_id)
+            .map(Response::new)
+            .ok_or_else(|| Status::not_found(format!("no run {external_id}")))
     }
 
     async fn branch_durable_task(

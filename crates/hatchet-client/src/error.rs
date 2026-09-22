@@ -105,6 +105,21 @@ pub enum Error {
         reason: String,
     },
 
+    /// The engine reported a run status this SDK has no name for. Only an
+    /// engine newer than this SDK can produce it: the statuses of
+    /// `api-contracts/v1/workflows.proto` are all covered. Reported rather
+    /// than rounded to a status we do know, which is what the official Go
+    /// SDK does (`pkg/client/admin.go:136-137`, unknown → `QUEUED`).
+    #[error(
+        "the engine reported run status {status} for run {run_id}, which this SDK does not know"
+    )]
+    UnknownRunStatus {
+        /// The run being asked about.
+        run_id: String,
+        /// The value on the wire.
+        status: i32,
+    },
+
     /// The stream a run's result would have arrived on was given up on: the
     /// engine ended it in a way reconnecting cannot fix, or kept ending it.
     /// The run itself is unaffected — it is still running, and waiting for it

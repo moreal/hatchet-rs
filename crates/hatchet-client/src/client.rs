@@ -16,6 +16,7 @@ use tonic::codec::CompressionEncoding;
 
 use crate::events::EventsClient;
 use crate::rate_limits::RateLimitsClient;
+use crate::runs::client::RunsClient;
 use crate::runs::listener::{RequestStream, RunListener};
 use crate::transport::{self, GrpcService};
 use crate::worker::WorkerBuilder;
@@ -197,7 +198,10 @@ impl Client {
 
     /// The listener every wait for a run result goes through. One per client,
     /// however many runs are waited for.
-    pub(crate) fn runs(&self) -> &RunListener {
+    ///
+    /// Named `run_listener` rather than `runs` because [`Client::runs`] is
+    /// the public run-control client.
+    pub(crate) fn run_listener(&self) -> &RunListener {
         &self.inner.runs
     }
 
@@ -243,6 +247,11 @@ impl Client {
     /// Creates and raises the tenant's rate limits.
     pub fn rate_limits(&self) -> RateLimitsClient {
         RateLimitsClient::new(self.clone())
+    }
+
+    /// Cancels, replays and inspects runs the engine already knows about.
+    pub fn runs(&self) -> RunsClient {
+        RunsClient::new(self.clone())
     }
 
     /// Starts configuring a worker named `name`. The name is how the engine's

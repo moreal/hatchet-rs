@@ -93,3 +93,29 @@ async fn v1_admin_put_workflow() {
         .await;
     assert_eq!(recorder.path(), "/v1.AdminService/PutWorkflow");
 }
+
+#[tokio::test]
+async fn v1_admin_cancel_tasks() {
+    let recorder = PathRecorder::default();
+    let mut client = AdminServiceClient::new(recorder.clone());
+    let _ = client.cancel_tasks(v1::CancelTasksRequest::default()).await;
+    assert_eq!(recorder.path(), "/v1.AdminService/CancelTasks");
+}
+
+#[tokio::test]
+async fn v1_admin_replay_tasks() {
+    let recorder = PathRecorder::default();
+    let mut client = AdminServiceClient::new(recorder.clone());
+    let _ = client.replay_tasks(v1::ReplayTasksRequest::default()).await;
+    assert_eq!(recorder.path(), "/v1.AdminService/ReplayTasks");
+}
+
+#[tokio::test]
+async fn v1_admin_get_run_details() {
+    let recorder = PathRecorder::default();
+    let mut client = AdminServiceClient::new(recorder.clone());
+    let _ = client
+        .get_run_details(v1::GetRunDetailsRequest::default())
+        .await;
+    assert_eq!(recorder.path(), "/v1.AdminService/GetRunDetails");
+}

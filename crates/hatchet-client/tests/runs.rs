@@ -18,7 +18,8 @@ use hatchet_client::hatchet_proto::root::{
 use hatchet_client::hatchet_proto::v1;
 use hatchet_client::tonic::{Code, Status};
 use hatchet_client::{
-    Client, Context, DesiredLabel, Error, Priority, RunOpts, TaskBuilder, TlsStrategy, Workflow,
+    Client, Context, DesiredLabel, Error, Priority, RunOpts, RunStatus, TaskBuilder, TasksFilter,
+    TlsStrategy, Workflow,
 };
 use hatchet_testkit::MockEngine;
 use serde::{Deserialize, Serialize};
@@ -807,4 +808,388 @@ async fn a_bulk_trigger_idempotency_collision_keeps_the_runs_that_started() {
     assert_eq!(started, vec!["run-1".to_string()]);
     assert_eq!(collisions.len(), 1);
     assert_eq!(collisions[0].existing_run_id, "run-0");
+}
+
+// --- P4: run control (cancel/replay/details) -------------------------------
+
+#[tokio::test]
+async fn cancel_sends_the_ids_it_was_given_and_no_filter() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+
+    let cancelled = tokio::time::timeout(NEVER, client.runs().cancel(["a", "b"]))
+        .await
+        .expect("cancel answers")
+        .expect("the mock engine accepts it");
+
+    assert_eq!(cancelled, vec!["a".to_string(), "b".to_string()]);
+    let requests = engine.requests_to::<v1::CancelTasksRequest>("CancelTasks");
+    assert_eq!(requests.len(), 1, "one call, not one per id");
+    assert_eq!(
+        requests[0].external_ids,
+        vec!["a".to_string(), "b".to_string()]
+    );
+    assert!(
+        requests[0].filter.is_none(),
+        "ids and a filter are exclusive"
+    );
+}
+
+#[tokio::test]
+async fn replay_sends_the_ids_it_was_given_and_no_filter() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+
+    let replayed = tokio::time::timeout(NEVER, client.runs().replay(vec!["run-1".to_string()]))
+        .await
+        .expect("replay answers")
+        .expect("the mock engine accepts it");
+
+    assert_eq!(replayed, vec!["run-1".to_string()]);
+    let requests = engine.requests_to::<v1::ReplayTasksRequest>("ReplayTasks");
+    assert_eq!(requests[0].external_ids, vec!["run-1".to_string()]);
+    assert!(requests[0].filter.is_none());
+}
+
+/// `Vec<String>`, `&[&str]` and an iterator of `String` all go in: what a
+/// caller holds is usually the ids a bulk trigger handed back.
+#[tokio::test]
+async fn cancel_takes_anything_that_turns_into_strings() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let owned = vec!["x".to_string()];
+
+    client.runs().cancel(owned.clone()).await.unwrap();
+    client.runs().cancel(["y"]).await.unwrap();
+    client
+        .runs()
+        .cancel(owned.iter().map(String::as_str))
+        .await
+        .unwrap();
+
+    assert_eq!(engine.calls_to("CancelTasks").len(), 3);
+}
+
+#[tokio::test]
+async fn cancelling_nothing_is_an_invalid_argument_and_makes_no_call() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+
+    let error = client
+        .runs()
+        .cancel(Vec::<String>::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+    let blank = client.runs().replay(["  "]).await.unwrap_err();
+    assert!(matches!(blank, Error::InvalidArgument(_)), "{blank:?}");
+
+    assert!(engine.calls_to("CancelTasks").is_empty());
+    assert!(engine.calls_to("ReplayTasks").is_empty());
+}
+
+#[tokio::test]
+async fn cancel_matching_sends_the_filter_and_no_ids() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    engine.set_matching_tasks(["run-7"]);
+
+    let since = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let cancelled = tokio::time::timeout(
+        NEVER,
+        client.runs().cancel_matching(
+            TasksFilter::new()
+                .since(since)
+                .statuses([RunStatus::Queued, RunStatus::Running])
+                .workflow_ids(["wf-1"])
+                .additional_metadata([("customer", "acme")]),
+        ),
+    )
+    .await
+    .expect("cancel_matching answers")
+    .expect("the mock engine accepts it");
+
+    assert_eq!(cancelled, vec!["run-7".to_string()]);
+    let requests = engine.requests_to::<v1::CancelTasksRequest>("CancelTasks");
+    assert!(
+        requests[0].external_ids.is_empty(),
+        "a filter carries no ids"
+    );
+    let filter = requests[0].filter.as_ref().expect("the filter is sent");
+    assert_eq!(
+        filter.statuses,
+        vec!["QUEUED".to_string(), "RUNNING".to_string()]
+    );
+    assert_eq!(
+        filter.since.as_ref().map(|t| t.seconds),
+        Some(1_700_000_000)
+    );
+    assert!(filter.until.is_none());
+    assert_eq!(filter.workflow_ids, vec!["wf-1".to_string()]);
+    assert_eq!(
+        filter.additional_metadata,
+        vec!["customer:acme".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn replay_matching_sends_the_same_filter_shape() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    engine.set_matching_tasks(["run-8", "run-9"]);
+
+    let replayed = client
+        .runs()
+        .replay_matching(
+            TasksFilter::new()
+                .since(std::time::UNIX_EPOCH)
+                .statuses([RunStatus::Queued]),
+        )
+        .await
+        .expect("the mock engine accepts it");
+
+    assert_eq!(replayed.len(), 2);
+    let requests = engine.requests_to::<v1::ReplayTasksRequest>("ReplayTasks");
+    let filter = requests[0].filter.as_ref().expect("the filter is sent");
+    assert_eq!(
+        filter.since.as_ref().map(|t| t.seconds),
+        Some(0),
+        "UNIX_EPOCH goes out as 0"
+    );
+    assert_eq!(filter.statuses, vec!["QUEUED".to_string()]);
+}
+
+#[tokio::test]
+async fn a_filter_with_no_narrowing_criterion_is_an_invalid_argument() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+
+    let error = client
+        .runs()
+        .cancel_matching(TasksFilter::new().since(std::time::UNIX_EPOCH))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+    assert!(engine.calls_to("CancelTasks").is_empty());
+}
+
+#[tokio::test]
+async fn an_until_before_the_since_is_an_invalid_argument() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let since = std::time::UNIX_EPOCH + Duration::from_secs(100);
+
+    let error = client
+        .runs()
+        .cancel_matching(
+            TasksFilter::new()
+                .since(since)
+                .until(std::time::UNIX_EPOCH)
+                .statuses([RunStatus::Running]),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+    assert!(engine.calls_to("CancelTasks").is_empty());
+}
+
+#[tokio::test]
+async fn a_blank_metadata_key_or_workflow_id_is_an_invalid_argument() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let filter = || TasksFilter::new().since(std::time::UNIX_EPOCH);
+
+    for bad in [
+        filter().additional_metadata([("  ", "acme")]),
+        filter().workflow_ids([" "]),
+    ] {
+        let error = client.runs().cancel_matching(bad).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+    }
+    assert!(engine.calls_to("CancelTasks").is_empty());
+}
+
+/// The `bytes` fields are the trap here: `input`, `output` and
+/// `additional_metadata` are `bytes` in `GetRunDetailsResponse`, not the
+/// `string` a trigger sends.
+#[tokio::test]
+async fn details_decodes_the_bytes_fields_and_finds_a_task_by_its_name() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let review = agent_run("agent-run");
+
+    engine.set_run_details(
+        "run-1",
+        v1::GetRunDetailsResponse {
+            input: br#"{"repo":"hatchet-rs"}"#.to_vec(),
+            status: v1::RunStatus::Completed as i32,
+            task_runs: std::collections::HashMap::from([(
+                // The map key is whatever the engine chose; the SDK indexes
+                // by the value's `readable_id`, so both spellings work.
+                "whatever-the-engine-keys-by".to_string(),
+                v1::TaskRunDetail {
+                    external_id: "task-1".to_string(),
+                    status: v1::RunStatus::Completed as i32,
+                    error: None,
+                    output: Some(br#"{"pr":"42"}"#.to_vec()),
+                    readable_id: "agent-run".to_string(),
+                    is_evicted: false,
+                },
+            )]),
+            done: true,
+            additional_metadata: br#"{"customer":"acme"}"#.to_vec(),
+            is_evicted: false,
+        },
+    );
+
+    let details = tokio::time::timeout(NEVER, client.runs().details("run-1"))
+        .await
+        .expect("details answers")
+        .expect("the mock engine answers");
+
+    assert_eq!(details.status(), RunStatus::Completed);
+    assert!(details.is_done());
+    assert!(!details.is_evicted());
+    assert_eq!(details.input::<In>().unwrap(), input("hatchet-rs"));
+    assert_eq!(
+        details.additional_metadata::<Value>().unwrap(),
+        json!({"customer": "acme"})
+    );
+
+    let task = details
+        .task(&review)
+        .expect("the task is found by its name");
+    assert_eq!(task.id(), "task-1");
+    assert_eq!(task.status(), RunStatus::Completed);
+    assert!(task.error().is_none());
+    assert_eq!(
+        details.output_of(&review).unwrap(),
+        Out {
+            pr: Some("42".to_string())
+        }
+    );
+
+    let listed: Vec<&str> = details.tasks().map(|(name, _)| name).collect();
+    assert_eq!(listed, vec!["agent-run"]);
+
+    let requests = engine.requests_to::<v1::GetRunDetailsRequest>("GetRunDetails");
+    assert_eq!(requests[0].external_id, "run-1");
+}
+
+#[tokio::test]
+async fn details_of_a_task_that_failed_carries_its_error_and_no_output() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let review = agent_run("agent-run");
+    engine.set_run_details(
+        "run-2",
+        v1::GetRunDetailsResponse {
+            input: b"{}".to_vec(),
+            status: v1::RunStatus::Failed as i32,
+            task_runs: std::collections::HashMap::from([(
+                "agent-run".to_string(),
+                v1::TaskRunDetail {
+                    external_id: "task-2".to_string(),
+                    status: v1::RunStatus::Failed as i32,
+                    error: Some("boom".to_string()),
+                    output: None,
+                    readable_id: "agent-run".to_string(),
+                    is_evicted: false,
+                },
+            )]),
+            done: true,
+            additional_metadata: Vec::new(),
+            is_evicted: false,
+        },
+    );
+
+    let details = client.runs().details("run-2").await.unwrap();
+    assert_eq!(details.status(), RunStatus::Failed);
+    assert_eq!(details.task(&review).unwrap().error(), Some("boom"));
+    let error = details.output_of(&review).unwrap_err();
+    assert!(matches!(error, Error::RunOutput { .. }), "{error:?}");
+    // An absent metadata payload is absent, not `null`.
+    let missing = details.additional_metadata::<Value>().unwrap_err();
+    assert!(matches!(missing, Error::RunOutput { .. }), "{missing:?}");
+}
+
+#[tokio::test]
+async fn an_empty_error_on_a_successful_task_is_not_an_error() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let review = agent_run("agent-run");
+    engine.set_run_details(
+        "run-5",
+        v1::GetRunDetailsResponse {
+            input: b"{}".to_vec(),
+            status: v1::RunStatus::Completed as i32,
+            task_runs: std::collections::HashMap::from([(
+                "agent-run".to_string(),
+                v1::TaskRunDetail {
+                    external_id: "task-5".to_string(),
+                    status: v1::RunStatus::Completed as i32,
+                    error: Some(String::new()),
+                    output: Some(br#"{"pr":null}"#.to_vec()),
+                    readable_id: "agent-run".to_string(),
+                    is_evicted: false,
+                },
+            )]),
+            done: true,
+            additional_metadata: Vec::new(),
+            is_evicted: false,
+        },
+    );
+
+    let details = client.runs().details("run-5").await.unwrap();
+    assert_eq!(details.task(&review).unwrap().error(), None);
+}
+
+#[tokio::test]
+async fn a_run_status_this_sdk_does_not_know_is_an_error_not_a_guess() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    engine.set_run_details(
+        "run-3",
+        v1::GetRunDetailsResponse {
+            status: 99,
+            done: true,
+            ..v1::GetRunDetailsResponse::default()
+        },
+    );
+
+    let error = client.runs().details("run-3").await.unwrap_err();
+    let Error::UnknownRunStatus { run_id, status } = &error else {
+        panic!("expected an unknown status error, got {error:?}");
+    };
+    assert_eq!(run_id, "run-3");
+    assert_eq!(*status, 99);
+}
+
+/// The gate: an engine without the RPC answers `Unimplemented`, and the SDK
+/// says which version it thinks the engine is (best-effort).
+#[tokio::test]
+async fn details_on_an_engine_without_the_rpc_names_the_engine_version() {
+    let engine = MockEngine::start().await;
+    engine.set_version("v0.80.0");
+    let client = client_for(&engine);
+    engine.fail_next("GetRunDetails", Status::unimplemented("unknown method"));
+
+    let error = client.runs().details("run-4").await.unwrap_err();
+    let Error::UnsupportedFeature { feature, found, .. } = &error else {
+        panic!("expected an unsupported-feature error, got {error:?}");
+    };
+    assert!(feature.contains("run details"), "{feature}");
+    assert_eq!(found, "v0.80.0");
+}
+
+#[tokio::test]
+async fn details_of_a_blank_run_id_is_an_invalid_argument_and_makes_no_call() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+
+    let error = client.runs().details("  ").await.unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+    assert!(engine.calls_to("GetRunDetails").is_empty());
 }

@@ -18,7 +18,14 @@ use crate::runs::listener::RunListener;
 use crate::{Client, RunOpts, Task, Workflow, retry, trigger};
 
 pub(crate) mod bulk;
+pub(crate) mod client;
+pub(crate) mod details;
+pub(crate) mod filter;
 pub(crate) mod listener;
+
+pub use client::RunsClient;
+pub use details::{RunDetails, TaskRunDetail};
+pub use filter::{RunStatus, TasksFilter};
 
 impl<I, O> Task<I, O> {
     /// Triggers a run of this task and hands back a handle to it, without
@@ -68,7 +75,7 @@ impl<I, O> Task<I, O> {
         Ok(RunHandle {
             run_id,
             task_name: self.name().to_string(),
-            listener: client.runs().clone(),
+            listener: client.run_listener().clone(),
             _output: PhantomData,
         })
     }
@@ -197,7 +204,7 @@ impl<I, O> Task<I, O> {
             .map(|run_id| RunHandle {
                 run_id,
                 task_name: self.name().to_string(),
-                listener: client.runs().clone(),
+                listener: client.run_listener().clone(),
                 _output: PhantomData,
             })
             .collect())
@@ -221,7 +228,7 @@ impl Workflow {
         let run_id = trigger(client, self.name(), input, &opts).await?;
         Ok(WorkflowRunHandle {
             run_id,
-            listener: client.runs().clone(),
+            listener: client.run_listener().clone(),
         })
     }
 
@@ -285,7 +292,7 @@ impl Workflow {
             .into_iter()
             .map(|run_id| WorkflowRunHandle {
                 run_id,
-                listener: client.runs().clone(),
+                listener: client.run_listener().clone(),
             })
             .collect())
     }
