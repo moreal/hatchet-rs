@@ -22,6 +22,13 @@ use hatchet_testkit::{MockEngine, pin_paused_clock};
 /// than hang the suite. Far past anything a passing test waits for.
 const NEVER: Duration = Duration::from_secs(10);
 
+/// The bound for the two tests whose engine takes its time on purpose: one
+/// waits out the SDK's reconnect backoff ten times over (capped at thirty
+/// seconds each), the other a subscription the mock answers a minute late.
+/// Far past what either needs, and virtual time like everything else here —
+/// the clock is paused.
+const SLOWLY: Duration = Duration::from_secs(10 * 60);
+
 fn client_for(engine: &MockEngine) -> Client {
     Client::builder()
         .token(engine.token())
@@ -59,11 +66,26 @@ fn status_event(run_id: &str, resource: ResourceType, event: ResourceEventType) 
 
 /// The next chunk, bounded.
 async fn next(stream: &mut hatchet_client::OutputStream) -> StreamChunk {
-    tokio::time::timeout(NEVER, stream.next())
+    next_within(stream, NEVER).await
+}
+
+/// The next chunk, within `bound` — for the tests whose engine takes its time
+/// on purpose.
+async fn next_within(stream: &mut hatchet_client::OutputStream, bound: Duration) -> StreamChunk {
+    tokio::time::timeout(bound, stream.next())
         .await
         .expect("timed out waiting for a chunk")
         .expect("the stream ended early")
         .expect("the chunk is not an error")
+}
+
+/// `OutputStream` is promised to be storable in a struct and movable into a
+/// task. That holds by construction today, so nothing would fail if it stopped
+/// holding — except this.
+#[test]
+fn an_output_stream_is_send_unpin_and_static() {
+    fn assert<T: Send + Unpin + 'static>() {}
+    assert::<hatchet_client::OutputStream>();
 }
 
 /// Criterion 1: chunks pushed in order come out in order, with the fields the
@@ -340,6 +362,138 @@ async fn a_fatal_error_is_yielded_and_ends_the_stream() {
             .is_none(),
     );
     assert_eq!(engine.calls_to("SubscribeToWorkflowEvents").len(), 1);
+}
+
+/// A subscription the engine has not answered by the time `stream` returns is
+/// handed to the background task, not thrown away: the same subscription goes
+/// on, so nothing published while the caller was waiting is lost and the
+/// engine is never asked twice.
+///
+/// This is the ordinary path, not an edge case — both supported engines were
+/// observed holding back response headers until they had an event, for far
+/// longer than the SDK is willing to wait before handing the stream back.
+#[tokio::test(start_paused = true)]
+async fn a_subscription_that_is_answered_late_is_the_one_that_is_used() {
+    let _pin = pin_paused_clock();
+    let engine = MockEngine::start().await;
+    // Longer than the SDK's open timeout, whatever it is, so the stream is
+    // handed back while this call is still unanswered.
+    engine.delay_event_subscription_headers(Duration::from_secs(60));
+    let client = client_for(&engine);
+
+    let opening = tokio::spawn({
+        let client = client.clone();
+        async move { client.runs().stream("run-13").await }
+    });
+    // The engine registers the subscription before it answers, so this chunk
+    // reaches it — and is lost if the SDK abandons that call and opens
+    // another.
+    engine.wait_for_event_subscribers(1).await;
+    engine.push_workflow_event(chunk("run-13", "task-1", 0, "chunk-0"));
+
+    let mut stream = tokio::time::timeout(SLOWLY, opening)
+        .await
+        .expect("timed out waiting for the stream to be handed back")
+        .expect("the opening task panicked")
+        .expect("the subscription opens");
+    engine.push_workflow_event(chunk("run-13", "task-1", 1, "chunk-1"));
+
+    // Both chunks, in order and with no gap between them — `next` fails the
+    // test on an `Error::StreamGap` as on any other error.
+    assert_eq!(next_within(&mut stream, SLOWLY).await.payload, "chunk-0");
+    assert_eq!(next_within(&mut stream, SLOWLY).await.payload, "chunk-1");
+    assert_eq!(
+        engine.calls_to("SubscribeToWorkflowEvents").len(),
+        1,
+        "the subscription that was opened is the one that is read",
+    );
+}
+
+/// A caller that gives up on the call before it returns — a `timeout` around
+/// it, a `select!` that loses — takes the subscription it started with it.
+///
+/// The attempt outlives the call on purpose (see the test above), so this is
+/// the other half of that: it outlives a caller that is *still there*, not one
+/// that has gone.
+#[tokio::test(start_paused = true)]
+async fn abandoning_the_call_closes_the_subscription_it_started() {
+    let _pin = pin_paused_clock();
+    let engine = MockEngine::start().await;
+    // Long enough that "the engine answered" cannot be what closes the
+    // subscription within the assertion below.
+    let unanswered = Duration::from_secs(60);
+    engine.delay_event_subscription_headers(unanswered);
+    let client = client_for(&engine);
+
+    let opened_at = tokio::time::Instant::now();
+    let opening = tokio::spawn({
+        let client = client.clone();
+        async move { client.runs().stream("run-14").await }
+    });
+    engine.wait_for_event_subscribers(1).await;
+    opening.abort();
+
+    engine.wait_for_event_subscribers(0).await;
+    assert!(
+        opened_at.elapsed() < unanswered,
+        "the subscription outlived the caller until the engine answered, {:?} in",
+        opened_at.elapsed(),
+    );
+}
+
+/// A subscription that keeps being ended by the same `Internal`, delivering
+/// nothing in between, is given up on rather than reconnected for ever.
+///
+/// `Internal` is transient in general — a restarting engine sends it — and the
+/// SDK's classification says so. But it is also exactly what a non-UTF-8
+/// `put_stream` payload makes the engine end every subscriber with, and that
+/// one never heals: the chunk is replayed to the next subscription and breaks
+/// it the same way. Reconnecting for ever would leave `next()` waiting on a
+/// stream that can no longer produce anything, and never say why.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_only_ever_fails_with_internal_gives_up() {
+    let _pin = pin_paused_clock();
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+
+    let mut stream = client
+        .runs()
+        .stream("run-12")
+        .await
+        .expect("the subscription opens");
+
+    // Every subscription the SDK opens is ended with a poisoned stream's
+    // status, and none of them delivers a chunk. Disconnecting removes the
+    // subscriber from the engine before it returns, so the next wait cannot
+    // see the subscription that was just ended.
+    let poison = async {
+        loop {
+            engine.wait_for_event_subscribers(1).await;
+            engine.disconnect_event_subscribers_with(Status::internal(
+                "grpc: error while marshaling: string field contains invalid UTF-8",
+            ));
+        }
+    };
+    let item = tokio::select! {
+        item = tokio::time::timeout(SLOWLY, stream.next()) => {
+            item.expect("timed out waiting for the stream to give up")
+        }
+        () = poison => unreachable!("the poisoning loop only ends with the test"),
+    };
+    let error = item
+        .expect("giving up is the stream's last item, not silence")
+        .expect_err("giving up is an error");
+    let Error::ResultStream(status) = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(status.code(), Code::Internal);
+    assert!(
+        tokio::time::timeout(NEVER, stream.next())
+            .await
+            .expect("timed out waiting for the end of the stream")
+            .is_none(),
+        "and then the stream ends",
+    );
 }
 
 /// Dropping the stream cancels the subscription: the engine sees it close.

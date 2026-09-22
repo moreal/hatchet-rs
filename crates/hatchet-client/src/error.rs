@@ -164,11 +164,11 @@ pub enum Error {
     /// `event_index` further along than the one expected next, and the chunks
     /// in between did not turn up.
     ///
-    /// Yielded **as one item of the stream**, once per gap, and the stream
-    /// carries on from where the engine is — losing part of the output is not
-    /// a reason to stop delivering the rest, but it is not something to hide
-    /// either. A consumer that must have everything should treat this as fatal
-    /// itself.
+    /// Yielded **as one item of the stream** — one item per missing stretch,
+    /// in the place that stretch would have taken — and the stream carries on
+    /// from where the engine is. Losing part of the output is not a reason to
+    /// stop delivering the rest, but it is not something to hide either: a
+    /// consumer that must have everything should treat this as fatal itself.
     ///
     /// Chunks are numbered per *task run*, by
     /// [`Context::put_stream`](crate::Context::put_stream), so `task_run_id`

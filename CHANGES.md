@@ -201,7 +201,11 @@ To be released.
     `futures_core::Stream<Item = Result<StreamChunk>>` — through the
     `tokio_stream::Stream` re-export, so **no new dependency** — and has an
     inherent `next()` for callers who would rather not import a trait.
-    Dropping it closes the subscription.
+    Dropping it closes the subscription. Opening one waits up to five seconds
+    for the engine to answer and then hands the stream back still opening —
+    neither supported engine sends anything on a fresh subscription until it
+    has an event — and the subscription that waited is the one the stream goes
+    on with, so nothing published in the meantime is lost.
 
     ~~~~ rust
     let mut chunks = client.runs().stream(run.id()).await?;
@@ -221,8 +225,9 @@ To be released.
  -  Chunks are put back into `event_index` order per task run, and a hole is
     reported rather than waited out:
     `Error::StreamGap { task_run_id, expected, got }` is yielded as **one item
-    of the stream**, once per gap, and the stream then carries on from where
-    the engine is. (Adding a variant is not a breaking change — `Error` is
+    of the stream** — one item per missing stretch, in the place that stretch
+    would have taken — and the stream then carries on from where the engine
+    is. (Adding a variant is not a breaking change — `Error` is
     `#[non_exhaustive]`.) A sequence starts at the first index that
     subscription sees, so joining a run in progress is not reported as having
     lost everything before it; an index at or below the last one delivered is
@@ -266,8 +271,10 @@ To be released.
     as `bytes` and comes back as `string`, so a payload that is not UTF-8
     poisons that run's whole output stream — every subscriber is ended with
     `Internal: … string field contains invalid UTF-8`, and resubscribing
-    breaks on the same event. The signature takes `impl Into<Vec<u8>>` and
-    cannot reject it at compile time; send text.
+    breaks on the same event. A reader sees a few reconnects (that code is
+    worth retrying in general) and then one `Error::ResultStream` carrying it,
+    after which the stream ends — it does not hang. The signature takes
+    `impl Into<Vec<u8>>` and cannot reject it at compile time; send text.
 
  -  `RunHandle::cancel()` and `WorkflowRunHandle::cancel()` stop the run the
     handle names. Each is one `CancelTasks` call carrying that run id and

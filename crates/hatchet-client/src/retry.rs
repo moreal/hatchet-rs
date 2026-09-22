@@ -16,6 +16,13 @@ pub(crate) const UNARY_MAX_ATTEMPTS: u32 = 5;
 pub(crate) const UNARY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A stream that keeps ending with unclassified errors is given up on after
 /// this many consecutive failures.
+///
+/// A run's output stream counts one more thing towards the same limit (see
+/// `runs::stream::run`): an `Internal` end that delivered nothing. `Internal`
+/// is `StreamErrorClass::Transient` here and stays that way — a restarting
+/// engine sends it — but a subscription poisoned by a chunk the engine cannot
+/// marshal ends with exactly that code every time, and would otherwise be
+/// reconnected for ever in silence.
 pub(crate) const STREAM_MAX_CONSECUTIVE_OTHER_FAILURES: u32 = 10;
 
 const UNARY_BASE: Duration = Duration::from_secs(5);

@@ -221,6 +221,15 @@ impl RunsClient {
     /// [`stream_by_metadata`](RunsClient::stream_by_metadata), the only
     /// race-free way to read a run's output from the start.
     ///
+    /// **This call waits up to five seconds for the engine to answer**, and
+    /// then hands back a stream that may still be being opened. That is the
+    /// ordinary case rather than a failure: neither supported engine sends
+    /// anything at all on a fresh subscription — not even response headers —
+    /// until it has an event for it, which has been measured at nineteen
+    /// seconds and more. The subscription is registered engine-side long
+    /// before that, and it is that same one the stream goes on with, so
+    /// nothing published in the meantime is lost.
+    ///
     /// The stream ends when the engine hangs up, when it fails in a way
     /// reconnecting cannot fix (the failure is the last item), or when it is
     /// dropped. Anything else — a dropped connection, a restarting engine — is
@@ -308,6 +317,14 @@ impl RunsClient {
     /// `value` is matched as text against the run's metadata value, so a
     /// metadata value that is not a string (a number, an object) has no text
     /// form to give here.
+    ///
+    /// **This call waits up to five seconds for the engine to answer**, as
+    /// [`stream`](RunsClient::stream) does — and here it nearly always uses
+    /// the whole five, because a subscription opened before anything is
+    /// triggered has nothing to match yet and the engine answers it only when
+    /// it does. The wait costs latency, not chunks: the subscription is
+    /// registered before the answer comes, and the stream carries on with that
+    /// same one.
     ///
     /// Nothing ends this stream on its own *by design* — it covers runs that
     /// have not been triggered yet, so there is no point at which the engine

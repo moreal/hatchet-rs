@@ -87,7 +87,16 @@ impl Dispatcher for MockDispatcher {
         // SDK subscribed to — a run id or a metadata pair — with
         // `requests_to::<SubscribeToWorkflowEventsRequest>(..)`.
         self.state.enter("SubscribeToWorkflowEvents", &request)?;
-        Ok(Response::new(Box::pin(self.state.open_event_subscriber())))
+        // Registered before the answer goes out, so a delayed one still
+        // receives what is pushed while the client waits — which is how a real
+        // engine behaves: it holds back the response headers until it has an
+        // event, with the subscription already in place.
+        let events = self.state.open_event_subscriber();
+        let delay = self.state.event_subscription_delay();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(Response::new(Box::pin(events)))
     }
 
     async fn subscribe_to_workflow_runs(

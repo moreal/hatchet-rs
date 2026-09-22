@@ -26,7 +26,7 @@ use hatchet_proto::root::{
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
 use tokio_util::sync::{CancellationToken, DropGuard};
-use tonic::Status;
+use tonic::{Code, Status};
 
 use crate::Client;
 use crate::error::{Error, Result};
@@ -54,6 +54,11 @@ const CHUNK_BUFFER: usize = 64;
 /// have been observed not sending response headers on a fresh stream until
 /// they have something to say — for over a minute when nothing matched the
 /// filter — so waiting for them without a bound would hang the caller.
+///
+/// Running out of it never *abandons* the attempt: the call goes on in the
+/// background task and becomes the stream's first connection. The engine has
+/// registered the subscription by then, whatever its headers say, so dropping
+/// the call would close a subscription that was already receiving.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One chunk of a run's output, as
@@ -170,10 +175,11 @@ type EventStream = Pin<Box<dyn Stream<Item = std::result::Result<WorkflowEvent, 
 ///
 /// The first connection is awaited for at most [`OPEN_TIMEOUT`] so that a
 /// subscription the engine answers promptly is really open when this returns;
-/// if it is not answered in time the background task takes it over. A first
-/// connection that fails in a way reconnecting cannot fix (a rejected token or
-/// an unknown run id, most of all) is returned as an error rather than
-/// becoming a stream that quietly yields nothing.
+/// if it is not answered in time, *that same attempt* is handed to the
+/// background task, which goes on waiting for it. A first connection that
+/// fails in a way reconnecting cannot fix (a rejected token or an unknown run
+/// id, most of all) is returned as an error rather than becoming a stream that
+/// quietly yields nothing.
 pub(crate) async fn open(
     client: &Client,
     request: SubscribeToWorkflowEventsRequest,
@@ -201,24 +207,54 @@ where
     S: Stream<Item = std::result::Result<WorkflowEvent, Status>> + Send + Unpin + 'static,
     B: FnMut(u32) -> Duration + Send + 'static,
 {
-    let first = match tokio::time::timeout(OPEN_TIMEOUT, connect()).await {
-        Ok(Ok(stream)) => Some(stream),
-        Ok(Err(status)) if classify_stream_end(Some(&status)) == StreamErrorClass::Fatal => {
+    let cancel = CancellationToken::new();
+    // Spawned rather than awaited in place: an attempt this call stops waiting
+    // for is handed to the background task, and dropping the future instead
+    // would reset the HTTP/2 stream and unregister a subscription the engine
+    // has already made — losing whatever is published before a replacement
+    // lands, with no gap to report it by.
+    //
+    // Outliving *this call* is not the same as outliving the caller, though:
+    // the guard below cancels the attempt if this function is dropped before
+    // it hands it over — a `timeout` around `stream()`, a `select!` that loses
+    // — rather than leaving a subscription registered with nobody to read it.
+    let abandoned = cancel.clone().drop_guard();
+    let mut connecting = tokio::spawn({
+        let cancel = cancel.clone();
+        let attempt = connect();
+        async move {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    Err(Status::cancelled("the subscribe call was abandoned"))
+                }
+                connected = attempt => connected,
+            }
+        }
+    });
+    let first = match tokio::time::timeout(OPEN_TIMEOUT, &mut connecting).await {
+        Ok(Ok(Ok(stream))) => First::Open(stream),
+        Ok(Ok(Err(status))) if classify_stream_end(Some(&status)) == StreamErrorClass::Fatal => {
             return Err(Error::Grpc(Box::new(status)));
         }
         // Worth another attempt, and the background task is where attempts
         // live.
-        Ok(Err(_)) => None,
+        Ok(Ok(Err(_))) => First::None,
+        // The attempt panicked, which is a bug in this SDK rather than
+        // anything the engine did; the loop's own attempts are what is left.
+        Ok(Err(_)) => First::None,
         // The engine has not answered yet. Not an error: it may simply have
-        // nothing to say about this run so far.
-        Err(_) => None,
+        // nothing to say about this run so far, which is the normal case —
+        // both supported engines hold back response headers until they have
+        // an event. The attempt goes on in the background task.
+        Err(_) => First::Connecting(connecting),
     };
     let (chunks, received) = mpsc::channel(CHUNK_BUFFER);
-    let cancel = CancellationToken::new();
-    tokio::spawn(run(connect, first, chunks, cancel.clone(), backoff));
+    tokio::spawn(run(connect, first, chunks, cancel, backoff));
     Ok(OutputStream {
         chunks: received,
-        _cancel: cancel.drop_guard(),
+        // The attempt belongs to the background task now, so the guard that
+        // watched this call hands its job over to the one the consumer holds.
+        _cancel: abandoned.disarm().drop_guard(),
     })
 }
 
@@ -247,15 +283,28 @@ fn connecting(
     }
 }
 
+/// The connection attempt [`open_with`] already made, handed to [`run`] so
+/// that one call to `open` never registers two subscriptions.
+enum First<S> {
+    /// Nothing to take over: the loop opens its own.
+    None,
+    /// Answered before [`OPEN_TIMEOUT`] was up, and open.
+    Open(S),
+    /// Still unanswered when [`OPEN_TIMEOUT`] was up. Awaiting the handle is
+    /// what takes it over; aborting it is what closes it.
+    Connecting(tokio::task::JoinHandle<std::result::Result<S, Status>>),
+}
+
 /// Holds one subscription open, reopening it for as long as the engine keeps
 /// dropping it, until the engine hangs up, the consumer goes away, or a
 /// failure that reconnecting cannot fix.
 ///
-/// `first` is the connection [`open`] already made, so a subscription that was
-/// answered promptly is not opened twice.
+/// `first` is the attempt [`open`] already made — open, or still being
+/// answered — so a subscription the engine has already registered is used
+/// rather than opened a second time.
 async fn run<C, Fut, S, B>(
     mut connect: C,
-    first: Option<S>,
+    first: First<S>,
     chunks: mpsc::Sender<Result<StreamChunk>>,
     cancel: CancellationToken,
     mut backoff: B,
@@ -265,9 +314,9 @@ async fn run<C, Fut, S, B>(
     S: Stream<Item = std::result::Result<WorkflowEvent, Status>> + Unpin,
     B: FnMut(u32) -> Duration,
 {
-    // The backoff exponent and the run of unclassified failures. Both are
-    // reset by a single delivered chunk: a stream that delivered output was
-    // healthy, whatever it did afterwards.
+    // The backoff exponent and the run of failures that count towards giving
+    // up. Both are reset by a single delivered chunk: a stream that delivered
+    // output was healthy, whatever it did afterwards.
     let mut attempt: u32 = 0;
     let mut consecutive_other: u32 = 0;
     let mut first = first;
@@ -276,9 +325,22 @@ async fn run<C, Fut, S, B>(
     let mut ordering = Reorder::default();
 
     loop {
-        let connected = match first.take() {
-            Some(stream) => Ok(stream),
-            None => {
+        let connected = match std::mem::replace(&mut first, First::None) {
+            First::Open(stream) => Ok(stream),
+            // Aborted rather than dropped when the consumer goes away:
+            // dropping a `JoinHandle` detaches the task, which would leave the
+            // subscribe call running with nobody to read it.
+            First::Connecting(mut connecting) => tokio::select! {
+                () = cancel.cancelled() => {
+                    connecting.abort();
+                    return;
+                }
+                joined = &mut connecting => match joined {
+                    Ok(connected) => connected,
+                    Err(_) => Err(Status::internal("the subscribe call panicked")),
+                },
+            },
+            First::None => {
                 tokio::select! {
                     () = cancel.cancelled() => return,
                     connected = connect() => connected,
@@ -309,7 +371,25 @@ async fn run<C, Fut, S, B>(
             // `Cancelled` is a clean stop for the worker's listener, which
             // shares `classify_stream_end`; here a cancelled subscription the
             // consumer still holds is just one more stream to reopen.
-            StreamErrorClass::StopClean | StreamErrorClass::Transient => false,
+            StreamErrorClass::StopClean => false,
+            // `Internal` is transient in general — a restarting engine sends
+            // it — but it is also what a chunk the engine cannot marshal ends
+            // *every* subscription with (a non-UTF-8 `put_stream` payload;
+            // see `Context::put_stream`), and that one does not heal: the
+            // chunk is replayed to the next subscription and breaks it the
+            // same way. Counting it here, and only when the connection
+            // delivered nothing, keeps a restarting engine reconnecting for
+            // as long as it takes while a poisoned stream still reaches the
+            // consumer as an error instead of silence. The classification
+            // table stays as it is: the other two streams in this SDK have
+            // their own give-up rules.
+            StreamErrorClass::Transient
+                if status.as_ref().map(Status::code) == Some(Code::Internal) =>
+            {
+                consecutive_other += 1;
+                consecutive_other >= STREAM_MAX_CONSECUTIVE_OTHER_FAILURES
+            }
+            StreamErrorClass::Transient => false,
             StreamErrorClass::Fatal => true,
             StreamErrorClass::Other => {
                 consecutive_other += 1;
@@ -486,9 +566,9 @@ struct Sequence {
 /// * **An index at or below the last one delivered is dropped.** Handing a
 ///   consumer the same chunk twice is worse than telling it one is missing.
 /// * **A hole is waited out only so far.** Past [`REORDER_BUFFER`] chunks
-///   behind it, the hole is reported once as
-///   [`Error::StreamGap`](crate::Error::StreamGap) and what was held is
-///   released in index order. Nothing waits for ever.
+///   behind it, what was held is released in index order and every hole that
+///   release steps over — there can be more than one — is reported as its own
+///   [`Error::StreamGap`](crate::Error::StreamGap). Nothing waits for ever.
 #[derive(Default)]
 struct Reorder {
     tasks: HashMap<String, Sequence>,
@@ -544,27 +624,28 @@ impl Reorder {
     }
 }
 
-/// Reports the hole in `sequence` once and releases everything held behind it,
-/// in index order.
+/// Releases everything `sequence` holds, in index order, reporting every hole
+/// it steps over.
+///
+/// One report per hole rather than one per batch: a batch can have more than
+/// one, and a second hole passed over in silence is exactly the loss
+/// [`Error::StreamGap`](crate::Error::StreamGap) exists to prevent.
 fn release(task_run_id: &str, sequence: &mut Sequence, out: &mut Vec<Result<StreamChunk>>) {
-    let Some(&first) = sequence.held.keys().next() else {
-        return;
-    };
-    if first > sequence.next {
-        tracing::warn!(
-            task_run_id,
-            expected = sequence.next,
-            got = first,
-            "a run's output stream skipped chunks",
-        );
-        out.push(Err(Error::StreamGap {
-            task_run_id: task_run_id.to_string(),
-            expected: sequence.next,
-            got: first,
-        }));
-    }
     // `BTreeMap` iterates in key order, which is index order.
     for (index, chunk) in std::mem::take(&mut sequence.held) {
+        if index > sequence.next {
+            tracing::warn!(
+                task_run_id,
+                expected = sequence.next,
+                got = index,
+                "a run's output stream skipped chunks",
+            );
+            out.push(Err(Error::StreamGap {
+                task_run_id: task_run_id.to_string(),
+                expected: sequence.next,
+                got: index,
+            }));
+        }
         sequence.next = index + 1;
         out.push(Ok(chunk));
     }
@@ -802,6 +883,27 @@ mod tests {
                 numbered("task-1", 3 + REORDER_BUFFER as i64),
             )),
             [format!("chunk-{}", 3 + REORDER_BUFFER as i64)],
+        );
+    }
+
+    /// Two holes in one batch are two reports: the consumer is told about
+    /// every stretch that is missing, not only the first one. With
+    /// `REORDER_BUFFER = 1` the release happens with two chunks held, so
+    /// `{3, 7}` behind `next = 1` is exactly the case that reaches it.
+    #[test]
+    fn every_hole_in_a_released_batch_is_reported() {
+        let mut ordering = Reorder::default();
+        // The sequence starts at 0, so 1 is what is expected next.
+        accepted(&mut ordering, numbered("task-1", 0));
+        assert!(shape(accepted(&mut ordering, numbered("task-1", 3))).is_empty());
+        assert_eq!(
+            shape(accepted(&mut ordering, numbered("task-1", 7))),
+            ["gap(1..3)", "chunk-3", "gap(4..7)", "chunk-7"],
+        );
+        // And the sequence carries on from the last index released.
+        assert_eq!(
+            shape(accepted(&mut ordering, numbered("task-1", 8))),
+            ["chunk-8"],
         );
     }
 

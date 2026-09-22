@@ -577,9 +577,14 @@ impl Context {
     /// engine: every subscriber is ended with `Internal: grpc: error while
     /// marshaling: string field contains invalid UTF-8`, and subscribing again
     /// breaks on the same event, so the rest of that run's output is
-    /// unreachable. This signature takes `impl Into<Vec<u8>>` and so cannot
-    /// refuse them for you — pass text (a `String`, a `&str`, or
-    /// [`serde_json::to_vec`]) unless you have measured otherwise.
+    /// unreachable. A reader on
+    /// [`RunsClient::stream`](crate::RunsClient::stream) sees that as a
+    /// handful of reconnects — `Internal` is worth retrying in general — and
+    /// then one [`Error::ResultStream`](crate::Error::ResultStream) carrying
+    /// that status, after which the stream ends. This signature takes
+    /// `impl Into<Vec<u8>>` and so cannot refuse them for you — pass text (a
+    /// `String`, a `&str`, or [`serde_json::to_vec`]) unless you have measured
+    /// otherwise.
     ///
     /// # Errors
     ///

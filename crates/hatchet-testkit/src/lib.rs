@@ -461,6 +461,20 @@ impl MockEngine {
         self.state.push_workflow_event(event);
     }
 
+    /// Holds back the response headers of every `SubscribeToWorkflowEvents`
+    /// call from now on for `delay`, with the subscription registered all the
+    /// while.
+    ///
+    /// That order is the point: both supported engines register a
+    /// subscription and then send nothing — not even headers — until they have
+    /// an event for it, which has been measured at nineteen seconds and more.
+    /// Events pushed during the delay are not lost; they are delivered when
+    /// the call is finally answered. Pass [`Duration::ZERO`] to answer
+    /// straight away again.
+    pub fn delay_event_subscription_headers(&self, delay: Duration) {
+        self.state.set_event_subscription_delay(delay);
+    }
+
     /// Ends every `SubscribeToWorkflowEvents` stream open right now with
     /// end-of-stream, which is what the SDK treats as a reconnectable drop.
     pub fn disconnect_event_subscribers(&self) {

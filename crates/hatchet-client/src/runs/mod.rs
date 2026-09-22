@@ -387,11 +387,13 @@ impl<O> RunHandle<O> {
     /// [`Context::put_stream`](crate::Context::put_stream).
     ///
     /// Exactly [`RunsClient::stream`] for this run's id, which documents what
-    /// a subscription opened after the trigger can miss and what ends the
-    /// stream. Nothing can be subscribed to before the trigger, so a handler
-    /// that starts publishing at once may be a chunk ahead of this; the
-    /// race-free pattern is [`RunsClient::stream_by_metadata`], opened
-    /// *before* the run is triggered.
+    /// a subscription opened after the trigger can miss, what ends the stream,
+    /// and the five seconds this can spend waiting for the engine to answer
+    /// before handing back a stream that is still being opened. Nothing can be
+    /// subscribed to before the trigger, so a handler that starts publishing
+    /// at once may be a chunk ahead of this; the race-free pattern is
+    /// [`RunsClient::stream_by_metadata`], opened *before* the run is
+    /// triggered.
     ///
     /// ```no_run
     /// # use hatchet_client::{Client, RunOpts, TaskBuilder};
@@ -527,10 +529,11 @@ impl WorkflowRunHandle {
     /// [`Context::put_stream`](crate::Context::put_stream).
     ///
     /// Exactly [`RunsClient::stream`] for this run's id, which documents what
-    /// a subscription opened after the trigger can miss and what ends the
-    /// stream. The race-free pattern is
-    /// [`RunsClient::stream_by_metadata`], opened *before* the run is
-    /// triggered.
+    /// a subscription opened after the trigger can miss, what ends the stream,
+    /// and the five seconds this can spend waiting for the engine to answer
+    /// before handing back a stream that is still being opened. The race-free
+    /// pattern is [`RunsClient::stream_by_metadata`], opened *before* the run
+    /// is triggered.
     ///
     /// A workflow run has one chunk sequence per task, so
     /// [`StreamChunk::task_run_id`](crate::StreamChunk::task_run_id) is what

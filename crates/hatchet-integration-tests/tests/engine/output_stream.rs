@@ -201,15 +201,18 @@ async fn a_metadata_subscription_opened_before_the_trigger_sees_both_runs() {
     .await
     .expect("the subscription opens");
 
-    // Both runs are triggered *concurrently*, not one after another. A
-    // metadata subscription hangs up once every run it has seen match is
-    // done (R3/R4) — not once every run that will ever match is done — so a
-    // sequential "trigger one, then trigger two" leaves a window in which a
-    // busy engine can finish and hang up on run one before run two is even
-    // triggered, ending the subscription with only half the chunks. Firing
-    // both triggers together keeps that window to network latency instead
-    // of a whole extra round trip, which is what makes this pattern
-    // race-free rather than merely usually-fast-enough.
+    // Both runs are triggered *concurrently*, not one after another, and run
+    // one's control subscription is opened on the same task as its own
+    // trigger rather than after both. A metadata subscription hangs up once
+    // every run it has seen match is done (R3/R4) — not once every run that
+    // will ever match is done — so a sequential "trigger one, then trigger
+    // two" leaves a window in which a busy engine can finish and hang up on
+    // run one before run two is even triggered, ending the subscription with
+    // only half the chunks. Firing them together does not close that window;
+    // it narrows it to the skew between the two triggers landing, against the
+    // emitter's own five-second WARM_UP before any run can publish or finish
+    // (the same margin `a_hundred_chunks_all_reach_the_trigger_side` relies
+    // on).
     let job_one = Job {
         label: "one".to_string(),
         chunks: 3,
@@ -218,13 +221,23 @@ async fn a_metadata_subscription_opened_before_the_trigger_sees_both_runs() {
         label: "two".to_string(),
         chunks: 3,
     };
-    let (run_one, run_two) = harness::within("triggering both runs", async {
+    let (one, two) = harness::within("triggering both runs", async {
         tokio::join!(
-            emit.run_no_wait(
-                &client,
-                &job_one,
-                RunOpts::default().metadata("job", tag.as_str()),
-            ),
+            async {
+                let run = emit
+                    .run_no_wait(
+                        &client,
+                        &job_one,
+                        RunOpts::default().metadata("job", tag.as_str()),
+                    )
+                    .await?;
+                // The control: the same run, subscribed to by id. It is the
+                // run-id half of the comparison — if the metadata
+                // subscription saw nothing while this saw chunks, the
+                // difference would be the engine's and not the runs'.
+                let control = run.stream().await?;
+                Ok::<_, hatchet_client::Error>((run, control))
+            },
             emit.run_no_wait(
                 &client,
                 &job_two,
@@ -233,18 +246,11 @@ async fn a_metadata_subscription_opened_before_the_trigger_sees_both_runs() {
         )
     })
     .await;
+    let (run_one, mut control) = one.expect("the trigger and its control subscription succeed");
     let runs = vec![
-        ("one", run_one.expect("the trigger succeeds")),
-        ("two", run_two.expect("the trigger succeeds")),
+        ("one", run_one),
+        ("two", two.expect("the trigger succeeds")),
     ];
-
-    // The control: the same first run, subscribed to by id — opened right
-    // after both triggers, well inside the emitter's own five-second
-    // WARM_UP margin (the same margin `a_hundred_chunks_all_reach_the_trigger_side`
-    // relies on).
-    let mut control = harness::within("opening the control subscription", runs[0].1.stream())
-        .await
-        .expect("the subscription opens");
 
     // Both handlers publish; the ids they report are how the chunks are
     // matched, rather than counted.

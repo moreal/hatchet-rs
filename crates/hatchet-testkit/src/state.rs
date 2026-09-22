@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use hatchet_proto::root::{
     AssignedAction, SubscribeToWorkflowRunsRequest, WorkflowEvent, WorkflowRunEvent,
@@ -72,6 +73,9 @@ pub(crate) struct State {
     /// the run subscriptions in every way: a test can disconnect one without
     /// touching the other.
     event_subscribers: Subscribers<WorkflowEvent>,
+    /// How long a `SubscribeToWorkflowEvents` call holds back its response
+    /// headers, with the subscription already registered.
+    event_subscription_delay: Mutex<Duration>,
     /// How many ids the next `BulkTriggerWorkflow` answer is short of what was
     /// asked for, if a test scripted one. Taken out by that one call.
     short_bulk_trigger: Mutex<Option<usize>>,
@@ -188,6 +192,7 @@ impl State {
             listeners: AtomicUsize::new(0),
             run_subscribers: Subscribers::default(),
             event_subscribers: Subscribers::default(),
+            event_subscription_delay: Mutex::new(Duration::ZERO),
             short_bulk_trigger: Mutex::new(None),
             matching_tasks: Mutex::new(Vec::new()),
             run_details: Mutex::new(HashMap::new()),
@@ -552,6 +557,18 @@ impl State {
     pub(crate) fn disconnect_event_subscribers(&self, status: Option<Status>) {
         self.event_subscribers.disconnect(status);
         self.changed.notify_waiters();
+    }
+
+    /// Sets how long a later `SubscribeToWorkflowEvents` call waits before it
+    /// answers.
+    pub(crate) fn set_event_subscription_delay(&self, delay: Duration) {
+        *lock(&self.event_subscription_delay) = delay;
+    }
+
+    /// How long this `SubscribeToWorkflowEvents` call should wait before it
+    /// answers.
+    pub(crate) fn event_subscription_delay(&self) -> Duration {
+        *lock(&self.event_subscription_delay)
     }
 
     /// How many run subscriptions are open right now.

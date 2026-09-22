@@ -575,10 +575,16 @@ These are implementation choices, not design goals:
   bytes that are not valid UTF-8 marshal to an `Internal` error on the
   subscription side (`grpc: error while marshaling: string field contains
   invalid UTF-8`) — every valid chunk before it still arrives, but the
-  stream ends there without a `hangup`, and on v0.80.0 a later `subscribe`
-  call can fail outright with the same error if unmarshalled chunks are
-  still queued. `Context::put_stream` takes `impl Into<Vec<u8>>`, so this
-  cannot be refused at compile time; see its rustdoc.
+  engine ends the subscription there without a `hangup`, and on v0.80.0 a
+  later `subscribe` call can fail outright with the same error if
+  unmarshalled chunks are still queued. Because that code is worth retrying
+  in general (a restarting engine sends it), the SDK resubscribes — and is
+  met by the same chunk each time, so after ten such ends in a row that
+  delivered nothing it gives up: the reader gets one
+  `Error::ResultStream` carrying that status and the stream ends. The rest
+  of that run's output is unreachable either way.
+  `Context::put_stream` takes `impl Into<Vec<u8>>`, so this cannot be
+  refused at compile time; see its rustdoc.
 - **A metadata subscription hangs up once the runs it has matched *so far*
   are all finished**, even though later runs could still match — observed
   identically on both engines. A long-lived `stream_by_metadata` therefore
