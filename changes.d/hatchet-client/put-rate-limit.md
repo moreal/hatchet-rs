@@ -7,4 +7,5 @@
     key was never `put` fails registration with a bare `Internal` error and
     no further detail (observed against both supported engine versions); the
     SDK cannot detect this ahead of time, so `rate_limits().put(..)` must run
-    before registering a worker that uses the key.
+    before registering a worker that uses the key. `put` itself rejects a
+    blank key with `Error::InvalidArgument` before making any call.

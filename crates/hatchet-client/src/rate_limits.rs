@@ -3,7 +3,7 @@
 use hatchet_proto::root::{PutRateLimitRequest, RateLimitDuration as WireDuration};
 
 use crate::declare::{RateLimitDuration, saturating_i32};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::{Client, retry};
 
 /// Creates and raises the tenant's rate limits.
@@ -12,7 +12,7 @@ use crate::{Client, retry};
 /// [`RateLimit`](crate::RateLimit) on a task spends an allowance that has to
 /// exist first, and this is what creates it — the official Python SDK's
 /// `rate_limits().put(..)` over the same v0 `WorkflowService/PutRateLimit`
-/// call (`sdks/python/hatchet_sdk/features/rate_limits.py:32-65`). A
+/// call (`sdks/python/hatchet_sdk/features/rate_limits.py:31-65`). A
 /// *dynamic* rate limit carries its own allowance in
 /// [`limit_expr`](crate::RateLimit::limit_expr) and needs nothing here.
 ///
@@ -63,16 +63,24 @@ impl RateLimitsClient {
     ///
     /// # Errors
     ///
-    /// [`Error::Grpc`](crate::Error::Grpc) when the call fails, including
-    /// an empty `key` (the engine rejects it with `InvalidArgument`).
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) when `key`
+    /// is empty or all whitespace — checked before any call is made, rather
+    /// than left to the engine's own `InvalidArgument`. Otherwise
+    /// [`Error::Grpc`](crate::Error::Grpc) when the call fails.
     pub async fn put(
         &self,
         key: impl AsRef<str>,
         limit: u32,
         duration: RateLimitDuration,
     ) -> Result<()> {
+        let key = key.as_ref();
+        if key.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "a rate limit key must not be empty".to_string(),
+            ));
+        }
         let request = PutRateLimitRequest {
-            key: key.as_ref().to_string(),
+            key: key.to_string(),
             limit: saturating_i32(limit),
             duration: wire_duration(duration) as i32,
         };

@@ -458,7 +458,8 @@ impl WorkflowDef {
             return Err(Error::InvalidDeclaration(format!(
                 "task `{task}` in workflow `{name}` sets standalone-only options \
                  (description, version, event or cron triggers, cron input, default \
-                 priority, workflow concurrency); set them on the workflow instead"
+                 priority, workflow concurrency, sticky, idempotency); set them on the \
+                 workflow instead"
             )));
         }
 

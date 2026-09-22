@@ -89,12 +89,13 @@ impl Idempotency {
                     .to_string(),
             );
         }
-        if self.window.is_zero() {
+        if self.window.as_millis() == 0 {
             return Err(
-                "an idempotency window must not be zero; the engine rejects a zero \
-                        ttl at registration on v0.107.0, and what it does with it on older \
-                        engines is not documented, so the SDK refuses it rather than \
-                        letting idempotency quietly not apply"
+                "an idempotency window must not round down to a zero ttl in \
+                        milliseconds; the engine rejects a zero ttl at registration on \
+                        v0.107.0, and what it does with it on older engines is not \
+                        documented, so the SDK refuses it rather than letting idempotency \
+                        quietly not apply"
                     .to_string(),
             );
         }
@@ -146,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn sub_millisecond_windows_are_rounded_to_whole_milliseconds() {
+    fn sub_millisecond_windows_are_truncated_to_whole_milliseconds() {
         let config = Idempotency::ttl("input.id", Duration::from_micros(1_500));
         assert_eq!(config.to_proto().ttl_ms, 1);
     }
@@ -171,5 +172,13 @@ mod tests {
     fn a_window_longer_than_i64_milliseconds_saturates_rather_than_panicking() {
         let config = Idempotency::ttl("input.id", Duration::MAX);
         assert_eq!(config.to_proto().ttl_ms, i64::MAX);
+    }
+
+    #[test]
+    fn a_window_under_one_millisecond_is_invalid() {
+        let reason = Idempotency::ttl("input.id", Duration::from_micros(500))
+            .validate()
+            .unwrap_err();
+        assert!(reason.contains("zero"), "{reason}");
     }
 }

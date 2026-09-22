@@ -28,19 +28,19 @@ const BULK_IDEMPOTENCY_TYPE_URL: &str =
 /// The part of `google.rpc.Status` this needs. Unknown fields are skipped by
 /// prost, so a status carrying more than this decodes fine.
 ///
-/// `#[prost_path = "::hatchet_proto::prost"]` (which would avoid a direct
-/// `prost` dependency here) does not compile alongside a fully-qualified
-/// derive path (`hatchet_proto::prost::Message`), so this crate takes a
-/// direct `prost` dependency instead — already in the workspace and already
-/// in the dependency tree through `hatchet-proto`, so nothing new is built.
-#[derive(Clone, PartialEq, prost::Message)]
+/// `#[prost(prost_path = "::hatchet_proto::prost")]` points the generated
+/// code at the `prost` already re-exported from `hatchet-proto`, so this
+/// crate needs no direct `prost` dependency of its own for the derive to
+/// compile.
+#[derive(Clone, PartialEq, ::hatchet_proto::prost::Message)]
+#[prost(prost_path = "::hatchet_proto::prost")]
 struct RpcStatus {
     #[prost(int32, tag = "1")]
     code: i32,
     #[prost(string, tag = "2")]
-    message: ::prost::alloc::string::String,
+    message: ::hatchet_proto::prost::alloc::string::String,
     #[prost(message, repeated, tag = "3")]
-    details: ::prost::alloc::vec::Vec<Any>,
+    details: ::hatchet_proto::prost::alloc::vec::Vec<Any>,
 }
 
 /// Turns the error of a trigger call into a collision error when the engine

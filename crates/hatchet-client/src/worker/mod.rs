@@ -150,7 +150,11 @@ impl WorkerBuilder {
     /// [`Error::InvalidDeclaration`] when it has nothing to run, when a
     /// declaration is invalid, or when two declarations serve the same action.
     /// All of those are found before the first RPC.
-    /// [`Error::UnsupportedEngine`] when the engine is too old, and
+    /// [`Error::UnsupportedEngine`] when the engine is too old,
+    /// [`Error::UnsupportedFeature`] when a registered declaration carries
+    /// [`idempotency`](crate::Workflow::idempotency) and the engine reports a
+    /// version below [`IDEMPOTENCY_MIN_ENGINE_VERSION`](crate::IDEMPOTENCY_MIN_ENGINE_VERSION)
+    /// (checked after the version call and before any registration RPC), and
     /// [`Error::Grpc`] when a call fails.
     pub async fn build(self) -> Result<Worker> {
         if self.slots == 0 {

@@ -346,6 +346,9 @@ impl RateLimit {
     /// Checks that this rate limit can be sent to the engine.
     pub(crate) fn validate(&self) -> Result<(), String> {
         match &self.key_expr {
+            Some(expr) if expr.trim().is_empty() => {
+                Err("a dynamic rate limit key expression must not be empty".to_string())
+            }
             Some(_) if self.limit_expr.is_none() => Err(
                 "a dynamic rate limit needs its allowance too; add `limit_expr(..)`, since \
                  there is no stored limit for a key that is computed per run"
@@ -719,6 +722,16 @@ mod tests {
     #[test]
     fn an_empty_static_key_is_invalid() {
         let reason = RateLimit::new("  ", 1).validate().unwrap_err();
+        assert!(reason.contains("key"), "{reason}");
+    }
+
+    #[test]
+    fn an_empty_dynamic_key_expression_is_invalid() {
+        let reason = RateLimit::dynamic("  ")
+            .limit_expr("5")
+            .units_expr("1")
+            .validate()
+            .unwrap_err();
         assert!(reason.contains("key"), "{reason}");
     }
 

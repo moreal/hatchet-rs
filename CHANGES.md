@@ -110,7 +110,8 @@ To be released.
     idempotency key argument on a trigger call — the key is entirely a
     property of the declaration. `method` is always sent (`TTL` or
     `STATUS`), as the official Go and Python SDKs do; a blank expression or a
-    zero window is `Error::InvalidDeclaration` rather than a silent no-op.
+    window that rounds down to a zero-millisecond ttl is
+    `Error::InvalidDeclaration` rather than a silent no-op.
     Standalone-only on a task inside a `Workflow`.
 
  -  Observed against `hatchet-lite`: idempotency is enforced on v0.107.0 (a
@@ -136,7 +137,8 @@ To be released.
     (`RateLimit.validate_rate_limit`); the official Go SDK does not check
     it. A dynamic limit without `units_expr` is rejected too: `hatchet-lite`
     v0.107.0 registered such a task and then failed every run of it with a
-    CEL syntax error. An empty static key is also `Error::InvalidDeclaration`.
+    CEL syntax error. An empty static key is also `Error::InvalidDeclaration`,
+    and so is a blank dynamic key expression.
 
  -  `RunOpts::sticky()` and `RunOpts::desired_worker_id(id)`
     (`TriggerWorkflowRequest.desired_worker_id`, field 8): pin a child run
@@ -381,7 +383,8 @@ To be released.
     key was never `put` fails registration with a bare `Internal` error and
     no further detail (observed against both supported engine versions); the
     SDK cannot detect this ahead of time, so `rate_limits().put(..)` must run
-    before registering a worker that uses the key.
+    before registering a worker that uses the key. `put` itself rejects a
+    blank key with `Error::InvalidArgument` before making any call.
 
 ### hatchet-proto
 

@@ -60,6 +60,28 @@ async fn put_rate_limit_does_not_apply_the_namespace() {
     );
 }
 
+#[tokio::test]
+async fn put_rate_limit_rejects_a_blank_key_before_any_rpc() {
+    let engine = MockEngine::start().await;
+    let client = client_without_namespace(&engine);
+
+    let error = client
+        .rate_limits()
+        .put("   ", 1, RateLimitDuration::Second)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, hatchet_client::Error::InvalidArgument(_)),
+        "{error:?}"
+    );
+    assert!(
+        engine
+            .requests_to::<PutRateLimitRequest>("PutRateLimit")
+            .is_empty()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn put_rate_limit_retries_a_retryable_failure() {
     let _pin = hatchet_testkit::pin_paused_clock();

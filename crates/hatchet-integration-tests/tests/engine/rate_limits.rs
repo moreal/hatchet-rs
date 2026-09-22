@@ -133,16 +133,17 @@ async fn a_static_rate_limit_holds_the_second_run_back() {
 /// control lives inside the declaration itself, so no separate unlimited
 /// task is needed.
 ///
-/// `units_expr` is set below although
-/// [`RateLimit::limit_expr`](hatchet_client::RateLimit::limit_expr) alone
-/// looks sufficient by the rustdoc: without a `units`/`units_expr`,
-/// `hatchet-lite` v0.107.0 was observed failing *every* run of a task
-/// carrying such a declaration with `RunFailed` ("failed to parse step
-/// expression ()"), not just the ones the limit is meant to hold back —
-/// discovered writing this test, not something the SDK's own validation
-/// catches (`RateLimit::validate` only requires `limit_expr` on a dynamic
-/// limit). Left as a test-level workaround per this task's brief rather than
-/// changed in `crates/hatchet-client/src`.
+/// `units_expr` is set below because it is required, not merely convenient:
+/// without a `units`/`units_expr`, `hatchet-lite` v0.107.0 was observed
+/// failing *every* run of a task carrying such a declaration with
+/// `RunFailed` ("failed to parse step expression ()"), not just the ones the
+/// limit is meant to hold back. That observation is why
+/// [`RateLimit::validate`](hatchet_client::RateLimit) now rejects a dynamic
+/// limit that omits `units_expr` with [`Error::InvalidDeclaration`] at
+/// declaration time (added after this test was written) — omitting it here
+/// would fail to register at all, not merely misbehave at run time.
+///
+/// [`Error::InvalidDeclaration`]: hatchet_client::Error::InvalidDeclaration
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn a_dynamic_rate_limit_is_scoped_per_key() {
@@ -175,15 +176,11 @@ async fn a_dynamic_rate_limit_is_scoped_per_key() {
         .expect("the worker registers");
     let running = harness::spawn(worker);
 
-    for tenant in ["x", "x", "y"] {
+    let tenant_x = format!("{namespace}-x");
+    let tenant_y = format!("{namespace}-y");
+    for tenant in [tenant_x.clone(), tenant_x.clone(), tenant_y.clone()] {
         let _ = limited
-            .run_no_wait(
-                &client,
-                &TenantJob {
-                    tenant: tenant.to_string(),
-                },
-                RunOpts::default(),
-            )
+            .run_no_wait(&client, &TenantJob { tenant }, RunOpts::default())
             .await
             .expect("the trigger is accepted");
     }
@@ -193,12 +190,12 @@ async fn a_dynamic_rate_limit_is_scoped_per_key() {
         seen.push(arrival);
     }
     assert!(
-        seen.iter().any(|tenant| tenant == "y"),
+        seen.contains(&tenant_y),
         "the other tenant is its own control: it never shared the key under \
          test, so its arrival proves the worker is alive and flowing: {seen:?}"
     );
     assert_eq!(
-        seen.iter().filter(|tenant| *tenant == "x").count(),
+        seen.iter().filter(|tenant| *tenant == &tenant_x).count(),
         1,
         "only one of the two same-tenant runs got through: {seen:?}"
     );

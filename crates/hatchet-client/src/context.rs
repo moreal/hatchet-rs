@@ -645,9 +645,12 @@ impl Context {
     ///
     /// # Errors
     ///
-    /// [`Error::Json`] when `input` cannot be serialized, [`Error::Detached`]
-    /// when this context has no engine behind it, and [`Error::Grpc`] when
-    /// the call fails.
+    /// [`Error::Json`] when `input` cannot be serialized,
+    /// [`Error::Detached`] when this context has no engine behind it,
+    /// [`Error::IdempotencyCollision`] when `task` declares
+    /// [`idempotency`](crate::Workflow::idempotency) and the computed key is
+    /// already claimed by another run, and [`Error::Grpc`] when the call
+    /// fails for any other reason.
     pub async fn spawn<I, O>(
         &self,
         task: &Task<I, O>,

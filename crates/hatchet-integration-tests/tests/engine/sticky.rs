@@ -8,10 +8,12 @@
 //!   id ([`Context::worker_id`]) rather than the name given to
 //!   [`Client::worker`] — the name is not unique in the engine's eyes, the id
 //!   is.
-//! * Stickiness is proven by pairing reports on the *run*, not by counting
-//!   arrivals per worker: two workers that happen to receive one report each
-//!   would look "sticky" under a naive count even if every run split across
-//!   them.
+//! * Stickiness is proven per round, not by counting arrivals per worker:
+//!   the parent puts its own worker id into the child's input, and the
+//!   child reports back whether [`Context::worker_id`] matches what it was
+//!   given. Two workers that happen to receive one report each would look
+//!   "sticky" under a naive count even if every child landed on the wrong
+//!   worker; comparing per round rules that out.
 //! * The HARD strand test is the one place a negative ("the run never
 //!   finishes") is asserted; it is bounded to twenty seconds and the wait is
 //!   aborted afterwards, so a genuine engine regression here cannot hang the
@@ -36,9 +38,26 @@ struct Job {
     id: String,
 }
 
+/// What the child is spawned with: its own id plus the worker id its parent
+/// ran on, so the child can check [`Context::worker_id`] against it itself
+/// rather than the test inferring stickiness from separate reports.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChildJob {
+    id: String,
+    expect_worker: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Done {
     ok: bool,
+}
+
+/// One handler's report: a parent names the worker it ran on; a child names
+/// whether it ran on the worker it was told to expect.
+#[derive(Debug)]
+enum Report {
+    Parent(String),
+    Child(bool),
 }
 
 /// How many rounds the SOFT test runs. More than the four the spike used,
@@ -64,15 +83,16 @@ async fn a_sticky_child_runs_where_its_parent_ran() {
     let namespace = harness::namespace("sticky");
     let client = engine.client(&namespace);
 
-    let (reports, mut arrivals) = mpsc::unbounded_channel::<(&'static str, String)>();
+    let (reports, mut arrivals) = mpsc::unbounded_channel::<Report>();
     let child = {
         let reports = reports.clone();
-        TaskBuilder::<Job, Done>::new("child")
+        TaskBuilder::<ChildJob, Done>::new("child")
             .sticky(StickyStrategy::Hard)
-            .handler(move |ctx: Context, _input: Job| {
+            .handler(move |ctx: Context, input: ChildJob| {
                 let reports = reports.clone();
                 async move {
-                    let _ = reports.send(("child", ctx.worker_id().to_string()));
+                    let matched = ctx.worker_id() == input.expect_worker;
+                    let _ = reports.send(Report::Child(matched));
                     Ok(Done { ok: true })
                 }
             })
@@ -86,11 +106,12 @@ async fn a_sticky_child_runs_where_its_parent_ran() {
                 let reports = reports.clone();
                 let child = child.clone();
                 async move {
-                    let _ = reports.send(("parent", ctx.worker_id().to_string()));
+                    let _ = reports.send(Report::Parent(ctx.worker_id().to_string()));
                     ctx.spawn(
                         &child,
-                        &Job {
+                        &ChildJob {
                             id: "c".to_string(),
+                            expect_worker: ctx.worker_id().to_string(),
                         },
                         RunOpts::default().sticky(),
                     )
@@ -130,30 +151,32 @@ async fn a_sticky_child_runs_where_its_parent_ran() {
     }
 
     let mut parents = Vec::new();
-    let mut children = Vec::new();
+    let mut children = 0usize;
+    let mut child_matches = 0usize;
     let deadline = Instant::now() + RUN;
-    while parents.len() < ROUNDS || children.len() < ROUNDS {
+    while parents.len() < ROUNDS || children < ROUNDS {
         let left = deadline.saturating_duration_since(Instant::now());
-        let Ok(Some((what, worker))) = tokio::time::timeout(left, arrivals.recv()).await else {
+        let Ok(Some(report)) = tokio::time::timeout(left, arrivals.recv()).await else {
             break;
         };
-        match what {
-            "parent" => parents.push(worker),
-            _ => children.push(worker),
+        match report {
+            Report::Parent(worker) => parents.push(worker),
+            Report::Child(matched) => {
+                children += 1;
+                if matched {
+                    child_matches += 1;
+                }
+            }
         }
     }
     assert_eq!(parents.len(), ROUNDS, "parents: {parents:?}");
-    assert_eq!(children.len(), ROUNDS, "children: {children:?}");
-    // Every worker that ran a child also ran a parent, and the multiset of
-    // worker ids matches: the only shape that holds when each child went to
-    // its own parent's worker.
-    let mut sorted_parents = parents.clone();
-    let mut sorted_children = children.clone();
-    sorted_parents.sort();
-    sorted_children.sort();
+    assert_eq!(children, ROUNDS, "children: {children}");
+    // Each child checked its own parent's worker id against
+    // `ctx.worker_id()` and reported the result, so this is a per-round
+    // proof, not an inference from separately-collected multisets.
     assert_eq!(
-        sorted_parents, sorted_children,
-        "a child did not land on its parent's worker"
+        child_matches, ROUNDS,
+        "only {child_matches} of {ROUNDS} children ran on their parent's worker"
     );
 
     let distinct: HashSet<&String> = parents.iter().collect();

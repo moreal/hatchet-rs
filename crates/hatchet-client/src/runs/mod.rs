@@ -43,12 +43,18 @@ impl<I, O> Task<I, O> {
     /// same exposure as the official Go SDK. A top-level run has no
     /// deduplication key to hand the engine (the engine's own is for child
     /// runs, see [`RunOpts::child_key`](crate::RunOpts::child_key)), so a task
-    /// that must not happen twice needs an idempotent handler.
+    /// that must not happen twice needs [`Workflow::idempotency`].
     ///
     /// # Errors
     ///
-    /// [`Error::Json`] when `input` or a metadata value cannot be serialized,
-    /// and [`Error::Grpc`] when the call fails.
+    /// [`Error::Json`] when `input` or a metadata value cannot be
+    /// serialized; [`Error::IdempotencyCollision`] when the workflow
+    /// declares [`idempotency`](crate::Workflow::idempotency) and the
+    /// computed key is already claimed by another run;
+    /// [`Error::InvalidArgument`] when `opts` asks for
+    /// [`RunOpts::sticky`](crate::RunOpts::sticky) outside a task handler
+    /// (there is no parent run to inherit a worker from); and
+    /// [`Error::Grpc`] when the call fails for any other reason.
     pub async fn run_no_wait(
         &self,
         client: &Client,
@@ -151,15 +157,20 @@ impl<I, O> Task<I, O> {
     /// in time is sent again under the SDK's retry policy, so a chunk of up to
     /// 1000 runs can be started twice — the handles then name only the second
     /// set. This is the same exposure as the official Go SDK; tasks that must
-    /// not happen twice need idempotent handlers.
+    /// not happen twice need [`Workflow::idempotency`].
     ///
     /// # Errors
     ///
     /// [`Error::Json`] when an input or a metadata value cannot be
-    /// serialized (before anything is sent), [`Error::Grpc`] when the first
-    /// chunk fails outright, and [`Error::PartialBulkTrigger`] when a later
-    /// chunk fails after earlier ones already started runs — its `run_ids`
-    /// are the runs that really were started, so they are not lost.
+    /// serialized (before anything is sent); [`Error::InvalidArgument`] when
+    /// any pair's `opts` asks for [`RunOpts::sticky`](crate::RunOpts::sticky)
+    /// (there is no parent run at this level to inherit a worker from), also
+    /// checked before anything is sent; [`Error::Grpc`] or
+    /// [`Error::IdempotencyCollision`]/[`Error::BulkIdempotencyCollision`]
+    /// when the first chunk fails outright; and [`Error::PartialBulkTrigger`]
+    /// when a later chunk fails (for any of those same reasons) after
+    /// earlier ones already started runs — its `run_ids` are the runs that
+    /// really were started, so they are not lost.
     pub async fn run_many(
         &self,
         client: &Client,
