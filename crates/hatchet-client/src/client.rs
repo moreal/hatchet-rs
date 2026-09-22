@@ -193,7 +193,13 @@ impl Client {
     }
 
     pub(crate) fn dispatcher_grpc(&self) -> DispatcherClient<GrpcService> {
-        dispatcher_grpc(self.inner.service.clone(), self.inner.config.gzip())
+        dispatcher_grpc(self.grpc_service(), self.inner.config.gzip())
+    }
+
+    /// The gRPC channel every generated client is built on, for the durable
+    /// stream's own connect function.
+    pub(crate) fn grpc_service(&self) -> GrpcService {
+        self.inner.service.clone()
     }
 
     /// The listener every wait for a run result goes through. One per client,

@@ -134,6 +134,10 @@ mod collision;
 mod config;
 mod context;
 mod declare;
+// Task 3 wires this into the worker and the runner; until then only its own
+// tests reach it, and `cargo build` would call every entry point dead.
+#[cfg_attr(not(test), allow(dead_code))]
+mod durable;
 mod error;
 mod events;
 mod rate_limits;

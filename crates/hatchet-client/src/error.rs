@@ -278,6 +278,55 @@ pub enum Error {
         /// One entry per refused request.
         collisions: Vec<IdempotencyCollision>,
     },
+
+    /// The engine rejected a durable request because this attempt did not
+    /// repeat what the last one did.
+    ///
+    /// A durable handler is re-executed from the top on every attempt, and the
+    /// engine matches each durable operation against its event log by
+    /// position. Reaching a different operation — or reaching them in a
+    /// different order — is this error, and **retrying cannot help**: the run
+    /// is reported failed with `should_not_retry`. Common causes: racing
+    /// durable waits against `tokio::time::timeout` or `select!`, branching on
+    /// something that is not memoised (the clock, a random number, a live API
+    /// call), or changing the handler's durable steps while runs are in
+    /// flight.
+    #[error(
+        "durable task run {task_run_id} (invocation {invocation_count}, node {node_id}) diverged \
+         from its recorded event log: {message}"
+    )]
+    Nondeterminism {
+        /// The durable task run: `Context::task_run_id`.
+        task_run_id: String,
+        /// Which attempt this was.
+        invocation_count: i32,
+        /// The log entry the engine was expecting something else at.
+        node_id: i64,
+        /// What the engine said. The wording differs between engine versions,
+        /// so match on this variant rather than on the text.
+        message: String,
+    },
+
+    /// A durable log entry the engine completed as a failure.
+    ///
+    /// The engine says a durable wait is over *and* that what it was waiting
+    /// for went wrong; turning that into a success would hide it, so the
+    /// handler sees the failure instead. Retrying is allowed: the attempt is
+    /// reported as an ordinary task failure.
+    #[error(
+        "durable log entry for task run {task_run_id} (invocation {invocation_count}, node \
+         {node_id}) failed: {message}"
+    )]
+    DurableEntryFailed {
+        /// The durable task run: `Context::task_run_id`.
+        task_run_id: String,
+        /// Which attempt this was.
+        invocation_count: i32,
+        /// The log entry that failed.
+        node_id: i64,
+        /// What the engine said, or a stand-in when it said nothing.
+        message: String,
+    },
 }
 
 /// One task's failure within a run, as the engine reported it.

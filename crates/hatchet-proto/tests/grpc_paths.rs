@@ -10,7 +10,26 @@ use hatchet_proto::root::events_service_client::EventsServiceClient;
 use hatchet_proto::root::workflow_service_client::WorkflowServiceClient;
 use hatchet_proto::tonic::body::Body;
 use hatchet_proto::v1::admin_service_client::AdminServiceClient;
+use hatchet_proto::v1::v1_dispatcher_client::V1DispatcherClient;
 use hatchet_proto::{root, v1};
+
+/// The worker's half of a client-streaming call, with nothing on it.
+///
+/// A `Stream` written out by hand rather than `tokio_stream::iter`, so these
+/// tests need no dependency the crate does not already have.
+struct NoRequests<T>(std::marker::PhantomData<T>);
+
+fn no_requests<T>() -> NoRequests<T> {
+    NoRequests(std::marker::PhantomData)
+}
+
+impl<T> tonic::codegen::tokio_stream::Stream for NoRequests<T> {
+    type Item = T;
+
+    fn poll_next(self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<T>> {
+        Poll::Ready(None)
+    }
+}
 
 /// A transport that records the requested path and answers UNIMPLEMENTED.
 #[derive(Clone, Default)]
@@ -128,4 +147,34 @@ async fn v1_admin_get_run_details() {
         .get_run_details(v1::GetRunDetailsRequest::default())
         .await;
     assert_eq!(recorder.path(), "/v1.AdminService/GetRunDetails");
+}
+
+#[tokio::test]
+async fn v1_dispatcher_durable_task() {
+    let recorder = PathRecorder::default();
+    let mut client = V1DispatcherClient::new(recorder.clone());
+    let _ = client
+        .durable_task(no_requests::<v1::DurableTaskRequest>())
+        .await;
+    assert_eq!(recorder.path(), "/v1.V1Dispatcher/DurableTask");
+}
+
+#[tokio::test]
+async fn v1_dispatcher_register_durable_event() {
+    let recorder = PathRecorder::default();
+    let mut client = V1DispatcherClient::new(recorder.clone());
+    let _ = client
+        .register_durable_event(v1::RegisterDurableEventRequest::default())
+        .await;
+    assert_eq!(recorder.path(), "/v1.V1Dispatcher/RegisterDurableEvent");
+}
+
+#[tokio::test]
+async fn v1_dispatcher_listen_for_durable_event() {
+    let recorder = PathRecorder::default();
+    let mut client = V1DispatcherClient::new(recorder.clone());
+    let _ = client
+        .listen_for_durable_event(no_requests::<v1::ListenForDurableEventRequest>())
+        .await;
+    assert_eq!(recorder.path(), "/v1.V1Dispatcher/ListenForDurableEvent");
 }

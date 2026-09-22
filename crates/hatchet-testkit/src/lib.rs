@@ -34,6 +34,10 @@
 //!   [`push_workflow_event`](MockEngine::push_workflow_event) goes to every
 //!   open `SubscribeToWorkflowEvents` stream, whatever run id or metadata
 //!   pair those subscribers asked about.
+//! - **No routing of durable responses either.**
+//!   [`complete_durable_entry`](MockEngine::complete_durable_entry) and its
+//!   friends reach every open `DurableTask` stream, while the answers to a
+//!   worker's own requests go back down the stream they came from.
 //! - **No validation.** Nothing checks tokens, tenants, workflow names or
 //!   whether a task run exists; an id in a request is only ever recorded.
 //!
@@ -65,6 +69,7 @@
 mod dispatcher;
 mod services;
 mod state;
+mod v1_dispatcher;
 
 use std::any::Any;
 use std::fmt;
@@ -79,6 +84,12 @@ use hatchet_proto::root::events_service_server::EventsServiceServer;
 use hatchet_proto::root::workflow_service_server::WorkflowServiceServer;
 use hatchet_proto::root::{AssignedAction, WorkflowEvent, WorkflowRunEvent};
 use hatchet_proto::v1::admin_service_server::AdminServiceServer;
+use hatchet_proto::v1::v1_dispatcher_server::V1DispatcherServer;
+use hatchet_proto::v1::{
+    DurableEventLogEntryRef, DurableTaskErrorResponse, DurableTaskErrorType,
+    DurableTaskEventLogEntryCompletedResponse, DurableTaskRequest, DurableTaskResponse,
+    DurableTaskServerEvictNotice, durable_task_response,
+};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tonic::Status;
@@ -90,6 +101,11 @@ use tonic::transport::server::TcpIncoming;
 use crate::dispatcher::MockDispatcher;
 use crate::services::{MockAdmin, MockEvents, MockWorkflows};
 use crate::state::State;
+use crate::v1_dispatcher::MockV1Dispatcher;
+
+/// What the mock would answer on its own, for a rule scripted with
+/// [`MockEngine::durable_respond`] to fall back to.
+pub use crate::state::DurableReplies;
 
 /// The generated protos, so a test that scripts the engine needs no
 /// `hatchet-proto` dependency of its own.
@@ -229,6 +245,7 @@ impl fmt::Debug for MockEngine {
             .field("listeners", &self.listener_count())
             .field("run_subscribers", &self.run_subscriber_count())
             .field("event_subscribers", &self.event_subscriber_count())
+            .field("durable_streams", &self.durable_stream_count())
             .field("calls", &self.state.calls().len())
             .finish_non_exhaustive()
     }
@@ -266,12 +283,16 @@ impl MockEngine {
         let events = EventsServiceServer::new(MockEvents::new(Arc::clone(&state)))
             .accept_compressed(CompressionEncoding::Gzip)
             .send_compressed(CompressionEncoding::Gzip);
+        let v1_dispatcher = V1DispatcherServer::new(MockV1Dispatcher::new(Arc::clone(&state)))
+            .accept_compressed(CompressionEncoding::Gzip)
+            .send_compressed(CompressionEncoding::Gzip);
         tokio::spawn(async move {
             let served = Server::builder()
                 .add_service(dispatcher)
                 .add_service(admin)
                 .add_service(workflows)
                 .add_service(events)
+                .add_service(v1_dispatcher)
                 .serve_with_incoming_shutdown(TcpIncoming::from(listener), async {
                     let _ = shutdown_rx.await;
                 })
@@ -491,6 +512,179 @@ impl MockEngine {
         self.state.disconnect_event_subscribers(Some(status));
     }
 
+    /// Every `DurableTask` request the SDK has sent, in arrival order.
+    ///
+    /// Shorthand for `requests_to::<DurableTaskRequest>("DurableTask")`.
+    #[must_use]
+    pub fn durable_requests(&self) -> Vec<DurableTaskRequest> {
+        self.requests_to("DurableTask")
+    }
+
+    /// Answers durable requests with `rule` instead of the default rules.
+    ///
+    /// The rule is handed [`DurableReplies`] so it can fall back for the
+    /// requests it does not care about (`replies.default_reply(request)`) and
+    /// hand out log entry refs (`replies.next_ref(..)`). Returning `None` means
+    /// "say nothing", which is how a test makes the SDK wait.
+    ///
+    /// ```
+    /// # use hatchet_testkit::MockEngine;
+    /// # use hatchet_testkit::hatchet_proto::v1::{
+    /// #     DurableTaskEventWaitForAckResponse, DurableTaskResponse, durable_task_request,
+    /// #     durable_task_response,
+    /// # };
+    /// # async fn example() {
+    /// let engine = MockEngine::start().await;
+    /// // Hand out a deliberately surprising ref, to prove the SDK uses the
+    /// // engine's and never invents one of its own.
+    /// engine.durable_respond(|request, replies| match request.message.as_ref()? {
+    ///     durable_task_request::Message::WaitFor(wait) => {
+    ///         let mut reference = replies.next_ref(&wait.durable_task_external_id, 7);
+    ///         reference.node_id = 41;
+    ///         Some(DurableTaskResponse {
+    ///             message: Some(durable_task_response::Message::WaitForAck(
+    ///                 DurableTaskEventWaitForAckResponse {
+    ///                     r#ref: Some(reference),
+    ///                 },
+    ///             )),
+    ///         })
+    ///     }
+    ///     _ => replies.default_reply(request),
+    /// });
+    /// # }
+    /// ```
+    pub fn durable_respond(
+        &self,
+        rule: impl Fn(&DurableTaskRequest, &DurableReplies) -> Option<DurableTaskResponse>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.state.set_durable_rule(Arc::new(rule));
+    }
+
+    /// Completes one durable log entry on every open durable stream.
+    ///
+    /// Like [`send_run_event`](MockEngine::send_run_event) and unlike
+    /// [`push_action`](MockEngine::push_action), it is not queued for a stream
+    /// that opens later, and it goes to *every* open stream whatever ref it
+    /// carries — the mock does not route.
+    pub fn complete_durable_entry(
+        &self,
+        reference: DurableEventLogEntryRef,
+        payload: impl Into<Vec<u8>>,
+        is_failure: bool,
+    ) {
+        self.state.push_durable_response(DurableTaskResponse {
+            message: Some(durable_task_response::Message::EntryCompleted(
+                DurableTaskEventLogEntryCompletedResponse {
+                    r#ref: Some(reference),
+                    payload: payload.into(),
+                    is_failure,
+                    error_message: None,
+                },
+            )),
+        });
+    }
+
+    /// Fails one durable log entry with `message`.
+    pub fn fail_durable_entry(
+        &self,
+        reference: DurableEventLogEntryRef,
+        message: impl Into<String>,
+    ) {
+        self.state.push_durable_response(DurableTaskResponse {
+            message: Some(durable_task_response::Message::EntryCompleted(
+                DurableTaskEventLogEntryCompletedResponse {
+                    r#ref: Some(reference),
+                    payload: Vec::new(),
+                    is_failure: true,
+                    error_message: Some(message.into()),
+                },
+            )),
+        });
+    }
+
+    /// Answers one durable log entry with the engine's non-determinism error.
+    ///
+    /// The real engine's wording differs between supported versions, so a test
+    /// picks its own and asserts on the error *kind*, never on the text.
+    pub fn durable_nondeterminism(
+        &self,
+        reference: DurableEventLogEntryRef,
+        message: impl Into<String>,
+    ) {
+        self.state.push_durable_response(DurableTaskResponse {
+            message: Some(durable_task_response::Message::Error(
+                DurableTaskErrorResponse {
+                    r#ref: Some(reference),
+                    error_type: DurableTaskErrorType::Nondeterminism as i32,
+                    error_message: message.into(),
+                },
+            )),
+        });
+    }
+
+    /// Tells the worker one invocation is stale and must be cancelled.
+    ///
+    /// No real engine has been observed sending this — it is scripted here so
+    /// the SDK's handling of it can be pinned all the same.
+    pub fn server_evict(
+        &self,
+        task_id: impl Into<String>,
+        invocation_count: i32,
+        reason: impl Into<String>,
+    ) {
+        self.state.push_durable_response(DurableTaskResponse {
+            message: Some(durable_task_response::Message::ServerEvict(
+                DurableTaskServerEvictNotice {
+                    durable_task_external_id: task_id.into(),
+                    invocation_count,
+                    reason: reason.into(),
+                },
+            )),
+        });
+    }
+
+    /// Ends every `DurableTask` stream open right now with end-of-stream.
+    pub fn disconnect_durable_streams(&self) {
+        self.state.disconnect_durable_streams(None);
+    }
+
+    /// Ends every `DurableTask` stream open right now with `status`.
+    ///
+    /// The status is delivered even to a worker that has stopped reading and
+    /// filled its buffer, so a test can script a fatal stream error without
+    /// also having to drain the answers it sent earlier.
+    pub fn disconnect_durable_streams_with(&self, status: Status) {
+        self.state.disconnect_durable_streams(Some(status));
+    }
+
+    /// How many `DurableTask` streams are open right now.
+    #[must_use]
+    pub fn durable_stream_count(&self) -> usize {
+        self.state.durable_stream_count()
+    }
+
+    /// Waits until exactly `count` `DurableTask` streams are open.
+    ///
+    /// Edge-triggered, with the same trap as
+    /// [`wait_for_listeners`](MockEngine::wait_for_listeners): a worker that
+    /// drops one stream and opens the next in between two looks takes the count
+    /// 1 → 0 → 1 without this ever seeing the 0. To wait for a *reconnect*,
+    /// count the calls instead — `wait_for_calls("DurableTask", 2)` only ever
+    /// grows.
+    ///
+    /// # Panics
+    ///
+    /// If that has not happened within five seconds.
+    pub async fn wait_for_durable_streams(&self, count: usize) {
+        self.wait_until(&format!("{count} open DurableTask stream(s)"), |engine| {
+            engine.durable_stream_count() == count
+        })
+        .await;
+    }
+
     /// Every call the engine received, in arrival order.
     pub fn calls(&self) -> Vec<Call> {
         self.state.calls()
@@ -683,6 +877,7 @@ impl Drop for MockEngine {
         self.disconnect_listeners();
         self.disconnect_run_subscribers();
         self.disconnect_event_subscribers();
+        self.disconnect_durable_streams();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }

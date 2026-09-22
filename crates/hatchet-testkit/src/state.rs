@@ -1,9 +1,10 @@
 //! The state every mock service shares: the call log, injected failures, the
-//! action queue that feeds `ListenV2`, the disconnect signal, and the open
-//! run-event subscriptions.
+//! action queue that feeds `ListenV2`, the disconnect signal, the open
+//! run-event subscriptions, and the open durable-task streams.
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,6 +13,12 @@ use std::time::Duration;
 
 use hatchet_proto::root::{
     AssignedAction, SubscribeToWorkflowRunsRequest, WorkflowEvent, WorkflowRunEvent,
+};
+use hatchet_proto::v1::{
+    DurableEventLogEntryRef, DurableTaskEventLogEntryCompletedResponse,
+    DurableTaskEventMemoAckResponse, DurableTaskEventWaitForAckResponse,
+    DurableTaskEvictionAckResponse, DurableTaskRequest, DurableTaskResponse,
+    DurableTaskResponseRegisterWorker, durable_task_request, durable_task_response,
 };
 use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, mpsc, watch};
@@ -48,6 +55,36 @@ const RUN_EVENT_BUFFER: usize = 32;
 /// reserved for the status a disconnect ends the subscription with.
 const WORKFLOW_EVENT_BUFFER: usize = 256;
 
+/// How many durable responses the mock holds for a stream that is not reading.
+///
+/// Generous: a test can push a completion for every outstanding wait at once,
+/// and [`State::push_durable_response`] is not async, so it cannot wait for
+/// room. The channel holds one slot more, reserved for the status a disconnect
+/// ends the stream with.
+const DURABLE_RESPONSE_BUFFER: usize = 64;
+
+/// The first node id the mock's default rules hand out for a
+/// `(durable_task_external_id, invocation_count)` pair.
+///
+/// One, because that is what both supported engines were measured to hand out
+/// for the first node-creating request of an invocation (Task 0 conclusion
+/// (a)); the SDK itself never assigns node ids.
+const FIRST_NODE_ID: i64 = 1;
+
+/// The branch id the mock's default rules put on every ref.
+///
+/// One, for the same reason: every frame observed on both supported engines
+/// carried `branch_id: 1`. Branching is `AdminService.BranchDurableTask`, which
+/// this SDK does not call.
+const DEFAULT_BRANCH_ID: i64 = 1;
+
+/// A test's stand-in for the engine's durable rules.
+///
+/// Returning `None` means "say nothing", which is how a test makes the SDK
+/// wait.
+pub(crate) type DurableRule =
+    Arc<dyn Fn(&DurableTaskRequest, &DurableReplies) -> Option<DurableTaskResponse> + Send + Sync>;
+
 /// A disconnect generation and the status to end the current listeners with.
 ///
 /// The generation only ever grows; a listener compares it against the one it
@@ -83,6 +120,16 @@ pub(crate) struct State {
     matching_tasks: Mutex<Vec<String>>,
     /// What `GetRunDetails` answers, by external id.
     run_details: Mutex<HashMap<String, hatchet_proto::v1::GetRunDetailsResponse>>,
+    /// The `DurableTask` streams open right now. Independent of the other two
+    /// kinds in every way, and unlike them **bidirectional**: the worker keeps
+    /// sending on the same call.
+    durable_streams: Subscribers<DurableTaskResponse>,
+    /// The node id the next default reply hands out, per
+    /// `(durable_task_external_id, invocation_count)` — the mock plays the part
+    /// of the engine, which is the only party that assigns node ids.
+    durable_nodes: Mutex<HashMap<(String, i32), i64>>,
+    /// What a test scripted in place of the default rules, if anything.
+    durable_rule: Mutex<Option<DurableRule>>,
 }
 
 /// One open server-streaming subscription.
@@ -170,6 +217,18 @@ impl<T: Clone> Subscribers<T> {
         lock(&self.open).len()
     }
 
+    /// The channel one open subscription is fed through, for an answer meant
+    /// for that subscription alone.
+    ///
+    /// The bidirectional `DurableTask` stream needs this and the server streams
+    /// do not: an ack belongs to the worker that asked for it, and a broadcast
+    /// would hand one worker's `wait_for_ack` to another.
+    fn sender(&self, id: u64) -> Option<mpsc::Sender<Result<T, Status>>> {
+        lock(&self.open)
+            .get(&id)
+            .map(|subscriber| subscriber.events.clone())
+    }
+
     /// Forgets subscription `id`, which has ended.
     fn remove(&self, id: u64) {
         let subscriber = lock(&self.open).remove(&id);
@@ -196,6 +255,9 @@ impl State {
             short_bulk_trigger: Mutex::new(None),
             matching_tasks: Mutex::new(Vec::new()),
             run_details: Mutex::new(HashMap::new()),
+            durable_streams: Subscribers::default(),
+            durable_nodes: Mutex::new(HashMap::new()),
+            durable_rule: Mutex::new(None),
         }
     }
 
@@ -590,6 +652,221 @@ impl State {
         self.event_subscribers.remove(id);
         self.changed.notify_waiters();
     }
+
+    /// Opens one `DurableTask` stream: registers it, starts recording the
+    /// requests that arrive on it, and answers each one.
+    pub(crate) fn open_durable_stream(
+        self: &Arc<Self>,
+        requests: Streaming<DurableTaskRequest>,
+    ) -> SubscriberStream<DurableTaskResponse> {
+        // Registered before the serving task is spawned, for the same reason as
+        // `open_run_subscription`.
+        let (id, stream) = self.open_durable_subscriber();
+        tokio::spawn(Arc::clone(self).serve_durable_stream(id, requests));
+        stream
+    }
+
+    /// [`State::open_durable_stream`] without the client's half, so the
+    /// delivery side can be tested without a socket.
+    pub(crate) fn open_durable_subscriber(
+        self: &Arc<Self>,
+    ) -> (u64, SubscriberStream<DurableTaskResponse>) {
+        let (id, events) = self.durable_streams.open(DURABLE_RESPONSE_BUFFER);
+        self.changed.notify_waiters();
+        (
+            id,
+            SubscriberStream {
+                _subscribed: SubscriberGuard {
+                    state: Arc::clone(self),
+                    id,
+                    remove: State::remove_durable_stream,
+                },
+                events,
+            },
+        )
+    }
+
+    /// Records every request one durable stream sends and answers it, until the
+    /// client half-closes or goes away.
+    async fn serve_durable_stream(
+        self: Arc<Self>,
+        id: u64,
+        mut requests: Streaming<DurableTaskRequest>,
+    ) {
+        let replies = DurableReplies {
+            state: Arc::clone(&self),
+        };
+        while let Ok(Some(request)) = requests.message().await {
+            self.record_message("DurableTask", request.clone());
+            let scripted = lock(&self.durable_rule).clone();
+            let answer = match scripted {
+                Some(rule) => rule(&request, &replies),
+                None => replies.default_reply(&request),
+            };
+            // The follow-up goes out behind the answer, in that order, because
+            // that is the order the real engine was measured in: the ack names
+            // the node, and only then is the node completed.
+            let follow_up = answer
+                .as_ref()
+                .and_then(|answer| DurableReplies::follow_up(&request, answer));
+            for response in answer.into_iter().chain(follow_up) {
+                let Some(sender) = self.durable_streams.sender(id) else {
+                    break;
+                };
+                // Never waits: a worker that is not reading loses the answer
+                // rather than blocking the mock's request loop.
+                let _ = sender.try_send(Ok(response));
+            }
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// Sends `response` to every durable stream open right now.
+    pub(crate) fn push_durable_response(&self, response: DurableTaskResponse) {
+        self.durable_streams.send(&response);
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn set_durable_rule(&self, rule: DurableRule) {
+        *lock(&self.durable_rule) = Some(rule);
+        self.changed.notify_waiters();
+    }
+
+    /// Ends every durable stream open right now, with `status` if given and
+    /// with end-of-stream otherwise.
+    pub(crate) fn disconnect_durable_streams(&self, status: Option<Status>) {
+        self.durable_streams.disconnect(status);
+        self.changed.notify_waiters();
+    }
+
+    /// How many `DurableTask` streams are open right now.
+    pub(crate) fn durable_stream_count(&self) -> usize {
+        self.durable_streams.count()
+    }
+
+    fn remove_durable_stream(&self, id: u64) {
+        self.durable_streams.remove(id);
+        self.changed.notify_waiters();
+    }
+}
+
+/// What the mock would answer on its own, handed to a scripted rule so it can
+/// fall back to the default for the requests it does not care about.
+///
+/// The node ids come from here because **the engine is the only party that
+/// assigns them** (`api-contracts/v1/dispatcher.proto:99-141` has no node field
+/// on any request); a test that wants to prove the SDK does not invent them
+/// scripts a rule that hands out surprising ones.
+pub struct DurableReplies {
+    pub(crate) state: Arc<State>,
+}
+
+impl fmt::Debug for DurableReplies {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DurableReplies").finish_non_exhaustive()
+    }
+}
+
+impl DurableReplies {
+    /// The next log entry ref for `(task_id, invocation_count)`.
+    ///
+    /// Node ids count from one and go up by one per node-creating request, per
+    /// invocation, and the branch id is always one — what both supported
+    /// engines were measured doing.
+    #[must_use]
+    pub fn next_ref(&self, task_id: &str, invocation_count: i32) -> DurableEventLogEntryRef {
+        let mut nodes = lock(&self.state.durable_nodes);
+        let next = nodes
+            .entry((task_id.to_string(), invocation_count))
+            .or_insert(FIRST_NODE_ID);
+        let node_id = *next;
+        *next += 1;
+        DurableEventLogEntryRef {
+            durable_task_external_id: task_id.to_string(),
+            invocation_count,
+            branch_id: DEFAULT_BRANCH_ID,
+            node_id,
+        }
+    }
+
+    /// What the mock answers when no rule is scripted.
+    ///
+    /// `register_worker` is echoed, `wait_for` and `memo` are acked with a
+    /// fresh ref, `evict_invocation` gets its `eviction_ack`, and the rest —
+    /// `worker_status`, `complete_memo` and P7's `trigger_runs` — are not
+    /// answered at all, so a test that expects an answer to one hangs visibly
+    /// rather than passing on a made-up reply. Completions are a test's to
+    /// push, save the one a `memo` carrying a payload is completed with
+    /// straight away.
+    #[must_use]
+    pub fn default_reply(&self, request: &DurableTaskRequest) -> Option<DurableTaskResponse> {
+        let message = match request.message.as_ref()? {
+            durable_task_request::Message::RegisterWorker(register) => {
+                durable_task_response::Message::RegisterWorker(DurableTaskResponseRegisterWorker {
+                    worker_id: register.worker_id.clone(),
+                })
+            }
+            durable_task_request::Message::WaitFor(wait) => {
+                durable_task_response::Message::WaitForAck(DurableTaskEventWaitForAckResponse {
+                    r#ref: Some(
+                        self.next_ref(&wait.durable_task_external_id, wait.invocation_count),
+                    ),
+                })
+            }
+            durable_task_request::Message::Memo(memo) => {
+                durable_task_response::Message::MemoAck(DurableTaskEventMemoAckResponse {
+                    r#ref: Some(
+                        self.next_ref(&memo.durable_task_external_id, memo.invocation_count),
+                    ),
+                    memo_already_existed: false,
+                    memo_result_payload: memo.payload.clone(),
+                })
+            }
+            durable_task_request::Message::EvictInvocation(evict) => {
+                durable_task_response::Message::EvictionAck(DurableTaskEvictionAckResponse {
+                    invocation_count: evict.invocation_count,
+                    durable_task_external_id: evict.durable_task_external_id.clone(),
+                })
+            }
+            _ => return None,
+        };
+        Some(DurableTaskResponse {
+            message: Some(message),
+        })
+    }
+
+    /// The extra frame the engine sends on its own right after `answer`, if
+    /// any.
+    ///
+    /// There is exactly one: a `memo` that carried a payload has nothing left
+    /// to wait for, so the engine completes the node it just created straight
+    /// away (Task 0 probe B). A lookup memo — one with no payload — gets **no**
+    /// completion, before or after `complete_memo`, which is why the SDK keeps
+    /// unclaimed completions in a short-lived buffer rather than registering a
+    /// waiter for every memo.
+    fn follow_up(
+        request: &DurableTaskRequest,
+        answer: &DurableTaskResponse,
+    ) -> Option<DurableTaskResponse> {
+        let (
+            durable_task_request::Message::Memo(memo),
+            durable_task_response::Message::MemoAck(ack),
+        ) = (request.message.as_ref()?, answer.message.as_ref()?)
+        else {
+            return None;
+        };
+        let payload = memo.payload.clone()?;
+        Some(DurableTaskResponse {
+            message: Some(durable_task_response::Message::EntryCompleted(
+                DurableTaskEventLogEntryCompletedResponse {
+                    r#ref: ack.r#ref.clone(),
+                    payload,
+                    is_failure: false,
+                    error_message: None,
+                },
+            )),
+        })
+    }
 }
 
 /// The events one server-streaming subscription is answered with.
@@ -660,6 +937,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use std::time::Instant;
 
+    use hatchet_proto::v1::{
+        DurableTaskEvictInvocationRequest, DurableTaskMemoRequest,
+        DurableTaskRequestRegisterWorker, DurableTaskTriggerRunsRequest, DurableTaskWaitForRequest,
+        DurableTaskWorkerStatusRequest,
+    };
     use tonic::Code;
 
     use super::*;
@@ -876,5 +1158,190 @@ mod tests {
         ]
         .map(|action| action.task_run_external_id);
         assert_eq!(delivered, ["undelivered", "pushed-later"]);
+    }
+
+    /// The two halves of a durable stream: an answer belongs to the worker that
+    /// asked for it, and a completion the test pushes belongs to everyone.
+    /// Getting this the wrong way round would hand one run's `wait_for_ack` to
+    /// another run and make the "two runs share a stream" criterion unprovable.
+    #[tokio::test]
+    async fn a_durable_answer_goes_to_one_stream_and_a_push_goes_to_all() {
+        use tokio_stream::StreamExt;
+
+        let state = Arc::new(State::new("v0.107.0"));
+        let (first_id, mut first) = state.open_durable_subscriber();
+        let (_second_id, mut second) = state.open_durable_subscriber();
+        assert_eq!(state.durable_stream_count(), 2);
+
+        // An answer addressed at one stream reaches only that one.
+        let sender = state
+            .durable_streams
+            .sender(first_id)
+            .expect("the stream is still open");
+        sender
+            .try_send(Ok(DurableTaskResponse {
+                message: Some(durable_task_response::Message::RegisterWorker(
+                    DurableTaskResponseRegisterWorker {
+                        worker_id: "w-1".to_string(),
+                    },
+                )),
+            }))
+            .expect("room in a fresh channel");
+        assert!(matches!(
+            first.next().await,
+            Some(Ok(DurableTaskResponse {
+                message: Some(durable_task_response::Message::RegisterWorker(_))
+            }))
+        ));
+
+        // A push reaches every open stream.
+        state.push_durable_response(DurableTaskResponse {
+            message: Some(durable_task_response::Message::EntryCompleted(
+                DurableTaskEventLogEntryCompletedResponse {
+                    r#ref: Some(DurableEventLogEntryRef {
+                        durable_task_external_id: "run-1".to_string(),
+                        invocation_count: 1,
+                        branch_id: 1,
+                        node_id: 1,
+                    }),
+                    payload: b"{}".to_vec(),
+                    is_failure: false,
+                    error_message: None,
+                },
+            )),
+        });
+        for stream in [&mut first, &mut second] {
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(DurableTaskResponse {
+                    message: Some(durable_task_response::Message::EntryCompleted(_))
+                }))
+            ));
+        }
+
+        // And the run/event subscriptions are untouched by any of it.
+        assert_eq!(state.run_subscriber_count(), 0);
+        assert_eq!(state.event_subscriber_count(), 0);
+    }
+
+    /// The default rules, which most durable tests never replace.
+    #[test]
+    fn the_default_rules_answer_the_requests_a_worker_sends() {
+        let state = Arc::new(State::new("v0.107.0"));
+        let replies = DurableReplies {
+            state: Arc::clone(&state),
+        };
+
+        let registered = replies.default_reply(&request(
+            durable_task_request::Message::RegisterWorker(DurableTaskRequestRegisterWorker {
+                worker_id: "w-1".to_string(),
+            }),
+        ));
+        assert!(matches!(
+            registered.and_then(|r| r.message),
+            Some(durable_task_response::Message::RegisterWorker(ack)) if ack.worker_id == "w-1"
+        ));
+
+        // Node ids count up per (task, invocation) and start where the real
+        // engine was observed to start — Task 0 conclusion (a).
+        let wait = |invocation| {
+            replies.default_reply(&request(durable_task_request::Message::WaitFor(
+                DurableTaskWaitForRequest {
+                    invocation_count: invocation,
+                    durable_task_external_id: "run-1".to_string(),
+                    wait_for_conditions: None,
+                    label: None,
+                },
+            )))
+        };
+        let first = ref_of(wait(1)).expect("a wait_for ack");
+        let second = ref_of(wait(1)).expect("a wait_for ack");
+        let other_invocation = ref_of(wait(2)).expect("a wait_for ack");
+        assert_eq!(first.node_id, FIRST_NODE_ID);
+        assert_eq!(first.branch_id, DEFAULT_BRANCH_ID);
+        assert_eq!(second.node_id, first.node_id + 1);
+        assert_eq!(other_invocation.node_id, first.node_id);
+        assert_eq!(first.durable_task_external_id, "run-1");
+        assert_eq!(first.invocation_count, 1);
+
+        // A lookup memo is acked as "not there yet" and nothing follows it: the
+        // real engine never completes that node (Task 0 conclusion (b)).
+        let lookup = request(durable_task_request::Message::Memo(
+            DurableTaskMemoRequest {
+                invocation_count: 1,
+                durable_task_external_id: "run-1".to_string(),
+                key: b"k".to_vec(),
+                payload: None,
+            },
+        ));
+        let acked = replies.default_reply(&lookup).expect("a memo ack");
+        assert!(matches!(
+            acked.message,
+            Some(durable_task_response::Message::MemoAck(ref ack)) if !ack.memo_already_existed
+        ));
+        assert!(DurableReplies::follow_up(&lookup, &acked).is_none());
+
+        // A memo that carried a payload is completed straight away, and that
+        // completion is what nobody is waiting for.
+        let inline = request(durable_task_request::Message::Memo(
+            DurableTaskMemoRequest {
+                invocation_count: 1,
+                durable_task_external_id: "run-1".to_string(),
+                key: b"k".to_vec(),
+                payload: Some(b"{\"amount\":7}".to_vec()),
+            },
+        ));
+        let acked = replies.default_reply(&inline).expect("a memo ack");
+        let completed =
+            DurableReplies::follow_up(&inline, &acked).expect("an immediate completion");
+        assert!(matches!(
+            completed.message,
+            Some(durable_task_response::Message::EntryCompleted(done))
+                if done.payload == b"{\"amount\":7}" && done.r#ref == ref_of(Some(acked))
+        ));
+
+        // `worker_status` is one-way, and `trigger_runs` belongs to P7.
+        assert!(
+            replies
+                .default_reply(&request(durable_task_request::Message::WorkerStatus(
+                    DurableTaskWorkerStatusRequest::default()
+                )))
+                .is_none()
+        );
+        assert!(
+            replies
+                .default_reply(&request(durable_task_request::Message::TriggerRuns(
+                    DurableTaskTriggerRunsRequest::default()
+                )))
+                .is_none()
+        );
+        // An eviction the worker asks for is acknowledged, as both engines do.
+        assert!(matches!(
+            replies
+                .default_reply(&request(durable_task_request::Message::EvictInvocation(
+                    DurableTaskEvictInvocationRequest {
+                        invocation_count: 2,
+                        durable_task_external_id: "run-1".to_string(),
+                        reason: None,
+                    }
+                )))
+                .and_then(|r| r.message),
+            Some(durable_task_response::Message::EvictionAck(ack))
+                if ack.invocation_count == 2 && ack.durable_task_external_id == "run-1"
+        ));
+    }
+
+    fn request(message: durable_task_request::Message) -> DurableTaskRequest {
+        DurableTaskRequest {
+            message: Some(message),
+        }
+    }
+
+    fn ref_of(response: Option<DurableTaskResponse>) -> Option<DurableEventLogEntryRef> {
+        match response?.message? {
+            durable_task_response::Message::WaitForAck(ack) => ack.r#ref,
+            durable_task_response::Message::MemoAck(ack) => ack.r#ref,
+            _ => None,
+        }
     }
 }
