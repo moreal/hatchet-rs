@@ -11,4 +11,6 @@
     `Error::InvalidDeclaration` — there is no stored limit to look up for a
     key nobody registered, the same rule the official Python SDK enforces
     (`RateLimit.validate_rate_limit`); the official Go SDK does not check
-    it. An empty static key is also `Error::InvalidDeclaration`.
+    it. A dynamic limit without `units_expr` is rejected too: `hatchet-lite`
+    v0.107.0 registered such a task and then failed every run of it with a
+    CEL syntax error. An empty static key is also `Error::InvalidDeclaration`.

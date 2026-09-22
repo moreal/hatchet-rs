@@ -254,7 +254,12 @@ impl RateLimitDuration {
 ///   [`Error::InvalidDeclaration`](crate::Error::InvalidDeclaration) at
 ///   registration, which is the rule the official Python SDK enforces too
 ///   (`sdks/python/hatchet_sdk/types/rate_limit.py`, `validate_rate_limit`);
-///   the official Go SDK does not check it at all.
+///   the official Go SDK does not check it at all. It must also say how many
+///   units a run consumes, with [`units_expr`](RateLimit::units_expr):
+///   without one, `hatchet-lite` v0.107.0 registered the task and then
+///   failed *every* run of it with a CEL syntax error on the empty
+///   expression, so a dynamic limit without `units_expr` is rejected here
+///   too (an SDK rule; neither official SDK checks it).
 ///
 /// The dynamic wire shape here follows the official Python SDK: the key
 /// expression is sent as both `key` and `key_expr`. The official Go SDK
@@ -269,6 +274,7 @@ impl RateLimitDuration {
 ///     // Five calls per customer per minute, whoever the customer is.
 ///     .rate_limit(
 ///         RateLimit::dynamic("input.customer_id")
+///             .units_expr("1")
 ///             .limit_expr("5")
 ///             .duration(RateLimitDuration::Minute),
 ///     )
@@ -343,6 +349,12 @@ impl RateLimit {
             Some(_) if self.limit_expr.is_none() => Err(
                 "a dynamic rate limit needs its allowance too; add `limit_expr(..)`, since \
                  there is no stored limit for a key that is computed per run"
+                    .to_string(),
+            ),
+            Some(_) if self.units_expr.is_none() => Err(
+                "a dynamic rate limit needs `units_expr(..)`, the units one run consumes; \
+                 without it the engine registers the task and then fails every run of it \
+                 with a CEL syntax error"
                     .to_string(),
             ),
             None if self.key.trim().is_empty() => {
@@ -682,6 +694,15 @@ mod tests {
         ] {
             assert_eq!(ours.to_proto(), theirs as i32);
         }
+    }
+
+    #[test]
+    fn a_dynamic_rate_limit_without_a_units_expression_is_invalid() {
+        let reason = RateLimit::dynamic("input.tenant")
+            .limit_expr("5")
+            .validate()
+            .unwrap_err();
+        assert!(reason.contains("units_expr"), "{reason}");
     }
 
     #[test]
