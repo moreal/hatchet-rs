@@ -48,12 +48,12 @@ impl RunsClient {
     /// or [`WorkflowRunHandle::id`](crate::WorkflowRunHandle::id) hands back,
     /// or a `run_id` you got from [`RunsClient::details`].
     ///
-    /// The answer is not always as long as `ids`: an id the engine does not
-    /// know, or one belonging to a run that is already over, is left out
-    /// rather than reported as an error. It is also not proof the run was
-    /// actually stopped — the engine echoes back the ids it accepted, not
-    /// the ids it later confirmed cancelling. Compare the answer with what
-    /// you asked for when that matters.
+    /// The answer is an echo of the request, not a report of effect: both
+    /// supported engine versions echoed back an id they did not know, an
+    /// already-cancelled run and an already-finished run alike, and refused
+    /// only a malformed id (`InvalidArgument`). To learn whether a run was
+    /// actually stopped, wait on its handle (it ends as
+    /// [`Error::RunCancelled`]) or ask [`RunsClient::details`].
     ///
     /// # Errors
     ///
@@ -83,6 +83,14 @@ impl RunsClient {
     ///
     /// A replayed run keeps the id it was given here; it is not handed a new
     /// one.
+    ///
+    /// # Retries
+    ///
+    /// Like every unary call, a replay whose answer is lost to a transport
+    /// error is retried, and the engine may then have replayed the run
+    /// twice. Go's REST client refuses to retry anything but a GET for the
+    /// same reason; if a double replay would hurt, call
+    /// [`details`](RunsClient::details) before retrying yourself.
     ///
     /// # Errors
     ///

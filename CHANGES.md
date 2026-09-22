@@ -43,10 +43,9 @@ To be released.
     one holding a blank id, is `Error::InvalidArgument` before any call — the
     engine's own handling of an empty `external_ids` with no filter was not
     going to be a safe default to fall back on silently. The ids the engine
-    echoes back are not proof a run was actually stopped or re-run, only that
-    the engine accepted the id; an id it does not know, or one belonging to a
-    run that is already over, is simply left out of the answer rather than
-    reported as an error.
+    echoes back are not proof a run was actually stopped or re-run: both
+    supported engine versions echo unknown ids and already-finished runs
+    alike, and refuse only a malformed id.
 
  -  `TasksFilter::new()` with `.since(..)`, `.until(..)`, `.statuses(..)`,
     `.workflow_ids(..)` and `.additional_metadata(..)` (pairs, encoded on

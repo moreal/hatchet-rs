@@ -118,7 +118,8 @@ impl RunDetails {
         self.done
     }
 
-    /// Whether any task of the run was taken off its worker.
+    /// The engine's `is_evicted` flag for the run (what exactly it covers
+    /// was not measured; it was `false` in every observed run).
     pub fn is_evicted(&self) -> bool {
         self.is_evicted
     }

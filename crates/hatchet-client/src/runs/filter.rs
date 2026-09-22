@@ -210,6 +210,16 @@ impl TasksFilter {
                 "a run filter has a blank metadata key ({key:?})"
             )));
         }
+        if let Some((key, _)) = self
+            .additional_metadata
+            .iter()
+            .find(|(key, _)| key.contains(':'))
+        {
+            return Err(Error::InvalidArgument(format!(
+                "a run filter has a metadata key containing `:` ({key:?}); the wire encodes \
+                 each entry as `key:value`, so the engine could not tell where the key ends"
+            )));
+        }
         Ok(v1::TasksFilter {
             statuses: self
                 .statuses
@@ -223,7 +233,8 @@ impl TasksFilter {
             // actually exercise) encodes metadata as `"key:value"`
             // (`sdks/python/hatchet_sdk/clients/v1/api_client.py:22-28`);
             // the gRPC `TasksFilter.additional_metadata` was measured to
-            // match the same encoding.
+            // match the same encoding. A key containing `:` is rejected in
+            // `validate`, since the engine could not tell it apart.
             additional_metadata: self
                 .additional_metadata
                 .iter()
@@ -326,5 +337,15 @@ mod tests {
             wire.additional_metadata,
             vec!["a:1".to_string(), "b:2".to_string()]
         );
+    }
+
+    #[test]
+    fn a_metadata_key_containing_a_colon_is_refused() {
+        let err = TasksFilter::new()
+            .additional_metadata([("a:b", "1")])
+            .to_proto()
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+        assert!(err.to_string().contains("a:b"), "{err}");
     }
 }
