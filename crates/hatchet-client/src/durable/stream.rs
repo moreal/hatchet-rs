@@ -45,11 +45,13 @@ use hatchet_proto::v1::{
     DurableEventListenerConditions, DurableEventLogEntryRef, DurableTaskAwaitedCompletedEntry,
     DurableTaskCompleteMemoRequest, DurableTaskErrorResponse, DurableTaskErrorType,
     DurableTaskEventLogEntryCompletedResponse, DurableTaskEventMemoAckResponse,
-    DurableTaskEvictInvocationRequest, DurableTaskMemoRequest, DurableTaskRequest,
-    DurableTaskRequestRegisterWorker, DurableTaskResponse, DurableTaskServerEvictNotice,
-    DurableTaskWaitForRequest, DurableTaskWorkerStatusRequest, durable_task_request,
-    durable_task_response,
+    DurableTaskMemoRequest, DurableTaskRequest, DurableTaskRequestRegisterWorker,
+    DurableTaskResponse, DurableTaskServerEvictNotice, DurableTaskWaitForRequest,
+    DurableTaskWorkerStatusRequest, durable_task_request, durable_task_response,
 };
+// Only the tests reach `send_evict` until P7 adds the eviction manager.
+#[cfg(test)]
+use hatchet_proto::v1::DurableTaskEvictInvocationRequest;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
@@ -281,6 +283,13 @@ impl DurableStream {
     ///
     /// Fire and forget in this milestone — the engine's `eviction_ack` is read
     /// and ignored.
+    ///
+    /// Nothing in the worker reaches this yet: the *worker-initiated* eviction
+    /// is the eviction manager's, which P7 adds (the official SDKs call it
+    /// from there alone — `sdks/go/client.go:294`,
+    /// `sdks/python/…/runner/runner.py:270`). Compiled for the tests until
+    /// then rather than left to rot untested.
+    #[cfg(test)]
     pub(crate) fn send_evict(&self, task_id: &str, invocation_count: i32, reason: Option<String>) {
         self.queue(request(durable_task_request::Message::EvictInvocation(
             DurableTaskEvictInvocationRequest {
@@ -339,6 +348,11 @@ impl DurableStream {
     ///
     /// What an eviction means for this table: that invocation is stale, so
     /// nothing it is waiting for will ever be delivered here.
+    ///
+    /// The live path into this is [`Shared::cleanup`], which the `server_evict`
+    /// branch calls as the response arrives; this wrapper is what lets a test
+    /// exercise the same table without a response to deliver.
+    #[cfg(test)]
     pub(crate) fn cleanup(&self, task_id: &str, invocation_count: i32, reason: &str) {
         self.shared.cleanup(task_id, invocation_count, reason);
     }
@@ -347,6 +361,24 @@ impl DurableStream {
     /// the runner's cancellation is what it reaches.
     pub(crate) fn on_server_evict(&self, hook: impl Fn(&str, i32) + Send + Sync + 'static) {
         *lock(&self.shared.evict) = Some(Arc::new(hook));
+    }
+
+    /// Completes with the error that ended this stream for good, and never
+    /// completes otherwise — including when the worker stopped it on purpose.
+    ///
+    /// The worker selects on it beside the action stream: a durable stream
+    /// that has been given up on has already failed every wait on it, and
+    /// every durable task assigned from then on would fail on its first step,
+    /// so it is as fatal to the worker as an action stream that ended.
+    pub(crate) fn given_up(&self) -> impl Future<Output = Error> + Send + 'static {
+        let shared = Arc::clone(&self.shared);
+        async move {
+            shared.gave_up.cancelled().await;
+            let status = lock(&shared.fatal)
+                .clone()
+                .unwrap_or_else(|| Status::unknown("the durable task stream ended"));
+            Error::Grpc(Box::new(status))
+        }
     }
 
     /// Queues a request that has no ack of its own.
@@ -456,6 +488,12 @@ struct Shared {
     /// Wakes the loop when there is a request to send or a wait to announce.
     work: Notify,
     evict: Mutex<Option<EvictHook>>,
+    /// Fires when the loop gives up for good — a fatal status, or too many
+    /// unclassified failures in a row. A `stop` that the worker asked for does
+    /// **not** fire it: there is nothing to report about a clean shutdown.
+    gave_up: CancellationToken,
+    /// What ended it, read once `gave_up` has fired.
+    fatal: Mutex<Option<Status>>,
 }
 
 #[derive(Default)]
@@ -497,6 +535,8 @@ impl Shared {
             state: Mutex::new(State::default()),
             work: Notify::new(),
             evict: Mutex::new(None),
+            gave_up: CancellationToken::new(),
+            fatal: Mutex::new(None),
         }
     }
 
@@ -860,6 +900,8 @@ async fn run<C, Fut, S, B>(
                 "giving up on the durable task stream; every durable wait fails",
             );
             shared.fail_all(&status);
+            *lock(&shared.fatal) = Some(status);
+            shared.gave_up.cancel();
             break;
         }
 

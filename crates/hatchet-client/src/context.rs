@@ -19,6 +19,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
+use crate::durable::DurableInvocation;
 use crate::trigger::{ParentRef, RunOpts};
 use crate::{Client, Error, LabelValue, Task, Workflow, retry, trigger};
 
@@ -103,6 +104,11 @@ struct Inner {
     /// The worker slot this run occupies, so [`Context::release_slot`] can
     /// give it back while the handler carries on.
     slot: Slot,
+    /// The durable invocation this run belongs to, for a durable action only.
+    /// `None` for every ordinary run, which is what keeps
+    /// [`DurableContext`](crate::DurableContext) out of an ordinary handler's
+    /// reach.
+    durable: Option<Arc<DurableInvocation>>,
     /// The `event_index` the next [`Context::put_stream`] claims. It lives
     /// here, behind the `Arc`, so every clone of a context numbers one
     /// sequence rather than one each.
@@ -845,6 +851,7 @@ impl Context {
         client: Option<Client>,
         cancel: CancellationToken,
         slot: Slot,
+        durable: Option<Arc<DurableInvocation>>,
     ) -> Result<Self, String> {
         let payload = parse_payload(&action.action_payload)?;
         let metadata = wire::parse_metadata(action.additional_metadata.as_deref());
@@ -857,6 +864,7 @@ impl Context {
                 client,
                 cancel,
                 slot,
+                durable,
                 next_event_index: AtomicI64::new(0),
                 next_child_index: AtomicI32::new(0),
             }),
@@ -898,6 +906,11 @@ impl Context {
         self.inner.client.as_ref()
     }
 
+    /// The durable invocation this run belongs to, for a durable action only.
+    pub(crate) fn durable(&self) -> Option<&Arc<DurableInvocation>> {
+        self.inner.durable.as_ref()
+    }
+
     /// The connection every RPC below goes out on, or an explanation of why
     /// there is none: a context built for a test has no worker behind it, and
     /// calling the engine from one is a mistake worth an error rather than a
@@ -921,6 +934,7 @@ impl Context {
             None,
             CancellationToken::new(),
             Slot::default(),
+            None,
         )
         .expect("an empty payload parses")
     }
@@ -966,6 +980,7 @@ mod tests {
             None,
             cancel,
             Slot::default(),
+            None,
         )
     }
 
@@ -1115,6 +1130,7 @@ mod tests {
             None,
             CancellationToken::new(),
             Slot::default(),
+            None,
         )
         .expect("a valid payload parses")
     }

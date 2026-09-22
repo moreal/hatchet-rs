@@ -15,7 +15,7 @@ use serde_json::Value;
 use super::{
     Concurrency, ConditionSet, DesiredLabel, Idempotency, Priority, RateLimit, StickyStrategy,
 };
-use crate::{Context, TaskError};
+use crate::{Context, DurableContext, TaskError};
 
 /// A handler with its input and output types erased at the JSON boundary,
 /// so the worker can run any task without knowing its types.
@@ -83,6 +83,18 @@ pub(crate) struct TaskDef {
     pub(crate) options: TaskOptions,
     pub(crate) parents: Vec<String>,
     pub(crate) handler: ErasedHandler,
+    /// Set by [`TaskBuilder::durable_handler`]: the engine sends this action a
+    /// durable invocation, and it asks for a `durable` slot rather than a
+    /// `default` one.
+    pub(crate) durable: bool,
+}
+
+/// One action a worker serves: its handler, and whether the engine will send
+/// it a durable invocation.
+#[derive(Clone)]
+pub(crate) struct RegisteredAction {
+    pub(crate) handler: ErasedHandler,
+    pub(crate) durable: bool,
 }
 
 /// Configures a task before its handler is attached.
@@ -456,6 +468,93 @@ impl<I, O> TaskBuilder<I, O> {
                 options: self.options,
                 parents: Vec::new(),
                 handler: erased,
+                durable: false,
+            },
+            standalone: self.standalone,
+            _types: PhantomData,
+        }
+    }
+
+    /// Attaches a **durable** handler and finishes the declaration.
+    ///
+    /// A durable task may pause on the engine rather than on the worker:
+    /// [`DurableContext::sleep_for`](crate::DurableContext::sleep_for) and
+    /// [`wait_for_event`](crate::DurableContext::wait_for_event) record the
+    /// wait in the engine's event log, so a worker that dies while waiting
+    /// does not lose it — the task is assigned again and the handler is run
+    /// **from the top**, with the waits that already finished answered at
+    /// once.
+    ///
+    /// That replay is what makes determinism a rule rather than a nicety: the
+    /// handler must reach the same durable operations in the same order on
+    /// every attempt, or the engine answers
+    /// [`Error::Nondeterminism`](crate::Error::Nondeterminism) and the run
+    /// fails without a retry. Anything that must not be recomputed goes
+    /// through [`memo`](crate::DurableContext::memo) or
+    /// [`now`](crate::DurableContext::now); see [`DurableContext`] for the
+    /// whole of the bargain.
+    ///
+    /// The task asks the engine for a `durable` slot rather than a `default`
+    /// one, and its worker registers a durable slot pool
+    /// ([`WorkerBuilder::durable_slots`](crate::WorkerBuilder::durable_slots),
+    /// 1000 by default) — a waiting durable task is not doing any work, so
+    /// those slots are cheap.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use hatchet_client::TaskBuilder;
+    ///
+    /// let approve = TaskBuilder::<(), String>::new("approve")
+    ///     .durable_handler(|ctx, _input| async move {
+    ///         ctx.sleep_for(Duration::from_secs(60)).await?;
+    ///         let event = ctx.wait_for_event("approved").await?;
+    ///         Ok(event.key)
+    ///     });
+    /// # let _ = approve;
+    /// ```
+    ///
+    /// [`DurableContext`]: crate::DurableContext
+    pub fn durable_handler<F, Fut>(self, handler: F) -> Task<I, O>
+    where
+        F: Fn(DurableContext, I) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, TaskError>> + Send + 'static,
+        I: DeserializeOwned + Send + 'static,
+        O: Serialize + 'static,
+    {
+        let handler = Arc::new(handler);
+        let erased: ErasedHandler = Arc::new(move |context, input| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                // The only place a `DurableContext` is ever made, which is
+                // what keeps the durable operations out of an ordinary
+                // handler's reach. A durable action always arrives with a
+                // durable invocation attached; anything else is a worker bug,
+                // so it is reported rather than panicked on.
+                let context = DurableContext::attach(context)?;
+                let input: I = match serde_json::from_value(input) {
+                    Ok(input) => input,
+                    Err(e) => {
+                        return Err(TaskError::non_retryable(format!(
+                            "the input does not match the task's input type: {e}"
+                        )));
+                    }
+                };
+                let output = handler(context, input).await?;
+                serde_json::to_value(output).map_err(|e| {
+                    TaskError::non_retryable(format!(
+                        "the output could not be serialized to JSON: {e}"
+                    ))
+                })
+            })
+        });
+        Task {
+            def: TaskDef {
+                name: self.name,
+                options: self.options,
+                parents: Vec::new(),
+                handler: erased,
+                durable: true,
             },
             standalone: self.standalone,
             _types: PhantomData,

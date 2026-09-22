@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::task::Task;
 use super::{
-    Concurrency, ConditionAction, ErasedHandler, Gates, Idempotency, Priority, StickyStrategy,
+    Concurrency, ConditionAction, Gates, Idempotency, Priority, RegisteredAction, StickyStrategy,
     TaskDef, TaskOptions, WorkflowOptions, action_id, timeout_string, wire_name,
 };
 use crate::config::namespace;
@@ -370,16 +370,43 @@ impl WorkflowDef {
     /// Every action this declaration serves, with its handler.
     ///
     /// Fails exactly when [`to_request`](Self::to_request) fails.
-    pub(crate) fn actions(&self, namespace: &str) -> Result<Vec<(String, ErasedHandler)>> {
+    pub(crate) fn actions(&self, namespace: &str) -> Result<Vec<(String, RegisteredAction)>> {
         self.validate()?;
         let workflow = self.wire_name(namespace);
         Ok(self
-            .tasks
+            .declared_tasks()
+            .map(|task| {
+                (
+                    action_id(&workflow, &task.name),
+                    RegisteredAction {
+                        handler: task.handler.clone(),
+                        durable: task.durable,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// Every task this declaration serves, hooks included.
+    fn declared_tasks(&self) -> impl Iterator<Item = &TaskDef> {
+        self.tasks
             .iter()
             .chain(self.on_failure.iter())
             .chain(self.on_success.iter())
-            .map(|task| (action_id(&workflow, &task.name), task.handler.clone()))
-            .collect())
+    }
+
+    /// Whether anything here asks the engine for a `default` slot.
+    ///
+    /// The on-failure and on-success hooks count: declaring one of them
+    /// durable is allowed, and a worker that did not register the matching
+    /// slot pool would never be assigned it.
+    pub(crate) fn has_default(&self) -> bool {
+        self.declared_tasks().any(|task| !task.durable)
+    }
+
+    /// Whether anything here asks the engine for a `durable` slot.
+    pub(crate) fn has_durable(&self) -> bool {
+        self.declared_tasks().any(|task| task.durable)
     }
 
     /// Validates the declaration and maps it to the registration request.
@@ -764,7 +791,15 @@ fn task_opts(namespace: &str, workflow_wire_name: &str, task: &TaskDef) -> v1::C
             .iter()
             .map(|(key, label)| (key.clone(), label.to_proto()))
             .collect(),
-        slot_requests: HashMap::from([("default".to_string(), 1)]),
+        is_durable: task.durable,
+        // One slot of the kind this task needs, as the official Python SDK
+        // sends it (`sdks/python/hatchet_sdk/runnables/task.py:183-185`): a
+        // durable task waits on the engine rather than on the worker, so it
+        // is charged to a pool of its own.
+        slot_requests: HashMap::from([(
+            if task.durable { "durable" } else { "default" }.to_string(),
+            1,
+        )]),
         conditions: super::condition::to_proto(namespace, gates(options)),
         ..Default::default()
     }
@@ -836,6 +871,57 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    /// Criterion 1: a durable declaration says so on the wire, and asks for a
+    /// slot of its own kind — an ordinary one is untouched.
+    #[test]
+    fn a_durable_task_registers_as_durable_and_asks_for_a_durable_slot() {
+        let durable = TaskBuilder::<Value, Value>::new("approve")
+            .durable_handler(|_ctx, input| async move { Ok(input) });
+        let request = durable.definition().to_request("dev_").unwrap();
+
+        let task = &request.tasks[0];
+        assert!(task.is_durable);
+        assert_eq!(
+            task.slot_requests,
+            HashMap::from([("durable".to_string(), 1)])
+        );
+
+        let plain = self::task("fetch").definition().to_request("dev_").unwrap();
+        assert!(!plain.tasks[0].is_durable);
+        assert_eq!(plain.tasks[0].slot_requests, default_slots());
+    }
+
+    /// What the worker's `slot_config` is computed from, hooks included.
+    #[test]
+    fn a_declaration_reports_which_slot_kinds_it_needs() {
+        let durable = TaskBuilder::<Value, Value>::new("approve")
+            .durable_handler(|_ctx, input| async move { Ok(input) });
+        let plain = task("fetch");
+
+        let only_durable = durable.definition();
+        assert!(only_durable.has_durable());
+        assert!(!only_durable.has_default());
+
+        let only_default = plain.definition();
+        assert!(!only_default.has_durable());
+        assert!(only_default.has_default());
+
+        let mixed = Workflow::new("pipeline")
+            .task(&plain)
+            .task(&durable)
+            .definition();
+        assert!(mixed.has_durable());
+        assert!(mixed.has_default());
+
+        // A durable hook counts too: a worker that did not register the pool
+        // would never be assigned it.
+        let hooked = Workflow::new("hooked")
+            .task(&plain)
+            .on_failure(&durable)
+            .definition();
+        assert!(hooked.has_durable());
     }
 
     #[test]
@@ -1124,15 +1210,15 @@ mod tests {
             .find(|(id, _)| id == "dev_pipeline:build")
             .unwrap();
         assert!(
-            Arc::ptr_eq(&fetch_action.1, &fetch_handler),
+            Arc::ptr_eq(&fetch_action.1.handler, &fetch_handler),
             "dev_pipeline:fetch should be paired with fetch's own handler"
         );
         assert!(
-            Arc::ptr_eq(&build_action.1, &build_handler),
+            Arc::ptr_eq(&build_action.1.handler, &build_handler),
             "dev_pipeline:build should be paired with build's own handler"
         );
         assert!(
-            !Arc::ptr_eq(&fetch_action.1, &build_handler),
+            !Arc::ptr_eq(&fetch_action.1.handler, &build_handler),
             "fetch's action must not be paired with build's handler"
         );
     }

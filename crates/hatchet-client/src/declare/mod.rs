@@ -1,7 +1,7 @@
 //! Declaring tasks and workflows, and mapping them to the registration
 //! request the engine expects.
 
-mod condition;
+pub(crate) mod condition;
 mod idempotency;
 mod options;
 mod task;
@@ -17,7 +17,7 @@ pub use options::{
     Concurrency, ConcurrencyLimitStrategy, DesiredLabel, LabelValue, Priority, RateLimit,
     RateLimitDuration, StickyStrategy,
 };
-pub(crate) use task::{ErasedHandler, TaskDef, TaskOptions, WorkflowOptions};
+pub(crate) use task::{RegisteredAction, TaskDef, TaskOptions, WorkflowOptions};
 pub use task::{Task, TaskBuilder};
 pub(crate) use workflow::WorkflowDef;
 pub use workflow::{Register, Workflow};

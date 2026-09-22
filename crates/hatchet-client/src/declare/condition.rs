@@ -577,6 +577,102 @@ pub(crate) fn to_proto(namespace: &str, gates: Gates<'_>) -> Option<v1::TaskCond
     any.then_some(conditions)
 }
 
+/// The conditions of one durable wait.
+///
+/// Three things differ from [`to_proto`], which maps a *task's* gates:
+///
+/// * every condition is a `CREATE` condition — a durable wait is not a gate on
+///   queueing, it is a point the handler is standing on
+///   (`pkg/worker/context.go:1186`);
+/// * a parent condition cannot be expressed
+///   (`DurableEventListenerConditions` has no parent field —
+///   `api-contracts/v1/shared/condition.proto:46-49`), so it is rejected with
+///   an explanation rather than dropped;
+/// * the pairing rule [`validate`] enforces for task conditions (a sleep or an
+///   event on `skip_if`/`cancel_if` needs one on `wait_for`) does not apply:
+///   there is only one gate here.
+///
+/// The readable key still has to be unique, and for a stronger reason than on
+/// a task: the engine indexes the wait's result by it
+/// (`{"CREATE": {"<readable key>": [payload, …]}}`, measured on both supported
+/// engines), so two conditions sharing a key would lose one of the matches.
+///
+/// The event key is namespaced exactly as
+/// [`EventsClient::push`](crate::EventsClient::push) namespaces it; the
+/// *readable* key is not, because that is the key the engine echoes back and
+/// the handler should recognise the one it asked for.
+pub(crate) fn to_durable_proto(
+    namespace: &str,
+    conditions: &ConditionSet,
+) -> Result<v1::DurableEventListenerConditions, String> {
+    if conditions.is_empty() {
+        return Err("a durable wait needs at least one condition".to_string());
+    }
+
+    let mut keys: HashSet<String> = HashSet::new();
+    let mut mapped = v1::DurableEventListenerConditions::default();
+    for group in &conditions.groups {
+        if group.is_empty() {
+            return Err("an or-group has no conditions; `any_of` needs at least one".to_string());
+        }
+        let or_group_id = or_group_id();
+        for condition in group {
+            if let Some(reason) = condition.invalid_reason() {
+                return Err(reason);
+            }
+            if let Some(at) = condition.since
+                && at.duration_since(UNIX_EPOCH).is_err()
+            {
+                return Err(format!(
+                    "the condition `{}` sets `since` to a time before 1970",
+                    condition.readable_data_key()
+                ));
+            }
+            let key = condition.readable_data_key();
+            if !keys.insert(key.clone()) {
+                return Err(format!(
+                    "two conditions of one durable wait share the readable_key `{key}`; the \
+                     engine indexes the wait's result by that key, so one of the matches \
+                     would be lost — give one of them its own with \
+                     `Condition::readable_key(..)`"
+                ));
+            }
+            let base = v1::BaseMatchCondition {
+                readable_data_key: key,
+                action: v1::Action::Create as i32,
+                or_group_id: or_group_id.clone(),
+                expression: condition.expression.clone().unwrap_or_default(),
+            };
+            match &condition.kind {
+                Kind::Sleep(duration) => mapped.sleep_conditions.push(v1::SleepMatchCondition {
+                    base: Some(base),
+                    sleep_for: duration_expr(*duration),
+                }),
+                Kind::Event(event) => {
+                    mapped
+                        .user_event_conditions
+                        .push(v1::UserEventMatchCondition {
+                            base: Some(base),
+                            user_event_key: namespace::apply(namespace, event),
+                            event_scope: condition.scope.clone(),
+                            consider_events_since: condition.since.map(timestamp),
+                        });
+                }
+                Kind::Parent(name) => {
+                    return Err(format!(
+                        "the durable wait names the parent task `{name}`, but a durable wait \
+                         cannot read a parent: the engine takes only sleep and event \
+                         conditions here. Read the parent's output with \
+                         `Context::parent_output` instead, or gate the task itself with \
+                         `TaskBuilder::wait_for`"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(mapped)
+}
+
 /// How the engine takes a sleep duration: whole milliseconds, which is what
 /// the official Go SDK sends. The official Python SDK sends
 /// `"<n>h"`/`"<n>m"`/`"<n>s"` instead, which cannot express a sub-second
@@ -639,6 +735,77 @@ mod tests {
     fn only(set: ConditionSet) -> v1::TaskConditions {
         let empty = ConditionSet::default();
         to_proto("dev_", gates(&set, &empty, &empty)).expect("the set is not empty")
+    }
+
+    #[test]
+    fn durable_conditions_are_create_conditions_without_parents() {
+        let set = ConditionSet::from(Condition::sleep(Duration::from_secs(30)))
+            .and(Condition::on_event("go"));
+        let conditions = to_durable_proto("dev_", &set).expect("a valid durable wait");
+
+        let sleep = &conditions.sleep_conditions[0];
+        assert_eq!(sleep.sleep_for, "30000ms");
+        let base = sleep.base.as_ref().expect("a base condition");
+        assert_eq!(base.readable_data_key, "sleep:30000ms");
+        assert_eq!(base.action, v1::Action::Create as i32);
+
+        let event = &conditions.user_event_conditions[0];
+        assert_eq!(event.user_event_key, "dev_go");
+        // The readable key is *not* namespaced — it is what comes back in the
+        // result map, and the handler should recognise the key it asked for.
+        let base = event.base.as_ref().expect("a base condition");
+        assert_eq!(base.readable_data_key, "go");
+        assert_eq!(base.action, v1::Action::Create as i32);
+    }
+
+    #[test]
+    fn a_durable_or_group_shares_one_group_id() {
+        let set = ConditionSet::from(any_of([
+            Condition::on_event("go"),
+            Condition::sleep(Duration::from_secs(5)),
+        ]));
+        let conditions = to_durable_proto("dev_", &set).expect("a valid durable wait");
+        let event = conditions.user_event_conditions[0]
+            .base
+            .as_ref()
+            .expect("a base condition");
+        let sleep = conditions.sleep_conditions[0]
+            .base
+            .as_ref()
+            .expect("a base condition");
+        assert_eq!(event.or_group_id, sleep.or_group_id);
+        assert!(!event.or_group_id.is_empty());
+    }
+
+    #[test]
+    fn a_parent_condition_cannot_be_waited_for_durably() {
+        let reason = to_durable_proto(
+            "dev_",
+            &ConditionSet::from(Condition::parent_by_name("fetch")),
+        )
+        .expect_err("parents are not durable conditions");
+        assert!(reason.contains("parent"), "{reason}");
+    }
+
+    #[test]
+    fn a_durable_wait_needs_at_least_one_condition_and_unique_keys() {
+        assert!(to_durable_proto("dev_", &ConditionSet::default()).is_err());
+        let twice = ConditionSet::from(Condition::sleep(Duration::from_secs(5)))
+            .and(Condition::sleep(Duration::from_secs(5)));
+        let reason = to_durable_proto("dev_", &twice).expect_err("duplicate readable keys");
+        assert!(reason.contains("readable_key"), "{reason}");
+
+        // …and the same two are fine once one of them is renamed.
+        let renamed = ConditionSet::from(Condition::sleep(Duration::from_secs(5)))
+            .and(Condition::sleep(Duration::from_secs(5)).readable_key("second"));
+        assert!(to_durable_proto("dev_", &renamed).is_ok());
+    }
+
+    #[test]
+    fn a_durable_wait_rejects_what_an_invalid_condition_would_hide() {
+        let blank = to_durable_proto("dev_", &ConditionSet::from(Condition::on_event(" ")))
+            .expect_err("a blank event key is a mistake");
+        assert!(blank.contains("blank"), "{blank}");
     }
 
     #[test]

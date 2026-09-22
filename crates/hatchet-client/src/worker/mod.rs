@@ -26,13 +26,20 @@ use tokio_stream::Stream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Status};
 
-use crate::declare::{ErasedHandler, Register, WorkflowDef};
+use crate::declare::{Register, RegisteredAction, WorkflowDef};
+use crate::durable::stream::DurableStream;
 use crate::worker::runner::{Reporter, Runner};
 use crate::{Client, Error, LabelValue, Result, retry, version};
 
 /// How many runs a worker takes on at once unless it says otherwise. The same
 /// default as the official Go SDK.
 const DEFAULT_SLOTS: u32 = 100;
+
+/// How many durable runs a worker holds at once unless it says otherwise. The
+/// same default as the official Go SDK (`sdks/go/client.go:193-196`), and
+/// deliberately far above [`DEFAULT_SLOTS`]: a durable run that is waiting on
+/// the engine is not doing any work.
+const DEFAULT_DURABLE_SLOTS: u32 = 1000;
 
 /// How long a shutting-down worker waits for the runs in flight by default.
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
@@ -83,6 +90,7 @@ pub struct WorkerBuilder {
     client: Client,
     name: String,
     slots: u32,
+    durable_slots: u32,
     /// Ordered so a registration request is the same from run to run.
     labels: BTreeMap<String, LabelValue>,
     declarations: Vec<WorkflowDef>,
@@ -95,6 +103,7 @@ impl fmt::Debug for WorkerBuilder {
         f.debug_struct("WorkerBuilder")
             .field("name", &self.name)
             .field("slots", &self.slots)
+            .field("durable_slots", &self.durable_slots)
             .field("labels", &self.labels)
             .field("declarations", &self.declarations.len())
             .field("shutdown_grace", &self.grace)
@@ -109,6 +118,7 @@ impl WorkerBuilder {
             client,
             name: name.into(),
             slots: DEFAULT_SLOTS,
+            durable_slots: DEFAULT_DURABLE_SLOTS,
             labels: BTreeMap::new(),
             declarations: Vec::new(),
             grace: DEFAULT_SHUTDOWN_GRACE,
@@ -121,6 +131,39 @@ impl WorkerBuilder {
     #[must_use = "this returns the builder to carry on from"]
     pub fn slots(mut self, slots: u32) -> Self {
         self.slots = slots;
+        self
+    }
+
+    /// How many **durable** runs this worker may hold at once. Defaults to
+    /// 1000; zero is rejected by [`build`](Self::build) when a durable task is
+    /// registered.
+    ///
+    /// A durable run that is waiting on the engine — in
+    /// [`DurableContext::sleep_for`](crate::DurableContext::sleep_for), say —
+    /// is not doing any work, so this pool is deliberately much larger than
+    /// [`slots`](Self::slots), and separate from it: a thousand parked runs
+    /// cannot keep the worker from executing an ordinary task. The official Go
+    /// SDK uses the same default (`sdks/go/client.go:193-196`). The number
+    /// only reaches the engine when a durable task is registered.
+    ///
+    /// ```no_run
+    /// # async fn example(client: hatchet_client::Client) -> hatchet_client::Result<()> {
+    /// # let approve = hatchet_client::TaskBuilder::<(), ()>::new("approve")
+    /// #     .durable_handler(|_ctx, _input| async { Ok(()) });
+    /// let worker = client
+    ///     .worker("mac-studio-1")
+    ///     .slots(8)
+    ///     .durable_slots(5_000)
+    ///     .register(&approve)
+    ///     .build()
+    ///     .await?;
+    /// # let _ = worker;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use = "this returns the builder to carry on from"]
+    pub fn durable_slots(mut self, slots: u32) -> Self {
+        self.durable_slots = slots;
         self
     }
 
@@ -216,12 +259,22 @@ impl WorkerBuilder {
                 self.name
             )));
         }
+        let serves_durable = self.declarations.iter().any(WorkflowDef::has_durable);
+        if serves_durable && self.durable_slots == 0 {
+            // The engine would simply never assign the durable tasks, which is
+            // a deadlock with nothing to see; an error at registration is
+            // cheaper than a worker that looks healthy and runs nothing.
+            return Err(Error::Config(format!(
+                "worker `{}` registers a durable task but was given no durable slots",
+                self.name
+            )));
+        }
 
         // Everything that can be decided without the engine is decided here,
         // so a mistake in a declaration cannot leave half of it registered.
         let namespace = self.client.config().namespace().to_string();
         let mut requests = Vec::with_capacity(self.declarations.len());
-        let mut handlers: HashMap<String, ErasedHandler> = HashMap::new();
+        let mut handlers: HashMap<String, RegisteredAction> = HashMap::new();
         for declaration in &self.declarations {
             requests.push(declaration.to_request(&namespace)?);
             for (action, handler) in declaration.actions(&namespace)? {
@@ -252,20 +305,53 @@ impl WorkerBuilder {
         );
 
         let report = reporter(self.client.clone());
-        let runner = Runner::new(
+        // The stream is built here rather than on the first durable action
+        // because the worker id — the first thing it must say — is already
+        // known. The official SDKs open it lazily for want of that id.
+        let durable_stop = CancellationToken::new();
+        let durable = serves_durable.then(|| {
+            DurableStream::new(
+                worker_id.clone(),
+                crate::durable::stream::connect(
+                    self.client.grpc_service(),
+                    self.client.config().gzip(),
+                ),
+                durable_stop.clone(),
+            )
+        });
+        let runner = Arc::new(Runner::new(
             worker_id.clone(),
             Some(self.client.clone()),
             handlers,
             self.slots as usize,
+            serves_durable.then_some(self.durable_slots as usize),
+            durable.clone(),
             report,
-        );
+        ));
+        if let Some(stream) = &durable {
+            // The engine says this invocation is stale: cancel the run the way
+            // an engine-sent cancellation does — the handler stops and **no
+            // terminal event is reported**, because the run belongs to the
+            // engine now.
+            let runner = Arc::clone(&runner);
+            stream.on_server_evict(move |task_id, invocation_count| {
+                tracing::info!(
+                    task_run_external_id = %task_id,
+                    invocation_count,
+                    "the engine evicted a durable invocation",
+                );
+                runner.cancel(task_id);
+            });
+        }
         Ok(Worker {
             client: self.client,
             id: worker_id,
             slots: self.slots,
             grace: self.grace,
             stream_error_drain: self.stream_error_drain,
-            runner: Arc::new(runner),
+            runner,
+            durable,
+            durable_stop,
             shutdown: CancellationToken::new(),
         })
     }
@@ -298,16 +384,40 @@ impl WorkerBuilder {
                 os: Some(std::env::consts::OS.to_string()),
                 extra: Some("rust".to_string()),
             }),
-            slot_config: HashMap::from([(
-                "default".to_string(),
-                i32::try_from(self.slots).unwrap_or(i32::MAX),
-            )]),
+            slot_config: self.slot_config(),
             // `slots` is the deprecated spelling of `slot_config`; sending
             // both would let them disagree.
             slots: None,
             ..WorkerRegisterRequest::default()
         }
     }
+
+    /// The slot pools this worker offers, named after what it registered.
+    ///
+    /// The same rule as the official Go SDK's `resolveWorkerSlotConfig`
+    /// (`sdks/go/client.go:439-491`): a pool appears only when something
+    /// registered asks for it, so a worker with nothing durable never mentions
+    /// durable slots.
+    fn slot_config(&self) -> HashMap<String, i32> {
+        let mut slot_config = HashMap::new();
+        if self.declarations.iter().any(WorkflowDef::has_default) {
+            slot_config.insert("default".to_string(), saturating(self.slots));
+        }
+        if self.declarations.iter().any(WorkflowDef::has_durable) {
+            slot_config.insert("durable".to_string(), saturating(self.durable_slots));
+        }
+        if slot_config.is_empty() {
+            // A worker with nothing to run is already rejected, so this only
+            // guards a future declaration kind that asks for neither.
+            slot_config.insert("default".to_string(), saturating(self.slots));
+        }
+        slot_config
+    }
+}
+
+/// The engine takes slot counts as a signed integer.
+fn saturating(slots: u32) -> i32 {
+    i32::try_from(slots).unwrap_or(i32::MAX)
 }
 
 /// A registered worker: it runs the actions the engine assigns until it is
@@ -322,6 +432,11 @@ pub struct Worker {
     grace: Duration,
     stream_error_drain: Duration,
     runner: Arc<Runner>,
+    /// The `DurableTask` stream, when a durable task is registered.
+    durable: Option<DurableStream>,
+    /// Ends that stream. Fired *after* the drain, because a durable handler
+    /// that is still winding down wakes up through it.
+    durable_stop: CancellationToken,
     shutdown: CancellationToken,
 }
 
@@ -393,13 +508,41 @@ impl Worker {
             heartbeat_stop.clone(),
         ));
 
+        // Opened before the action stream, so the first durable action never
+        // also has to wait for a connection, and so the engine knows this
+        // worker is listening for durable completions from the outset.
+        if let Some(durable) = &self.durable {
+            durable.start();
+        }
+
         let runner = Arc::clone(&self.runner);
-        let outcome = listener::run(
+        let listening = listener::run(
             connecting(self.client.clone(), self.id.clone()),
             move |action| runner.dispatch(action),
             self.shutdown.clone(),
-        )
-        .await;
+        );
+        // A durable stream that has been given up on is as fatal as an action
+        // stream that has: every durable wait has just failed, and every
+        // durable task assigned from here on would fail on its first step. It
+        // comes down the same way — unsubscribe, drain, return the error.
+        let outcome = match &self.durable {
+            Some(durable) => {
+                let given_up = durable.given_up();
+                tokio::pin!(listening);
+                tokio::select! {
+                    outcome = &mut listening => outcome,
+                    error = given_up => {
+                        tracing::error!(
+                            worker_id = %self.id,
+                            %error,
+                            "the worker's durable task stream ended for good",
+                        );
+                        Err(error)
+                    }
+                }
+            }
+            None => listening.await,
+        };
 
         let result = match outcome {
             Ok(()) => {
@@ -440,6 +583,10 @@ impl Worker {
             }
         };
 
+        // Only now: a durable handler still winding down in the drain wakes up
+        // through this stream, so ending it any earlier would fail the very
+        // waits the drain is there to let finish.
+        self.durable_stop.cancel();
         heartbeat_stop.cancel();
         if let Err(error) = heartbeat.await {
             tracing::warn!(%error, "the heartbeat task did not end cleanly");
@@ -787,6 +934,10 @@ mod tests {
         TaskBuilder::new(name).handler(|_ctx, input| async move { Ok(input) })
     }
 
+    fn durable(name: &str) -> crate::Task<Value, Value> {
+        TaskBuilder::new(name).durable_handler(|_ctx, input| async move { Ok(input) })
+    }
+
     fn start_action(run_id: &str, action_id: &str) -> AssignedAction {
         AssignedAction {
             task_run_external_id: run_id.to_string(),
@@ -979,6 +1130,71 @@ mod tests {
         assert_eq!(runtime.extra.as_deref(), Some("rust"));
     }
 
+    /// Criterion 1: the registration names only the slot kinds the worker
+    /// actually serves, with the numbers the builder was given.
+    #[tokio::test]
+    async fn the_slot_config_names_only_the_slot_types_the_worker_needs() {
+        let only_durable = client()
+            .worker("durable-only")
+            .durable_slots(9)
+            .register(&durable("approve"))
+            .registration(Vec::new());
+        assert_eq!(
+            only_durable.slot_config,
+            HashMap::from([("durable".to_string(), 9)])
+        );
+
+        let only_default = client()
+            .worker("plain")
+            .slots(7)
+            .register(&echo("fetch"))
+            .registration(Vec::new());
+        assert_eq!(
+            only_default.slot_config,
+            HashMap::from([("default".to_string(), 7)])
+        );
+
+        let mixed = client()
+            .worker("mixed")
+            .slots(7)
+            .durable_slots(9)
+            .register(&durable("approve"))
+            .register(&echo("fetch"))
+            .registration(Vec::new());
+        assert_eq!(
+            mixed.slot_config,
+            HashMap::from([("default".to_string(), 7), ("durable".to_string(), 9)])
+        );
+
+        // The default is the official Go SDK's, and far above `slots`.
+        let defaults = client()
+            .worker("defaults")
+            .register(&durable("approve"))
+            .registration(Vec::new());
+        assert_eq!(defaults.slot_config["durable"], 1000);
+    }
+
+    /// Criterion 1: a durable task with no durable slots would never be
+    /// assigned, so it is refused before the first RPC.
+    #[tokio::test]
+    async fn a_worker_without_durable_slots_is_rejected_before_it_talks_to_the_engine() {
+        let error = client()
+            .worker("no-durable-slots")
+            .durable_slots(0)
+            .register(&durable("approve"))
+            .build()
+            .await
+            .expect_err("no durable slots is a configuration mistake");
+        assert!(matches!(error, Error::Config(_)), "{error:?}");
+
+        // …and a worker with nothing durable does not care about the number.
+        client()
+            .worker("plain")
+            .durable_slots(0)
+            .register(&echo("fetch"))
+            .registration(Vec::new());
+    }
+
     #[tokio::test]
     async fn a_label_set_twice_keeps_the_last_value() {
         let builder = client()
@@ -1069,8 +1285,12 @@ mod tests {
                 Some(client.clone()),
                 HashMap::new(),
                 4,
+                None,
+                None,
                 reporter(client.clone()),
             )),
+            durable: None,
+            durable_stop: CancellationToken::new(),
             shutdown: CancellationToken::new(),
             client,
         };

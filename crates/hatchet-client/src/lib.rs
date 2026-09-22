@@ -22,11 +22,19 @@
 //! sure of catching the first one, by a metadata pair opened before the
 //! trigger ([`RunsClient::stream_by_metadata`]); the chunks come back in
 //! order as [`StreamChunk`]s, with a skipped one reported rather than
-//! hidden ([`Error::StreamGap`]). Durable tasks are not implemented, and
-//! neither is the REST management API — but run control does not need it,
-//! since cancelling, replaying and inspecting a run are all gRPC here; the
-//! repository's README lists the whole roadmap and the differences from the
-//! official Go SDK.
+//! hidden ([`Error::StreamGap`]). Also here: durable tasks —
+//! [`TaskBuilder::durable_handler`] declares one and hands its handler a
+//! [`DurableContext`], which can pause on the *engine* rather than on the
+//! worker ([`sleep_for`](DurableContext::sleep_for),
+//! [`wait_for_event`](DurableContext::wait_for_event),
+//! [`wait_for`](DurableContext::wait_for)) and hold what must not be
+//! recomputed ([`memo`](DurableContext::memo),
+//! [`now`](DurableContext::now)), so a worker that dies while waiting loses
+//! nothing. Spawning child runs from inside a durable handler, and
+//! worker-initiated eviction, are not implemented yet, and neither is the
+//! REST management API — but run control does not need it, since cancelling,
+//! replaying and inspecting a run are all gRPC here; the repository's README
+//! lists the whole roadmap and the differences from the official Go SDK.
 //!
 //! The oldest engine this SDK works with is [`MIN_ENGINE_VERSION`].
 //!
@@ -134,9 +142,6 @@ mod collision;
 mod config;
 mod context;
 mod declare;
-// Task 3 wires this into the worker and the runner; until then only its own
-// tests reach it, and `cargo build` would call every entry point dead.
-#[cfg_attr(not(test), allow(dead_code))]
 mod durable;
 mod error;
 mod events;
@@ -157,6 +162,7 @@ pub use declare::{
     IdempotencyMethod, LabelValue, OrGroup, Priority, RateLimit, RateLimitDuration, Register,
     StickyStrategy, Task, TaskBuilder, Workflow, any_of,
 };
+pub use durable::{DurableContext, DurableEvent};
 pub use error::{Error, IdempotencyCollision, Result, TaskFailure};
 pub use events::{EventInput, EventsClient, PushOpts, PushedEvent};
 /// Re-exported so users can name the generated gRPC types that appear in

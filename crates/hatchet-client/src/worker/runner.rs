@@ -19,7 +19,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::events;
 use crate::context::Slot;
-use crate::declare::ErasedHandler;
+use crate::declare::RegisteredAction;
+use crate::durable::DurableInvocation;
+use crate::durable::stream::DurableStream;
 use crate::{Client, Context, TaskError};
 
 /// How a report reaches the engine.
@@ -57,8 +59,15 @@ pub(crate) struct Runner {
 struct Inner {
     worker_id: String,
     client: Option<Client>,
-    handlers: HashMap<String, ErasedHandler>,
+    handlers: HashMap<String, RegisteredAction>,
     slots: Arc<Semaphore>,
+    /// The `durable` slot pool, kept apart from `slots` so a durable run that
+    /// is parked on the engine does not occupy one of the slots the worker
+    /// executes ordinary tasks with. `None` when nothing durable is
+    /// registered.
+    durable_slots: Option<Arc<Semaphore>>,
+    /// The worker's `DurableTask` stream, for the durable actions it serves.
+    durable: Option<DurableStream>,
     report: Reporter,
     /// The runs this worker has taken on, by `task_run_external_id`: those
     /// waiting for a slot as well as those executing.
@@ -81,11 +90,15 @@ struct Run {
 }
 
 impl Runner {
+    /// A runner for one worker. `durable_slots` and `durable` are `Some` only
+    /// when something durable is registered.
     pub(crate) fn new(
         worker_id: String,
         client: Option<Client>,
-        handlers: HashMap<String, ErasedHandler>,
+        handlers: HashMap<String, RegisteredAction>,
         slots: usize,
+        durable_slots: Option<usize>,
+        durable: Option<DurableStream>,
         report: Reporter,
     ) -> Self {
         Self {
@@ -94,6 +107,8 @@ impl Runner {
                 client,
                 handlers,
                 slots: Arc::new(Semaphore::new(slots)),
+                durable_slots: durable_slots.map(|slots| Arc::new(Semaphore::new(slots))),
+                durable,
                 report,
                 runs: Mutex::new(HashMap::new()),
                 idle: Notify::new(),
@@ -197,7 +212,11 @@ impl Runner {
         });
     }
 
-    fn cancel(&self, id: &str) {
+    /// Asks one run to stop, by `task_run_external_id`: the token fires and
+    /// the run's terminal event is suppressed, because a cancelled run belongs
+    /// to the engine. This is the path an engine-sent `CANCEL_STEP_RUN` takes,
+    /// and the one a `server_evict` on the durable stream takes too.
+    pub(crate) fn cancel(&self, id: &str) {
         if self.inner.cancel_run(id) {
             tracing::debug!(task_run_external_id = %id, "the engine cancelled a run");
         } else {
@@ -313,6 +332,24 @@ impl Inner {
         runs.len()
     }
 
+    /// The slot pool one action is charged to: the durable one for a durable
+    /// action, the default one for everything else — including an action this
+    /// worker does not serve, which fails in [`execute`] a moment later.
+    ///
+    /// A durable task that is parked on the engine is not doing any work, so
+    /// charging it to the same pool as an ordinary run would starve the worker
+    /// for no reason (`sdks/go/client.go:439-491`).
+    fn slots_for(&self, action_id: &str) -> Arc<Semaphore> {
+        let durable = self
+            .handlers
+            .get(action_id)
+            .is_some_and(|registered| registered.durable);
+        match (durable, &self.durable_slots) {
+            (true, Some(slots)) => Arc::clone(slots),
+            _ => Arc::clone(&self.slots),
+        }
+    }
+
     /// Completes once no run is registered.
     async fn wait_until_idle(&self) {
         loop {
@@ -346,7 +383,7 @@ async fn run(inner: &Inner, action: AssignedAction, cancel: CancellationToken) {
             );
             return;
         }
-        permit = Arc::clone(&inner.slots).acquire_owned() => permit,
+        permit = inner.slots_for(&action.action_id).acquire_owned() => permit,
     };
     let Ok(permit) = acquired else {
         tracing::error!("the worker's slots were closed; dropping the run");
@@ -426,18 +463,40 @@ async fn execute(
     cancel: CancellationToken,
     slot: Slot,
 ) -> Outcome {
-    let Some(handler) = inner.handlers.get(&action.action_id).cloned() else {
+    let Some(registered) = inner.handlers.get(&action.action_id).cloned() else {
         return Outcome::Failed(TaskError::non_retryable(format!(
             "this worker has no task registered for the action `{}`",
             action.action_id
         )));
     };
+    let durable = if registered.durable {
+        let Some(stream) = inner.durable.clone() else {
+            // A durable action on a worker with no durable stream: the handler
+            // would stop for ever on its first wait, so fail it plainly.
+            return Outcome::Failed(TaskError::non_retryable(format!(
+                "the action `{}` is durable but this worker has no durable stream",
+                action.action_id
+            )));
+        };
+        // The engine leaves the count out on the first invocation
+        // (`sdks/go/client.go:390-396`), and 0 means the same thing.
+        let invocation_count = action.durable_task_invocation_count.unwrap_or(1).max(1);
+        Some(Arc::new(DurableInvocation::new(
+            stream,
+            action.task_run_external_id.clone(),
+            invocation_count,
+        )))
+    } else {
+        None
+    };
+    let handler = registered.handler;
     let context = match Context::new(
         action.clone(),
         inner.worker_id.clone(),
         inner.client.clone(),
         cancel,
         slot,
+        durable,
     ) {
         Ok(context) => context,
         Err(reason) => return Outcome::Failed(TaskError::non_retryable(reason)),
@@ -555,7 +614,7 @@ mod tests {
     const NEVER: Duration = Duration::from_secs(10);
 
     /// The first action of a declaration, with its handler.
-    fn handler_of<R: Register>(task: &R) -> (String, ErasedHandler) {
+    fn handler_of<R: Register>(task: &R) -> (String, RegisteredAction) {
         let mut actions = task
             .definition()
             .actions("")
@@ -565,7 +624,7 @@ mod tests {
 
     /// A runner whose reports land in the returned channel.
     fn runner_with(
-        handlers: Vec<(String, ErasedHandler)>,
+        handlers: Vec<(String, RegisteredAction)>,
         slots: usize,
     ) -> (Runner, mpsc::UnboundedReceiver<StepActionEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -580,6 +639,8 @@ mod tests {
             None,
             handlers.into_iter().collect(),
             slots,
+            None,
+            None,
             report,
         );
         (runner, rx)
@@ -940,6 +1001,8 @@ mod tests {
             None,
             HashMap::from([(action_id.clone(), handler)]),
             4,
+            None,
+            None,
             report,
         );
 

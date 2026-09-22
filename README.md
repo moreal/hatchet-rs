@@ -169,13 +169,18 @@ both. CI checks `--no-default-features`, `tls-ring` alone, and
 | Declaration and registration | Standalone tasks and workflows (DAGs via task parents), `on_failure` and `on_success` handlers, retries and backoff, execution and schedule timeouts, CEL concurrency keys (per task, per workflow, and on a standalone task's own workflow; named, tenant-scoped or limited by an expression), static and dynamic (CEL) rate limits, sticky workers, idempotency keys computed from a run's input (v0.107.0 and newer), per-task desired worker labels, event and cron triggers, cron input, default priority, task conditions — `wait_for`, `skip_if` and `cancel_if` over a sleep, an event or a parent's output, ANDed by default and ORed with `any_of` |
 | Worker runtime | `Register` with labels, slot config and runtime info; a reconnecting `ListenV2` loop with error classification; a 4-second heartbeat; a slot semaphore; per-run cancellation; panic capture; STARTED/COMPLETED/FAILED reporting; non-retryable failures; graceful shutdown; `WorkerBuilder::stream_error_drain` for a fatal (non-credential) stream error |
 | Task context | Input, parent outputs, `was_skipped`, `step_run_errors` (in an on-failure handler), additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream` (read back with `Client::runs().stream`), `upsert_labels`; spawning child runs and awaiting them |
+| Durable tasks | `TaskBuilder::durable_handler` and the `DurableContext` it hands the handler: `sleep_for`, `sleep_until`, `wait_for_event`, `wait_for`/`wait_for_labeled` over the same `Condition`/`any_of` as a task's gates, `memo` and `now`; a reconnecting `V1Dispatcher.DurableTask` stream with a 1 Hz `worker_status`; a `durable` slot pool of its own (`WorkerBuilder::durable_slots`, 1000 by default); a diverged run reported non-retryable (`Error::Nondeterminism`); an engine-sent eviction cancelling the invocation without reporting it |
 | Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels; sticky child runs (`RunOpts::sticky`); `rate_limits().put` to upsert a tenant-wide rate limit; `WorkflowResult::was_skipped`; `runs().cancel`/`replay`/`cancel_matching`/`replay_matching`/`details` and `RunHandle::cancel`/`WorkflowRunHandle::cancel`; `runs().stream`/`stream_by_metadata` and `RunHandle::stream`/`WorkflowRunHandle::stream` to read a run's output chunks in order |
 
 ### Not yet supported / roadmap
 
 None of these exist today, and none of them are faked:
 
-- Durable tasks (the `V1Dispatcher.DurableTask` stream) and batch tasks.
+- Spawning child runs from inside a durable handler (the `DurableTask`
+  stream's `trigger_runs`), worker-initiated eviction of a durable
+  invocation, and durable branching. Durable tasks themselves are supported —
+  see the table above.
+- Batch tasks.
 - The REST management API — runs, crons, schedules, workers, filters,
   webhooks, logs, metrics. Cancelling, replaying and inspecting a run do not
   wait on this: `Client::runs()` (`cancel`, `replay`, `cancel_matching`,
@@ -384,6 +389,18 @@ These are implementation choices, not design goals:
     leaves both unset for `RateLimit::new`, as Go does
     (`pkg/client/admin.go:882-916`), unless `.limit_expr(..)` or
     `.duration(..)` is called explicitly.
+29. **`DurableContext::wait_for_labeled` exists, because Python has it and
+    the current Go SDK does not.** The official Go SDK always sends an empty
+    `label` on a durable `wait_for` (`pkg/worker/context.go:1207`); the
+    official Python SDK lets the caller set one, and this SDK follows Python.
+    Both supported engines accept a filled label; what the dashboard does
+    with it was not measured from here.
+30. **A durable wait ends when its run is cancelled.** Neither official SDK
+    wakes a handler parked on a durable wait when the run is cancelled or
+    evicted before the wait was registered — it stands there until the worker
+    drops it. This SDK fails the wait instead, so the handler returns; the
+    run's terminal event is suppressed either way, so nothing is reported
+    that would not have been.
 
 ### Known limitations
 
