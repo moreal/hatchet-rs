@@ -226,7 +226,8 @@ impl EvictionBook {
     }
 
     /// Forgets a run: it finished, or it has been handed back.
-    pub(crate) fn unregister(&self, task_id: &str) {
+    #[cfg(test)]
+    fn unregister(&self, task_id: &str) {
         self.lock().remove(task_id);
     }
 
