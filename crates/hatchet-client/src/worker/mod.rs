@@ -28,7 +28,7 @@ use tonic::{Code, Request, Status};
 
 use crate::declare::{Register, RegisteredAction, WorkflowDef};
 use crate::durable::stream::DurableStream;
-use crate::worker::runner::{Reporter, Runner};
+use crate::worker::runner::{DurableSetup, Reporter, Runner};
 use crate::{Client, Error, LabelValue, Result, retry, version};
 
 /// How many runs a worker takes on at once unless it says otherwise. The same
@@ -292,6 +292,27 @@ impl WorkerBuilder {
         for declaration in &self.declarations {
             declaration.check_engine_features(&engine_version)?;
         }
+        if serves_durable
+            && version::ensure_feature(
+                crate::durable::SPAWN_FEATURE,
+                version::DURABLE_SPAWN_MIN_ENGINE_VERSION,
+                &engine_version,
+            )
+            .is_err()
+        {
+            // Not an error: whether a durable handler ever spawns is not
+            // knowable from its declaration, and refusing the whole worker for
+            // a capability it may never use would be worse than a handler that
+            // is told when it asks. The official SDKs do not refuse
+            // registration either.
+            tracing::warn!(
+                engine_version,
+                required = version::DURABLE_SPAWN_MIN_ENGINE_VERSION,
+                "this engine is too old for durable child spawns; \
+                 `DurableContext::spawn` will be refused on this worker",
+            );
+        }
+        let engine_version: Arc<str> = Arc::from(engine_version.as_str());
         for request in requests {
             put_workflow(&self.client, &request).await?;
         }
@@ -319,13 +340,17 @@ impl WorkerBuilder {
                 durable_stop.clone(),
             )
         });
+        let durable_setup = durable.clone().map(|stream| DurableSetup {
+            slots: self.durable_slots as usize,
+            stream,
+            engine_version,
+        });
         let runner = Arc::new(Runner::new(
             worker_id.clone(),
             Some(self.client.clone()),
             handlers,
             self.slots as usize,
-            serves_durable.then_some(self.durable_slots as usize),
-            durable.clone(),
+            durable_setup,
             report,
         ));
         if let Some(stream) = &durable {
@@ -1293,7 +1318,6 @@ mod tests {
                 Some(client.clone()),
                 HashMap::new(),
                 4,
-                None,
                 None,
                 reporter(client.clone()),
             )),

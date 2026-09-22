@@ -15,6 +15,26 @@ pub const MIN_ENGINE_VERSION: &str = "v0.80.0";
 /// measured, so this gates at the newer, verified value.
 pub const IDEMPOTENCY_MIN_ENGINE_VERSION: &str = "v0.107.0";
 
+/// The oldest engine a durable handler may spawn a child run on with
+/// [`DurableContext::spawn`](crate::DurableContext::spawn).
+///
+/// Measured, and the measurement is why this sits above
+/// [`MIN_ENGINE_VERSION`] rather than at it — the official Go SDK gates durable
+/// child spawns on v0.80.0 (`sdks/go/engine_version.go:17`). On v0.80.0 a
+/// `trigger_runs` request is neither refused nor fatal: the engine consumes a
+/// log node, really does start the child run, and acknowledges it — but with
+/// **`workflow_run_external_id` left empty**, so the SDK cannot say which run
+/// it started or hand a usable id back. Refusing the call is better than that
+/// silent uselessness, so an engine below this answers
+/// [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature) and nothing
+/// is put on the durable stream.
+///
+/// v0.85.0 is the lowest version measured filling the id in (v0.90.0, v0.95.0
+/// and v0.107.0 fill it too); v0.81.0 through v0.84.0 were not measured, so the
+/// gate sits at the verified value, exactly as
+/// [`IDEMPOTENCY_MIN_ENGINE_VERSION`] does.
+pub const DURABLE_SPAWN_MIN_ENGINE_VERSION: &str = "v0.85.0";
+
 /// Fails unless `reported` (as returned by `Dispatcher/GetVersion`, e.g.
 /// `"v0.107.0"`) is at least [`MIN_ENGINE_VERSION`].
 pub(crate) fn ensure_supported(reported: &str) -> Result<()> {

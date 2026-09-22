@@ -809,7 +809,7 @@ impl Context {
                 task_run_external_id: self.task_run_id(),
                 // As with a stream chunk's index, claimed once so the retries
                 // below all carry the index this child was first sent under.
-                child_index: self.inner.next_child_index.fetch_add(1, Ordering::Relaxed),
+                child_index: self.claim_child_index(),
                 worker_id: self.worker_id(),
             }),
         )?;
@@ -909,6 +909,18 @@ impl Context {
     /// The durable invocation this run belongs to, for a durable action only.
     pub(crate) fn durable(&self) -> Option<&Arc<DurableInvocation>> {
         self.inner.durable.as_ref()
+    }
+
+    /// The `child_index` the next child run claims, and moves the sequence on.
+    ///
+    /// One sequence per task run, shared by [`Context::spawn`],
+    /// [`Context::run`] and
+    /// [`DurableContext::spawn`](crate::DurableContext::spawn): the engine
+    /// deduplicates a child on `(parent run, parent task run, index)`
+    /// (`api-contracts/v1/shared/trigger.proto:56-63`), so two children of one
+    /// run must never claim the same one.
+    pub(crate) fn claim_child_index(&self) -> i32 {
+        self.inner.next_child_index.fetch_add(1, Ordering::Relaxed)
     }
 
     /// The connection every RPC below goes out on, or an explanation of why

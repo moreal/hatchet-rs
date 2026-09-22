@@ -175,8 +175,12 @@ impl Dispatcher for MockDispatcher {
         &self,
         request: Request<RestoreEvictedTaskRequest>,
     ) -> Result<Response<RestoreEvictedTaskResponse>, Status> {
+        // Recorded by `enter`, so a test reads it back with
+        // `requests_to::<RestoreEvictedTaskRequest>("RestoreEvictedTask")`.
         self.state.enter("RestoreEvictedTask", &request)?;
-        unsupported("RestoreEvictedTask")
+        Ok(Response::new(RestoreEvictedTaskResponse {
+            requeued: self.state.restore_evicted(),
+        }))
     }
 
     async fn upsert_worker_labels(

@@ -37,7 +37,8 @@
 //! - **No routing of durable responses either.**
 //!   [`complete_durable_entry`](MockEngine::complete_durable_entry) and its
 //!   friends reach every open `DurableTask` stream, while the answers to a
-//!   worker's own requests go back down the stream they came from.
+//!   worker's own requests — a `wait_for` ack, a `trigger_runs` ack, an
+//!   `eviction_ack` — go back down the stream they came from.
 //! - **No validation.** Nothing checks tokens, tenants, workflow names or
 //!   whether a task run exists; an id in a request is only ever recorded.
 //!
@@ -87,8 +88,9 @@ use hatchet_proto::v1::admin_service_server::AdminServiceServer;
 use hatchet_proto::v1::v1_dispatcher_server::V1DispatcherServer;
 use hatchet_proto::v1::{
     DurableEventLogEntryRef, DurableTaskErrorResponse, DurableTaskErrorType,
-    DurableTaskEventLogEntryCompletedResponse, DurableTaskRequest, DurableTaskResponse,
-    DurableTaskServerEvictNotice, durable_task_response,
+    DurableTaskEventLogEntryCompletedResponse, DurableTaskEvictInvocationRequest,
+    DurableTaskRequest, DurableTaskResponse, DurableTaskServerEvictNotice, durable_task_request,
+    durable_task_response,
 };
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -561,6 +563,66 @@ impl MockEngine {
         + 'static,
     ) {
         self.state.set_durable_rule(Arc::new(rule));
+    }
+
+    /// Fixes the `workflow_run_external_id`s the mock's `trigger_runs` ack
+    /// hands out, oldest first. Ids beyond the list are generated, so a test
+    /// that does not care never sees an empty one.
+    ///
+    /// ```
+    /// # use hatchet_testkit::MockEngine;
+    /// # async fn example() {
+    /// let engine = MockEngine::start().await;
+    /// engine.durable_trigger_run_ids(["child-a", "child-b"]);
+    /// # }
+    /// ```
+    pub fn durable_trigger_run_ids(&self, ids: impl IntoIterator<Item = impl Into<String>>) {
+        self.state
+            .set_trigger_run_ids(ids.into_iter().map(Into::into).collect());
+    }
+
+    /// Waits for the worker to send one `evict_invocation`, and returns it.
+    ///
+    /// The answer is the default rules' business — they already reply with
+    /// `eviction_ack` — so this is only the "has it asked yet?" half.
+    ///
+    /// # Panics
+    ///
+    /// If no `evict_invocation` arrives within five seconds of real time.
+    pub async fn expect_evict_invocation(&self) -> DurableTaskEvictInvocationRequest {
+        let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
+        loop {
+            // Registered before the requests are looked at, so one that lands
+            // in between is not missed — the shape `wait_for_calls` keeps.
+            let notified = self.state.changed();
+            if let Some(request) = self.evict_invocations().into_iter().next() {
+                return request;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for an evict_invocation",
+            );
+            let _ = tokio::time::timeout(WAIT_TIMEOUT, notified).await;
+        }
+    }
+
+    /// Every `evict_invocation` the SDK has sent, in arrival order.
+    #[must_use]
+    pub fn evict_invocations(&self) -> Vec<DurableTaskEvictInvocationRequest> {
+        self.durable_requests()
+            .into_iter()
+            .filter_map(|request| match request.message {
+                Some(durable_task_request::Message::EvictInvocation(evict)) => Some(evict),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What the mock's `Dispatcher/RestoreEvictedTask` answers. `true` by
+    /// default, which is what both supported engines were measured answering
+    /// for *every* id, existing or not.
+    pub fn set_restore_evicted(&self, requeued: bool) {
+        self.state.set_restore_evicted(requeued);
     }
 
     /// Completes one durable log entry on every open durable stream.

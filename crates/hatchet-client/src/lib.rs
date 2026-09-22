@@ -30,8 +30,13 @@
 //! [`wait_for`](DurableContext::wait_for)) and hold what must not be
 //! recomputed ([`memo`](DurableContext::memo),
 //! [`now`](DurableContext::now)), so a worker that dies while waiting loses
-//! nothing. Spawning child runs from inside a durable handler, and
-//! worker-initiated eviction, are not implemented yet, and neither is the
+//! nothing. It can also start child runs through the same event log
+//! ([`spawn`](DurableContext::spawn),
+//! [`spawn_many`](DurableContext::spawn_many)), so a replayed attempt is
+//! handed the runs the first one started rather than starting new ones — that
+//! one needs an engine of at least
+//! [`DURABLE_SPAWN_MIN_ENGINE_VERSION`]. Worker-initiated eviction is not
+//! implemented yet, and neither is the
 //! REST management API — but run control does not need it, since cancelling,
 //! replaying and inspecting a run are all gRPC here; the repository's README
 //! lists the whole roadmap and the differences from the official Go SDK.
@@ -162,7 +167,7 @@ pub use declare::{
     IdempotencyMethod, LabelValue, OrGroup, Priority, RateLimit, RateLimitDuration, Register,
     StickyStrategy, Task, TaskBuilder, Workflow, any_of,
 };
-pub use durable::{DurableContext, DurableEvent};
+pub use durable::{DurableContext, DurableEvent, DurableRunHandle};
 pub use error::{Error, IdempotencyCollision, Result, TaskFailure};
 pub use events::{EventInput, EventsClient, PushOpts, PushedEvent};
 /// Re-exported so users can name the generated gRPC types that appear in
@@ -178,5 +183,7 @@ pub use runs::{
 };
 pub use task_error::TaskError;
 pub use trigger::RunOpts;
-pub use version::{IDEMPOTENCY_MIN_ENGINE_VERSION, MIN_ENGINE_VERSION};
+pub use version::{
+    DURABLE_SPAWN_MIN_ENGINE_VERSION, IDEMPOTENCY_MIN_ENGINE_VERSION, MIN_ENGINE_VERSION,
+};
 pub use worker::{ShutdownHandle, Worker, WorkerBuilder};

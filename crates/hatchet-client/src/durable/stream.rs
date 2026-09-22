@@ -46,10 +46,13 @@ use hatchet_proto::v1::{
     DurableTaskCompleteMemoRequest, DurableTaskErrorResponse, DurableTaskErrorType,
     DurableTaskEventLogEntryCompletedResponse, DurableTaskEventMemoAckResponse,
     DurableTaskMemoRequest, DurableTaskRequest, DurableTaskRequestRegisterWorker,
-    DurableTaskResponse, DurableTaskServerEvictNotice, DurableTaskWaitForRequest,
-    DurableTaskWorkerStatusRequest, durable_task_request, durable_task_response,
+    DurableTaskResponse, DurableTaskRunAckEntry, DurableTaskServerEvictNotice,
+    DurableTaskTriggerRunsRequest, DurableTaskWaitForRequest, DurableTaskWorkerStatusRequest,
+    TriggerWorkflowRequest, durable_task_request, durable_task_response,
 };
-// Only the tests reach `send_evict` until P7 adds the eviction manager.
+// Only the tests reach `send_evict` until P7's eviction manager calls it; the
+// `eviction_ack` half of it is live either way, since the engine may send one
+// at any time.
 #[cfg(test)]
 use hatchet_proto::v1::DurableTaskEvictInvocationRequest;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -75,9 +78,25 @@ use crate::transport::GrpcService;
 /// the stream would otherwise stop the handler for ever.
 const ACK_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long the worker waits for the engine to acknowledge an eviction before
+/// giving up on it.
+///
+/// The official Python SDK's value for this one request
+/// (`durable_event_listener.py:792-812`), and deliberately shorter than
+/// [`ACK_TIMEOUT`]: an eviction that is not acknowledged must not keep a durable
+/// slot occupied for a whole minute — the run it would have freed is still
+/// parked. Measured against both supported engines the ack comes back in under
+/// six milliseconds (P7 Task 0 probe C).
+#[cfg(test)]
+const EVICTION_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long a completion nobody is waiting for is kept, in case its waiter is
 /// still being registered. The official Go SDK's value
 /// (`durable_task_listener.go:22`).
+///
+/// It doubles as the window in which a *consumed* entry's ref is remembered, so
+/// the engine's re-deliveries of it are dropped rather than buffered — see
+/// [`State::consumed`].
 const COMPLETION_TTL: Duration = Duration::from_secs(10);
 
 /// How often the worker re-announces what it is waiting for. Go and Python both
@@ -227,7 +246,7 @@ impl DurableStream {
         ));
         match self.acked(&task_id, invocation_count, request).await? {
             Ack::Wait(reference) => Ok(reference),
-            Ack::Memo(_) => Err(mismatched_ack(&task_id, invocation_count)),
+            Ack::Memo(_) | Ack::Trigger(_) => Err(mismatched_ack(&task_id, invocation_count)),
         }
     }
 
@@ -255,7 +274,36 @@ impl DurableStream {
         ));
         match self.acked(&task_id, invocation_count, request).await? {
             Ack::Memo(ack) => Ok(ack),
-            Ack::Wait(_) => Err(mismatched_ack(&task_id, invocation_count)),
+            Ack::Wait(_) | Ack::Trigger(_) => Err(mismatched_ack(&task_id, invocation_count)),
+        }
+    }
+
+    /// Sends `trigger_runs` and hands back the log entries the engine made, one
+    /// per trigger and in the order they were sent.
+    ///
+    /// The engine was measured consuming **one log node per `trigger_opts`
+    /// entry** and answering with `run_entries` in the same order (P7 Task 0
+    /// probe A), which is what lets the caller pair its handles up by position.
+    ///
+    /// Bounded by [`ACK_TIMEOUT`] like every other ack. Waiting for those
+    /// entries to *complete* — which is how a durable child's result comes back
+    /// — is [`claim_entry`](DurableStream::claim_entry).
+    pub(crate) async fn send_trigger_runs(
+        &self,
+        task_id: String,
+        invocation_count: i32,
+        trigger_opts: Vec<TriggerWorkflowRequest>,
+    ) -> crate::Result<Vec<DurableTaskRunAckEntry>> {
+        let request = request(durable_task_request::Message::TriggerRuns(
+            DurableTaskTriggerRunsRequest {
+                invocation_count,
+                durable_task_external_id: task_id.clone(),
+                trigger_opts,
+            },
+        ));
+        match self.acked(&task_id, invocation_count, request).await? {
+            Ack::Trigger(entries) => Ok(entries),
+            Ack::Wait(_) | Ack::Memo(_) => Err(mismatched_ack(&task_id, invocation_count)),
         }
     }
 
@@ -279,37 +327,80 @@ impl DurableStream {
         )));
     }
 
-    /// Sends `evict_invocation`: this worker is giving up on one invocation.
+    /// Sends `evict_invocation` — this worker is giving up one invocation's
+    /// place — and waits for the engine to record it.
     ///
-    /// Fire and forget in this milestone — the engine's `eviction_ack` is read
-    /// and ignored.
+    /// The caller cancels the run only once this returns: evicting locally
+    /// while the engine still believes the worker holds the invocation would
+    /// leave the run parked on nothing at all. Bounded by
+    /// [`EVICTION_ACK_TIMEOUT`]; a timeout leaves the run alone.
+    ///
+    /// The request survives a reconnect ([`Shared::fail_acks`] keeps it), and
+    /// so does this waiter: the engine may well answer it on the next
+    /// connection.
     ///
     /// Nothing in the worker reaches this yet: the *worker-initiated* eviction
-    /// is the eviction manager's, which P7 adds (the official SDKs call it
-    /// from there alone — `sdks/go/client.go:294`,
+    /// is the eviction manager's, which a later P7 task adds (the official SDKs
+    /// call it from there alone — `sdks/go/client.go:294`,
     /// `sdks/python/…/runner/runner.py:270`). Compiled for the tests until
     /// then rather than left to rot untested.
     #[cfg(test)]
-    pub(crate) fn send_evict(&self, task_id: &str, invocation_count: i32, reason: Option<String>) {
-        self.queue(request(durable_task_request::Message::EvictInvocation(
-            DurableTaskEvictInvocationRequest {
-                invocation_count,
-                durable_task_external_id: task_id.to_string(),
-                reason,
-            },
-        )));
+    pub(crate) async fn send_evict(
+        &self,
+        task_id: &str,
+        invocation_count: i32,
+        reason: Option<String>,
+    ) -> crate::Result<()> {
+        let key = (task_id.to_string(), invocation_count);
+        let answered = {
+            let mut state = self.shared.lock();
+            if state.stopped {
+                return Err(stopped());
+            }
+            if state.evictions.contains_key(&key) {
+                return Err(overlapping_eviction(task_id, invocation_count));
+            }
+            let (answer, answered) = oneshot::channel();
+            state.evictions.insert(key.clone(), answer);
+            state
+                .outgoing
+                .push_back(request(durable_task_request::Message::EvictInvocation(
+                    DurableTaskEvictInvocationRequest {
+                        invocation_count,
+                        durable_task_external_id: task_id.to_string(),
+                        reason,
+                    },
+                )));
+            answered
+        };
+        self.shared.work.notify_one();
+        let _registered = EvictionGuard {
+            shared: Arc::clone(&self.shared),
+            key,
+        };
+        match tokio::time::timeout(EVICTION_ACK_TIMEOUT, answered).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(stopped()),
+            Err(_) => Err(eviction_timed_out(task_id, invocation_count)),
+        }
     }
 
-    /// Waits for one log entry to complete, and hands back its payload.
+    /// Registers a waiter for one log entry **now**, and hands back the future
+    /// that yields its payload.
     ///
-    /// No time limit: a durable wait takes as long as its condition takes.
-    /// Dropping the returned future deregisters the waiter — but **not** the
+    /// Splitting registration from the wait is what makes several outstanding
+    /// children safe: a caller that spawns three and then awaits them one at a
+    /// time would otherwise be registering the second waiter long after its
+    /// completion arrived, and an unclaimed completion only lives
+    /// [`COMPLETION_TTL`].
+    ///
+    /// Dropping the returned [`EntryWait`] gives the wait up — but **not** the
     /// log entry, which the engine has already made; a completion that arrives
     /// for it afterwards expires out of the buffer.
-    pub(crate) async fn wait_for_entry(
+    pub(crate) fn claim_entry(
         &self,
         reference: DurableEventLogEntryRef,
-    ) -> crate::Result<Vec<u8>> {
+    ) -> crate::Result<EntryWait> {
         let answered = {
             let mut state = self.shared.lock();
             if state.stopped {
@@ -320,9 +411,14 @@ impl DurableStream {
             // entry before the ack is even read, and for anything else the
             // completion can overtake the caller between the two.
             if let Some((completed, _)) = state.unclaimed.remove(&reference) {
-                return completed.into_payload(&reference);
+                state.consume(&reference);
+                return Ok(EntryWait::Completed(Box::new(
+                    completed.into_payload(&reference),
+                )));
             }
-            if state.waits.contains_key(&reference) {
+            if state.waits.contains_key(&reference) || state.consumed.contains_key(&reference) {
+                // A log entry completes once, so a second waiter for it would
+                // wait for ever; refusing loudly is the kinder answer.
                 return Err(duplicate_wait(&reference));
             }
             let (answer, answered) = oneshot::channel();
@@ -333,14 +429,25 @@ impl DurableStream {
             answered
         };
         self.shared.work.notify_one();
-        let _registered = WaitGuard {
-            shared: Arc::clone(&self.shared),
+        Ok(EntryWait::Pending {
+            answered,
             reference: reference.clone(),
-        };
-        match answered.await {
-            Ok(completed) => completed?.into_payload(&reference),
-            Err(_) => Err(stopped()),
-        }
+            _registered: WaitGuard {
+                shared: Arc::clone(&self.shared),
+                reference,
+            },
+        })
+    }
+
+    /// [`claim_entry`](DurableStream::claim_entry) and the wait in one, for the
+    /// callers that do nothing in between.
+    ///
+    /// No time limit: a durable wait takes as long as its condition takes.
+    pub(crate) async fn wait_for_entry(
+        &self,
+        reference: DurableEventLogEntryRef,
+    ) -> crate::Result<Vec<u8>> {
+        self.claim_entry(reference)?.completed().await
     }
 
     /// Ends every wait and ack for `task_id` at or below `invocation_count`,
@@ -452,10 +559,47 @@ pub(crate) struct MemoAck {
 enum Ack {
     Wait(DurableEventLogEntryRef),
     Memo(MemoAck),
+    /// The entries the engine made for one `trigger_runs`: one per trigger, in
+    /// the order they were sent.
+    Trigger(Vec<DurableTaskRunAckEntry>),
+}
+
+/// One registered wait for a log entry, until its payload is asked for.
+///
+/// Dropping it gives the wait up — the engine's entry is untouched, and a
+/// completion that arrives afterwards expires out of the buffer.
+pub(crate) enum EntryWait {
+    /// The engine had already completed the entry when it was claimed.
+    Completed(Box<crate::Result<Vec<u8>>>),
+    /// The usual case: registered in the table, waiting to be answered.
+    Pending {
+        answered: oneshot::Receiver<crate::Result<Completed>>,
+        reference: DurableEventLogEntryRef,
+        _registered: WaitGuard,
+    },
+}
+
+impl EntryWait {
+    /// The entry's payload, or the failure the engine recorded for it.
+    ///
+    /// No time limit: a durable wait takes as long as its condition takes.
+    pub(crate) async fn completed(self) -> crate::Result<Vec<u8>> {
+        match self {
+            Self::Completed(payload) => *payload,
+            Self::Pending {
+                answered,
+                reference,
+                _registered,
+            } => match answered.await {
+                Ok(completed) => completed?.into_payload(&reference),
+                Err(_) => Err(stopped()),
+            },
+        }
+    }
 }
 
 /// One completed log entry.
-struct Completed {
+pub(crate) struct Completed {
     payload: Vec<u8>,
     is_failure: bool,
     error_message: Option<String>,
@@ -506,20 +650,51 @@ struct State {
     /// `(task, invocation)`, because that is all the engine's ack carries to
     /// route by (`dispatcher.proto:39-53`).
     acks: HashMap<(String, i32), oneshot::Sender<crate::Result<Ack>>>,
+    /// Waiting for the engine to confirm an eviction, by `(task, invocation)`.
+    ///
+    /// A table of its own rather than a variant of `acks`, for two reasons:
+    /// `eviction_ack` carries no `ref`
+    /// (`api-contracts/v1/dispatcher.proto:69-72`), so it cannot be routed the
+    /// way every other ack is; and an eviction is sent by the worker's eviction
+    /// manager, which knows nothing about the durable request the handler may
+    /// be in the middle of — sharing one slot would let them steal each other's
+    /// answers.
+    evictions: HashMap<(String, i32), oneshot::Sender<()>>,
     /// Waiting for a log entry to complete, by the ref the engine gave.
     waits: HashMap<DurableEventLogEntryRef, oneshot::Sender<crate::Result<Completed>>>,
     /// Completions nobody has asked for yet, with the instant they expire.
     unclaimed: HashMap<DurableEventLogEntryRef, (Completed, Instant)>,
+    /// Entries whose completion has already been handed to a caller, with the
+    /// instant they may be forgotten.
+    ///
+    /// The engine's delivery is **level-triggered**: for as long as a
+    /// `worker_status` lists an entry it completes the entry again on every
+    /// announcement, once a second (P7 Task 0 probe B). Taking the waiter out
+    /// of `waits` drops the entry from the next announcement, but the ones
+    /// already in flight still arrive — and re-delivered payloads come back
+    /// `jsonb`-normalised rather than byte-identical, so they must not be
+    /// mistaken for a second, different completion. This table is what makes
+    /// those copies a no-op instead of ten seconds of buffered rubbish.
+    consumed: HashMap<DurableEventLogEntryRef, Instant>,
     /// The stream has ended for good: its worker is gone, or it was given up
     /// on.
     stopped: bool,
 }
 
 impl State {
-    /// Forgets the completions whose waiter never came.
+    /// Forgets the completions whose waiter never came, and the consumed
+    /// entries whose re-deliveries are long over.
     fn prune_expired(&mut self) {
         let now = Instant::now();
         self.unclaimed.retain(|_, (_, expires)| *expires > now);
+        self.consumed.retain(|_, expires| *expires > now);
+    }
+
+    /// Records that `reference`'s completion has been handed to its caller, so
+    /// the engine's re-deliveries of it are dropped.
+    fn consume(&mut self, reference: &DurableEventLogEntryRef) {
+        self.consumed
+            .insert(reference.clone(), Instant::now() + COMPLETION_TTL);
     }
 
     /// Whether there is anything to put on the wire right now.
@@ -618,6 +793,11 @@ impl Shared {
     /// Only the requests with no ack of their own — `complete_memo`, which
     /// names an entry that already exists, and `evict_invocation` — are kept
     /// for the next connection.
+    ///
+    /// The `evictions` table is deliberately left alone: the
+    /// `evict_invocation` request itself survives the reconnect, so the waiter
+    /// for its ack survives with it and the engine may well answer it on the
+    /// next connection.
     fn fail_acks(&self, status: Option<&Status>) {
         let acks = {
             let mut state = self.lock();
@@ -649,6 +829,10 @@ impl Shared {
             let mut state = self.lock();
             state.outgoing.clear();
             state.unclaimed.clear();
+            state.consumed.clear();
+            // Dropping the senders is the answer: an eviction waiter reads a
+            // closed channel as the stream having ended, which it has.
+            state.evictions.clear();
             (
                 std::mem::take(&mut state.acks),
                 std::mem::take(&mut state.waits),
@@ -677,6 +861,15 @@ impl Shared {
             state
                 .unclaimed
                 .retain(|reference, _| !stale(reference, task_id, invocation_count));
+            state
+                .consumed
+                .retain(|reference, _| !stale(reference, task_id, invocation_count));
+            // The engine has finished with this invocation, so there is no ack
+            // left to wait for on an eviction of it; dropping the sender ends
+            // the wait.
+            state
+                .evictions
+                .retain(|(id, invocation), _| id != task_id || *invocation > invocation_count);
             let acks: Vec<_> = state
                 .acks
                 .keys()
@@ -727,7 +920,7 @@ impl Drop for AckGuard {
 }
 
 /// Keeps one waiter in the table for as long as its future lives.
-struct WaitGuard {
+pub(crate) struct WaitGuard {
     shared: Arc<Shared>,
     reference: DurableEventLogEntryRef,
 }
@@ -735,6 +928,21 @@ struct WaitGuard {
 impl Drop for WaitGuard {
     fn drop(&mut self) {
         self.shared.lock().waits.remove(&self.reference);
+    }
+}
+
+/// Keeps one pending eviction in its table for as long as its caller is
+/// waiting.
+#[cfg(test)]
+struct EvictionGuard {
+    shared: Arc<Shared>,
+    key: (String, i32),
+}
+
+#[cfg(test)]
+impl Drop for EvictionGuard {
+    fn drop(&mut self) {
+        self.shared.lock().evictions.remove(&self.key);
     }
 }
 
@@ -756,6 +964,23 @@ fn ack_timed_out(task_id: &str, invocation_count: i32) -> Error {
         "the engine did not acknowledge a durable request for task run {task_id} (invocation \
          {invocation_count}) within {ACK_TIMEOUT:?}; the request may have been lost on the stream, \
          so this attempt fails rather than sending it again"
+    ))))
+}
+
+#[cfg(test)]
+fn eviction_timed_out(task_id: &str, invocation_count: i32) -> Error {
+    Error::Grpc(Box::new(Status::deadline_exceeded(format!(
+        "the engine did not acknowledge the eviction of task run {task_id} (invocation \
+         {invocation_count}) within {EVICTION_ACK_TIMEOUT:?}; the run keeps its durable slot \
+         rather than being cancelled behind the engine's back"
+    ))))
+}
+
+#[cfg(test)]
+fn overlapping_eviction(task_id: &str, invocation_count: i32) -> Error {
+    Error::Grpc(Box::new(Status::failed_precondition(format!(
+        "an eviction of task run {task_id} (invocation {invocation_count}) is already waiting to \
+         be acknowledged"
     ))))
 }
 
@@ -1006,13 +1231,27 @@ fn deliver(shared: &Shared, response: DurableTaskResponse) {
         Some(durable_task_response::Message::EntryCompleted(done)) => complete(shared, done),
         Some(durable_task_response::Message::Error(error)) => fail_ref(shared, &error),
         Some(durable_task_response::Message::ServerEvict(notice)) => evict(shared, &notice),
-        // P7's: `trigger_runs_ack` and `eviction_ack`. Read and dropped, so a
-        // response this SDK does not use yet is harmless.
-        Some(
-            durable_task_response::Message::TriggerRunsAck(_)
-            | durable_task_response::Message::EvictionAck(_),
-        ) => {
-            tracing::debug!("ignoring a durable response this SDK does not use yet");
+        Some(durable_task_response::Message::TriggerRunsAck(ack)) => {
+            // No `ref` on this one: it is routed by the pair the request named,
+            // and each entry carries its own node
+            // (`api-contracts/v1/dispatcher.proto:45-49`).
+            answer_by_key(
+                shared,
+                (ack.durable_task_external_id, ack.invocation_count),
+                Ok(Ack::Trigger(ack.run_entries)),
+            );
+        }
+        Some(durable_task_response::Message::EvictionAck(ack)) => {
+            let key = (ack.durable_task_external_id, ack.invocation_count);
+            let answer = shared.lock().evictions.remove(&key);
+            match answer {
+                Some(answer) => drop(answer.send(())),
+                None => tracing::debug!(
+                    task_run_id = %key.0,
+                    invocation_count = key.1,
+                    "an eviction ack arrived for an eviction nobody is waiting for",
+                ),
+            }
         }
         None => tracing::debug!("ignoring an empty durable response"),
     }
@@ -1051,21 +1290,29 @@ fn answer_ack(
         reference.durable_task_external_id.clone(),
         reference.invocation_count,
     );
+    let answer = match ack(&reference) {
+        Some(ack) => Ok(ack),
+        None => Err(mismatched_ack(
+            &reference.durable_task_external_id,
+            reference.invocation_count,
+        )),
+    };
+    answer_by_key(shared, key, answer);
+}
+
+/// [`answer_ack`] for the acks that carry no `ref` at all and so name their
+/// `(task, invocation)` themselves — `trigger_runs_ack`
+/// (`api-contracts/v1/dispatcher.proto:45-49`).
+fn answer_by_key(shared: &Shared, key: (String, i32), ack: crate::Result<Ack>) {
     let Some(answer) = shared.lock().acks.remove(&key) else {
         tracing::debug!(
-            task_run_id = %reference.durable_task_external_id,
-            invocation_count = reference.invocation_count,
+            task_run_id = %key.0,
+            invocation_count = key.1,
             "a durable ack arrived for a request nobody is waiting for",
         );
         return;
     };
-    match ack(&reference) {
-        Some(ack) => drop(answer.send(Ok(ack))),
-        None => drop(answer.send(Err(mismatched_ack(
-            &reference.durable_task_external_id,
-            reference.invocation_count,
-        )))),
-    }
+    drop(answer.send(ack));
 }
 
 /// Wakes the waiter for one completed entry, or keeps the completion for the
@@ -1082,7 +1329,20 @@ fn complete(shared: &Shared, done: DurableTaskEventLogEntryCompletedResponse) {
     };
     let mut state = shared.lock();
     state.prune_expired();
+    if state.consumed.contains_key(&reference) {
+        // The engine re-completes an entry on every announcement that still
+        // lists it, so a copy of one already handed over is expected rather
+        // than exceptional: drop it, and above all do not buffer it.
+        tracing::trace!(
+            task_run_id = %reference.durable_task_external_id,
+            invocation_count = reference.invocation_count,
+            node_id = reference.node_id,
+            "ignoring a re-delivered completion for an entry that has been consumed",
+        );
+        return;
+    }
     if let Some(answer) = state.waits.remove(&reference) {
+        state.consume(&reference);
         drop(state);
         drop(answer.send(Ok(completed)));
     } else {
@@ -1184,7 +1444,8 @@ mod tests {
 
     use hatchet_proto::v1::{
         DurableTaskErrorResponse, DurableTaskEventMemoAckResponse,
-        DurableTaskEventWaitForAckResponse,
+        DurableTaskEventTriggerRunsAckResponse, DurableTaskEventWaitForAckResponse,
+        DurableTaskEvictionAckResponse,
     };
     use hatchet_testkit::MockEngine;
     use tokio::sync::mpsc;
@@ -1410,6 +1671,43 @@ mod tests {
                 error_message: None,
             },
         ))
+    }
+
+    fn trigger_runs_ack(
+        task_id: &str,
+        invocation: i32,
+        entries: &[(i64, i64, &str)],
+    ) -> DurableTaskResponse {
+        response(durable_task_response::Message::TriggerRunsAck(
+            DurableTaskEventTriggerRunsAckResponse {
+                durable_task_external_id: task_id.to_string(),
+                invocation_count: invocation,
+                run_entries: entries
+                    .iter()
+                    .map(|(node, branch, run_id)| DurableTaskRunAckEntry {
+                        node_id: *node,
+                        branch_id: *branch,
+                        workflow_run_external_id: (*run_id).to_string(),
+                    })
+                    .collect(),
+            },
+        ))
+    }
+
+    fn eviction_ack(task_id: &str, invocation: i32) -> DurableTaskResponse {
+        response(durable_task_response::Message::EvictionAck(
+            DurableTaskEvictionAckResponse {
+                invocation_count: invocation,
+                durable_task_external_id: task_id.to_string(),
+            },
+        ))
+    }
+
+    fn trigger(name: &str) -> TriggerWorkflowRequest {
+        TriggerWorkflowRequest {
+            name: name.to_string(),
+            ..Default::default()
+        }
     }
 
     fn nondeterminism(reference: DurableEventLogEntryRef) -> DurableTaskResponse {
@@ -1829,30 +2127,22 @@ mod tests {
         assert_eq!(opened.calls(), 1);
     }
 
-    /// The two requests that have no ack of their own go out as they are:
-    /// nothing waits for an answer to either.
+    /// `complete_memo` has no ack of its own: nothing waits for an answer.
     #[tokio::test(start_paused = true)]
-    async fn complete_memo_and_evict_are_sent_and_not_waited_for() {
+    async fn complete_memo_is_sent_and_not_waited_for() {
         let (stream, mut opened, _stop) = scripted();
         stream.start();
         opened.requests(0, 1).await;
 
         stream.send_complete_memo(reference("run-1", 1, 1, 1), "now", b"{\"at\":1}".to_vec());
-        stream.send_evict("run-1", 1, Some("shutting down".to_string()));
 
-        let sent = opened.requests(0, 3).await;
+        let sent = opened.requests(0, 2).await;
         let Some(durable_task_request::Message::CompleteMemo(completed)) = &sent[1].message else {
             panic!("{:?}", sent[1].message)
         };
         assert_eq!(completed.r#ref, Some(reference("run-1", 1, 1, 1)));
         assert_eq!(completed.memo_key, b"now".to_vec());
         assert_eq!(completed.payload, b"{\"at\":1}".to_vec());
-        let Some(durable_task_request::Message::EvictInvocation(evict)) = &sent[2].message else {
-            panic!("{:?}", sent[2].message)
-        };
-        assert_eq!(evict.durable_task_external_id, "run-1");
-        assert_eq!(evict.invocation_count, 1);
-        assert_eq!(evict.reason.as_deref(), Some("shutting down"));
     }
 
     /// What a reconnect does to the queue, without a loop in the way: the
@@ -2002,6 +2292,238 @@ mod tests {
         assert!(!waiting.is_finished(), "and it is still waiting");
         waiting.abort();
         stop.cancel();
+    }
+
+    /// One request carries every trigger, and the engine's entries come back in
+    /// the order they were sent — which is how the caller pairs its handles up.
+    #[tokio::test(start_paused = true)]
+    async fn trigger_runs_is_answered_with_the_entries_the_engine_named() {
+        let (stream, mut opened, _stop) = scripted();
+        stream.start();
+        let spawning = tokio::spawn({
+            let stream = stream.clone();
+            async move {
+                stream
+                    .send_trigger_runs(
+                        "run-1".to_string(),
+                        1,
+                        vec![trigger("dev_child"), trigger("dev_child")],
+                    )
+                    .await
+            }
+        });
+
+        // The request goes out as one `trigger_runs` carrying both triggers —
+        // one log entry's worth of work, as both official SDKs send it
+        // (`sdks/go/durable_child.go:111-137`).
+        let sent = opened.requests(0, 2).await;
+        let Some(durable_task_request::Message::TriggerRuns(request)) = &sent[1].message else {
+            panic!(
+                "the second request is a trigger_runs: {:?}",
+                sent[1].message
+            );
+        };
+        assert_eq!(request.durable_task_external_id, "run-1");
+        assert_eq!(request.invocation_count, 1);
+        assert_eq!(request.trigger_opts.len(), 2);
+
+        opened.push(
+            0,
+            trigger_runs_ack("run-1", 1, &[(7, 1, "child-a"), (8, 1, "child-b")]),
+        );
+        let entries = joined(spawning).await.expect("the ack answers the caller");
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.workflow_run_external_id.as_str())
+            .collect();
+        assert_eq!(ids, ["child-a", "child-b"]);
+        assert_eq!(entries[0].node_id, 7);
+        assert_eq!(entries[1].node_id, 8);
+    }
+
+    /// The ack table is keyed by `(task, invocation)` and nothing else, so an
+    /// ack of the wrong *kind* must be an error rather than a silent hang or a
+    /// wrong value handed to the caller.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ack_does_not_answer_a_trigger_runs_request() {
+        let (stream, mut opened, _stop) = scripted();
+        stream.start();
+        let spawning = tokio::spawn({
+            let stream = stream.clone();
+            async move {
+                stream
+                    .send_trigger_runs("run-1".to_string(), 1, vec![trigger("dev_child")])
+                    .await
+            }
+        });
+        let _ = opened.requests(0, 2).await;
+        opened.push(0, wait_for_ack(reference("run-1", 1, 1, 1)));
+        let error = joined(spawning).await.unwrap_err();
+        assert!(error.to_string().contains("wrong kind"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evict_waits_for_the_engines_eviction_ack() {
+        let (stream, mut opened, _stop) = scripted();
+        stream.start();
+        let evicting = tokio::spawn({
+            let stream = stream.clone();
+            async move {
+                stream
+                    .send_evict("run-1", 2, Some("Worker at capacity".to_string()))
+                    .await
+            }
+        });
+        let sent = opened.requests(0, 2).await;
+        let Some(durable_task_request::Message::EvictInvocation(request)) = &sent[1].message else {
+            panic!(
+                "the second request is an evict_invocation: {:?}",
+                sent[1].message
+            );
+        };
+        assert_eq!(request.durable_task_external_id, "run-1");
+        assert_eq!(request.invocation_count, 2);
+        assert_eq!(request.reason.as_deref(), Some("Worker at capacity"));
+
+        // An ack for another invocation is not this one's.
+        opened.push(0, eviction_ack("run-1", 1));
+        tokio::task::yield_now().await;
+        assert!(
+            !evicting.is_finished(),
+            "an ack for invocation 1 answered invocation 2"
+        );
+
+        opened.push(0, eviction_ack("run-1", 2));
+        joined(evicting).await.expect("the ack answers the evictor");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_eviction_that_is_never_acknowledged_fails_rather_than_hangs() {
+        let (stream, mut opened, _stop) = scripted();
+        stream.start();
+        let evicting = tokio::spawn({
+            let stream = stream.clone();
+            async move { stream.send_evict("run-1", 1, None).await }
+        });
+        let _ = opened.requests(0, 2).await;
+        tokio::time::advance(EVICTION_ACK_TIMEOUT + Duration::from_secs(1)).await;
+        let error = joined(evicting).await.unwrap_err();
+        assert!(error.to_string().contains("evict"), "{error}");
+    }
+
+    /// What `spawn_many` needs: the waiters are registered while the ack is
+    /// being read, so a completion that arrives for the *second* child while
+    /// the caller is still awaiting the first is delivered rather than left to
+    /// expire in the ten-second buffer.
+    #[tokio::test(start_paused = true)]
+    async fn claimed_entries_are_waited_for_from_the_moment_they_are_claimed() {
+        let (stream, mut opened, _stop) = scripted();
+        stream.start();
+        let first = stream
+            .claim_entry(reference("run-1", 1, 1, 7))
+            .expect("a fresh entry");
+        let second = stream
+            .claim_entry(reference("run-1", 1, 1, 8))
+            .expect("a fresh entry");
+        // Both are announced: the engine only delivers what the worker says it
+        // is waiting for (P6 conclusion (d)).
+        let sent = opened.requests(0, 2).await;
+        let announced: Vec<i64> = match &sent[1].message {
+            Some(durable_task_request::Message::WorkerStatus(status)) => {
+                let mut nodes: Vec<i64> = status
+                    .waiting_entries
+                    .iter()
+                    .map(|entry| entry.node_id)
+                    .collect();
+                nodes.sort_unstable();
+                nodes
+            }
+            other => panic!("the second request announces the waits: {other:?}"),
+        };
+        assert_eq!(announced, [7, 8]);
+
+        // The second completes first, and well past the buffer's TTL: with the
+        // waiter already registered that is fine.
+        opened.push(
+            0,
+            entry_completed(reference("run-1", 1, 1, 8), br#"{"n":2}"#),
+        );
+        until("the second completion to be delivered", || {
+            !lock(&stream.shared.state)
+                .waits
+                .contains_key(&reference("run-1", 1, 1, 8))
+        })
+        .await;
+        tokio::time::advance(COMPLETION_TTL * 3).await;
+        opened.push(
+            0,
+            entry_completed(reference("run-1", 1, 1, 7), br#"{"n":1}"#),
+        );
+        assert_eq!(second.completed().await.unwrap(), br#"{"n":2}"#.to_vec());
+        assert_eq!(first.completed().await.unwrap(), br#"{"n":1}"#.to_vec());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_claim_stops_waiting() {
+        let (stream, _opened, _stop) = scripted();
+        stream.start();
+        let claimed = stream
+            .claim_entry(reference("run-1", 1, 1, 7))
+            .expect("a fresh entry");
+        drop(claimed);
+        // The same entry can be claimed again, which it could not be if the
+        // first claim were still in the table.
+        stream
+            .claim_entry(reference("run-1", 1, 1, 7))
+            .expect("the dropped claim gave the entry up");
+    }
+
+    /// The engine's delivery is level-triggered: it completes an entry again on
+    /// every `worker_status` that still lists it (P7 Task 0 probe B). Taking the
+    /// waiter out drops it from the next announcement, but the copies already
+    /// in flight must not be buffered as if they were fresh — and their payload
+    /// comes back `jsonb`-normalised, so byte equality would not spot them.
+    #[tokio::test(start_paused = true)]
+    async fn a_re_delivered_completion_is_ignored_rather_than_buffered() {
+        let (stream, mut opened, _stop) = scripted();
+        stream.start();
+        opened.requests(0, 1).await;
+
+        let entry = reference("run-1", 1, 1, 1);
+        let claimed = stream.claim_entry(entry.clone()).expect("a fresh entry");
+        opened.push(
+            0,
+            entry_completed(entry.clone(), br#"{"from":"child","n":0}"#),
+        );
+        assert_eq!(
+            claimed.completed().await.expect("the first delivery"),
+            br#"{"from":"child","n":0}"#.to_vec(),
+        );
+        // The entry is out of the announcement the moment it is consumed.
+        assert!(
+            !lock(&stream.shared.state).waits.contains_key(&entry),
+            "a consumed entry is still announced",
+        );
+
+        // The re-delivery, `jsonb`-normalised as the engine sends it.
+        opened.push(
+            0,
+            entry_completed(entry.clone(), br#"{"n": 0, "from": "child"}"#),
+        );
+        until("the re-delivery to be read", || {
+            lock(&stream.shared.state).consumed.contains_key(&entry)
+        })
+        .await;
+        assert_eq!(
+            stream.buffered_completions(),
+            0,
+            "a re-delivered completion must not sit in the unclaimed buffer",
+        );
+        // And a second claim is refused loudly rather than waiting for ever.
+        let Err(refused) = stream.claim_entry(entry) else {
+            panic!("a second claim on a spent entry would wait for ever");
+        };
+        assert!(matches!(refused, Error::Grpc(_)), "{refused:?}");
     }
 
     fn client_for(engine: &MockEngine) -> Client {

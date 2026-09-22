@@ -16,9 +16,10 @@ use hatchet_proto::root::{
 };
 use hatchet_proto::v1::{
     DurableEventLogEntryRef, DurableTaskEventLogEntryCompletedResponse,
-    DurableTaskEventMemoAckResponse, DurableTaskEventWaitForAckResponse,
-    DurableTaskEvictionAckResponse, DurableTaskRequest, DurableTaskResponse,
-    DurableTaskResponseRegisterWorker, durable_task_request, durable_task_response,
+    DurableTaskEventMemoAckResponse, DurableTaskEventTriggerRunsAckResponse,
+    DurableTaskEventWaitForAckResponse, DurableTaskEvictionAckResponse, DurableTaskRequest,
+    DurableTaskResponse, DurableTaskResponseRegisterWorker, DurableTaskRunAckEntry,
+    durable_task_request, durable_task_response,
 };
 use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, mpsc, watch};
@@ -128,6 +129,17 @@ pub(crate) struct State {
     /// `(durable_task_external_id, invocation_count)` — the mock plays the part
     /// of the engine, which is the only party that assigns node ids.
     durable_nodes: Mutex<HashMap<(String, i32), i64>>,
+    /// The run ids the mock's `trigger_runs` ack hands out, oldest first.
+    ///
+    /// A test that cares which child is which fixes them with
+    /// [`MockEngine::durable_trigger_run_ids`](crate::MockEngine::durable_trigger_run_ids);
+    /// one that does not gets generated ids rather than empty strings, so it
+    /// can still tell the entries apart.
+    trigger_run_ids: Mutex<VecDeque<String>>,
+    /// How many ids have been generated, so the generated ones differ.
+    generated_run_ids: AtomicUsize,
+    /// What `Dispatcher/RestoreEvictedTask` answers.
+    restore_evicted: Mutex<bool>,
     /// What a test scripted in place of the default rules, if anything.
     durable_rule: Mutex<Option<DurableRule>>,
 }
@@ -257,6 +269,11 @@ impl State {
             run_details: Mutex::new(HashMap::new()),
             durable_streams: Subscribers::default(),
             durable_nodes: Mutex::new(HashMap::new()),
+            trigger_run_ids: Mutex::new(VecDeque::new()),
+            generated_run_ids: AtomicUsize::new(0),
+            // What both supported engines answered for every id it was asked
+            // about, existing or not (P7 Task 0 probe D).
+            restore_evicted: Mutex::new(true),
             durable_rule: Mutex::new(None),
         }
     }
@@ -727,6 +744,38 @@ impl State {
         self.changed.notify_waiters();
     }
 
+    /// Fixes the run ids the `trigger_runs` ack hands out, oldest first.
+    pub(crate) fn set_trigger_run_ids(&self, ids: Vec<String>) {
+        *lock(&self.trigger_run_ids) = ids.into();
+        self.changed.notify_waiters();
+    }
+
+    /// The next `workflow_run_external_id` for a `trigger_runs` ack: the oldest
+    /// one a test fixed, or a generated one.
+    ///
+    /// Never empty. The real v0.80.0 engine *does* answer with empty ids (P7
+    /// Task 0 probe E), but that is what
+    /// [`MockEngine::set_version`](crate::MockEngine::set_version) plus the
+    /// SDK's own gate is for; a mock that handed out empty ids by default would
+    /// make every other test unable to tell two children apart.
+    fn next_run_id(&self) -> String {
+        lock(&self.trigger_run_ids).pop_front().unwrap_or_else(|| {
+            let nth = self.generated_run_ids.fetch_add(1, Ordering::SeqCst);
+            format!("mock-child-run-{nth}")
+        })
+    }
+
+    /// Fixes what `Dispatcher/RestoreEvictedTask` answers.
+    pub(crate) fn set_restore_evicted(&self, requeued: bool) {
+        *lock(&self.restore_evicted) = requeued;
+        self.changed.notify_waiters();
+    }
+
+    /// What `Dispatcher/RestoreEvictedTask` answers right now.
+    pub(crate) fn restore_evicted(&self) -> bool {
+        *lock(&self.restore_evicted)
+    }
+
     pub(crate) fn set_durable_rule(&self, rule: DurableRule) {
         *lock(&self.durable_rule) = Some(rule);
         self.changed.notify_waiters();
@@ -792,12 +841,12 @@ impl DurableReplies {
     /// What the mock answers when no rule is scripted.
     ///
     /// `register_worker` is echoed, `wait_for` and `memo` are acked with a
-    /// fresh ref, `evict_invocation` gets its `eviction_ack`, and the rest —
-    /// `worker_status`, `complete_memo` and P7's `trigger_runs` — are not
-    /// answered at all, so a test that expects an answer to one hangs visibly
-    /// rather than passing on a made-up reply. Completions are a test's to
-    /// push, save the one a `memo` carrying a payload is completed with
-    /// straight away.
+    /// fresh ref, `trigger_runs` gets one run entry per trigger,
+    /// `evict_invocation` gets its `eviction_ack`, and the rest —
+    /// `worker_status` and `complete_memo` — are not answered at all, so a test
+    /// that expects an answer to one hangs visibly rather than passing on a
+    /// made-up reply. Completions are a test's to push, save the one a `memo`
+    /// carrying a payload is completed with straight away.
     #[must_use]
     pub fn default_reply(&self, request: &DurableTaskRequest) -> Option<DurableTaskResponse> {
         let message = match request.message.as_ref()? {
@@ -821,6 +870,35 @@ impl DurableReplies {
                     memo_already_existed: false,
                     memo_result_payload: memo.payload.clone(),
                 })
+            }
+            durable_task_request::Message::TriggerRuns(trigger) => {
+                // One log node per trigger, in the order they were sent — what
+                // the engine was measured doing (P7 Task 0 conclusion (a): a
+                // request carrying three triggers consumed nodes 2, 3 and 4 and
+                // answered with three entries in input order). `run_entries` is
+                // what the SDK pairs its handles with, so the order is part of
+                // the contract.
+                durable_task_response::Message::TriggerRunsAck(
+                    DurableTaskEventTriggerRunsAckResponse {
+                        durable_task_external_id: trigger.durable_task_external_id.clone(),
+                        invocation_count: trigger.invocation_count,
+                        run_entries: trigger
+                            .trigger_opts
+                            .iter()
+                            .map(|_| {
+                                let reference = self.next_ref(
+                                    &trigger.durable_task_external_id,
+                                    trigger.invocation_count,
+                                );
+                                DurableTaskRunAckEntry {
+                                    node_id: reference.node_id,
+                                    branch_id: reference.branch_id,
+                                    workflow_run_external_id: self.state.next_run_id(),
+                                }
+                            })
+                            .collect(),
+                    },
+                )
             }
             durable_task_request::Message::EvictInvocation(evict) => {
                 durable_task_response::Message::EvictionAck(DurableTaskEvictionAckResponse {
@@ -940,7 +1018,7 @@ mod tests {
     use hatchet_proto::v1::{
         DurableTaskEvictInvocationRequest, DurableTaskMemoRequest,
         DurableTaskRequestRegisterWorker, DurableTaskTriggerRunsRequest, DurableTaskWaitForRequest,
-        DurableTaskWorkerStatusRequest,
+        DurableTaskWorkerStatusRequest, TriggerWorkflowRequest,
     };
     use tonic::Code;
 
@@ -1300,18 +1378,11 @@ mod tests {
                 if done.payload == b"{\"amount\":7}" && done.r#ref == ref_of(Some(acked))
         ));
 
-        // `worker_status` is one-way, and `trigger_runs` belongs to P7.
+        // `worker_status` is one-way.
         assert!(
             replies
                 .default_reply(&request(durable_task_request::Message::WorkerStatus(
                     DurableTaskWorkerStatusRequest::default()
-                )))
-                .is_none()
-        );
-        assert!(
-            replies
-                .default_reply(&request(durable_task_request::Message::TriggerRuns(
-                    DurableTaskTriggerRunsRequest::default()
                 )))
                 .is_none()
         );
@@ -1329,6 +1400,71 @@ mod tests {
             Some(durable_task_response::Message::EvictionAck(ack))
                 if ack.invocation_count == 2 && ack.durable_task_external_id == "run-1"
         ));
+    }
+
+    /// The two things easy to get wrong here: how many nodes one request
+    /// consumes, and which ids the entries carry.
+    #[test]
+    fn trigger_runs_is_acked_with_one_entry_and_one_node_per_trigger() {
+        let state = Arc::new(State::new("v0.107.0"));
+        state.set_trigger_run_ids(vec!["child-a".to_string(), "child-b".to_string()]);
+        let replies = DurableReplies {
+            state: Arc::clone(&state),
+        };
+        let ack = replies.default_reply(&request(durable_task_request::Message::TriggerRuns(
+            DurableTaskTriggerRunsRequest {
+                invocation_count: 1,
+                durable_task_external_id: "run-1".to_string(),
+                trigger_opts: vec![
+                    TriggerWorkflowRequest::default(),
+                    TriggerWorkflowRequest::default(),
+                ],
+            },
+        )));
+        let Some(durable_task_response::Message::TriggerRunsAck(ack)) = ack.and_then(|r| r.message)
+        else {
+            panic!("a trigger_runs ack");
+        };
+        assert_eq!(ack.durable_task_external_id, "run-1");
+        assert_eq!(ack.invocation_count, 1);
+        let ids: Vec<&str> = ack
+            .run_entries
+            .iter()
+            .map(|entry| entry.workflow_run_external_id.as_str())
+            .collect();
+        assert_eq!(ids, ["child-a", "child-b"]);
+        // Node ids come from the same counter every other node-creating
+        // request draws on, one per trigger — Task 0 conclusion (a).
+        assert_eq!(ack.run_entries[0].node_id, FIRST_NODE_ID);
+        assert_eq!(ack.run_entries[1].node_id, FIRST_NODE_ID + 1);
+        assert!(
+            ack.run_entries
+                .iter()
+                .all(|entry| entry.branch_id == DEFAULT_BRANCH_ID)
+        );
+    }
+
+    #[test]
+    fn a_trigger_runs_with_no_ids_left_still_gets_an_answer() {
+        let state = Arc::new(State::new("v0.107.0"));
+        let replies = DurableReplies {
+            state: Arc::clone(&state),
+        };
+        let ack = replies.default_reply(&request(durable_task_request::Message::TriggerRuns(
+            DurableTaskTriggerRunsRequest {
+                invocation_count: 1,
+                durable_task_external_id: "run-1".to_string(),
+                trigger_opts: vec![TriggerWorkflowRequest::default()],
+            },
+        )));
+        let Some(durable_task_response::Message::TriggerRunsAck(ack)) = ack.and_then(|r| r.message)
+        else {
+            panic!("a trigger_runs ack");
+        };
+        assert!(
+            !ack.run_entries[0].workflow_run_external_id.is_empty(),
+            "a test that does not care about ids still gets usable ones",
+        );
     }
 
     fn request(message: durable_task_request::Message) -> DurableTaskRequest {

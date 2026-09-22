@@ -61,13 +61,9 @@ struct Inner {
     client: Option<Client>,
     handlers: HashMap<String, RegisteredAction>,
     slots: Arc<Semaphore>,
-    /// The `durable` slot pool, kept apart from `slots` so a durable run that
-    /// is parked on the engine does not occupy one of the slots the worker
-    /// executes ordinary tasks with. `None` when nothing durable is
+    /// What the durable actions need, `None` when nothing durable is
     /// registered.
-    durable_slots: Option<Arc<Semaphore>>,
-    /// The worker's `DurableTask` stream, for the durable actions it serves.
-    durable: Option<DurableStream>,
+    durable: Option<DurableRuntime>,
     report: Reporter,
     /// The runs this worker has taken on, by `task_run_external_id`: those
     /// waiting for a slot as well as those executing.
@@ -89,16 +85,48 @@ struct Run {
     kill: CancellationToken,
 }
 
+/// What a runner needs for the durable actions it serves: how many `durable`
+/// slots to keep, the stream those actions talk to, and the engine version the
+/// durable gates read. All of it is present together, or not at all.
+pub(crate) struct DurableSetup {
+    pub(crate) slots: usize,
+    pub(crate) stream: DurableStream,
+    /// What `Dispatcher/GetVersion` said when the worker was built, carried on
+    /// to every durable invocation: the gate on
+    /// [`DurableContext::spawn`](crate::DurableContext::spawn) can only be
+    /// checked when a handler calls it.
+    pub(crate) engine_version: Arc<str>,
+}
+
+/// [`DurableSetup`] once the runner owns it.
+struct DurableRuntime {
+    /// The `durable` slot pool, kept apart from the ordinary `slots` so a
+    /// durable run that is parked on the engine does not occupy one of the
+    /// slots the worker executes ordinary tasks with.
+    slots: Arc<Semaphore>,
+    stream: DurableStream,
+    engine_version: Arc<str>,
+}
+
+impl From<DurableSetup> for DurableRuntime {
+    fn from(setup: DurableSetup) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(setup.slots)),
+            stream: setup.stream,
+            engine_version: setup.engine_version,
+        }
+    }
+}
+
 impl Runner {
-    /// A runner for one worker. `durable_slots` and `durable` are `Some` only
-    /// when something durable is registered.
+    /// A runner for one worker. `durable` is `Some` only when something
+    /// durable is registered.
     pub(crate) fn new(
         worker_id: String,
         client: Option<Client>,
         handlers: HashMap<String, RegisteredAction>,
         slots: usize,
-        durable_slots: Option<usize>,
-        durable: Option<DurableStream>,
+        durable: Option<DurableSetup>,
         report: Reporter,
     ) -> Self {
         Self {
@@ -107,8 +135,7 @@ impl Runner {
                 client,
                 handlers,
                 slots: Arc::new(Semaphore::new(slots)),
-                durable_slots: durable_slots.map(|slots| Arc::new(Semaphore::new(slots))),
-                durable,
+                durable: durable.map(DurableRuntime::from),
                 report,
                 runs: Mutex::new(HashMap::new()),
                 idle: Notify::new(),
@@ -344,8 +371,8 @@ impl Inner {
             .handlers
             .get(action_id)
             .is_some_and(|registered| registered.durable);
-        match (durable, &self.durable_slots) {
-            (true, Some(slots)) => Arc::clone(slots),
+        match (durable, &self.durable) {
+            (true, Some(runtime)) => Arc::clone(&runtime.slots),
             _ => Arc::clone(&self.slots),
         }
     }
@@ -470,7 +497,7 @@ async fn execute(
         )));
     };
     let durable = if registered.durable {
-        let Some(stream) = inner.durable.clone() else {
+        let Some(runtime) = inner.durable.as_ref() else {
             // A durable action on a worker with no durable stream: the handler
             // would stop for ever on its first wait, so fail it plainly.
             return Outcome::Failed(TaskError::non_retryable(format!(
@@ -482,9 +509,10 @@ async fn execute(
         // (`sdks/go/client.go:390-396`), and 0 means the same thing.
         let invocation_count = action.durable_task_invocation_count.unwrap_or(1).max(1);
         Some(Arc::new(DurableInvocation::new(
-            stream,
+            runtime.stream.clone(),
             action.task_run_external_id.clone(),
             invocation_count,
+            Arc::clone(&runtime.engine_version),
         )))
     } else {
         None
@@ -639,7 +667,6 @@ mod tests {
             None,
             handlers.into_iter().collect(),
             slots,
-            None,
             None,
             report,
         );
@@ -1001,7 +1028,6 @@ mod tests {
             None,
             HashMap::from([(action_id.clone(), handler)]),
             4,
-            None,
             None,
             report,
         );

@@ -115,6 +115,16 @@ impl RunOpts {
         self.desired_worker_id = Some(worker_id.into());
         self
     }
+
+    /// Whether [`child_key`](RunOpts::child_key) was set.
+    ///
+    /// The one caller that has to know is
+    /// [`DurableContext::spawn_many`](crate::DurableContext::spawn_many): one
+    /// key shared by several children is how the engine is asked to fold them
+    /// into a single run.
+    pub(crate) fn has_child_key(&self) -> bool {
+        self.child_key.is_some()
+    }
 }
 
 /// Identifies the parent task run a triggered workflow is a child of, and

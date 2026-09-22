@@ -13,16 +13,19 @@
 pub(crate) mod stream;
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use hatchet_proto::v1::DurableEventLogEntryRef;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::declare::condition::to_durable_proto;
 use crate::durable::stream::DurableStream;
-use crate::{Condition, ConditionSet, Context, Error, TaskError};
+use crate::trigger::ParentRef;
+use crate::{Condition, ConditionSet, Context, Error, RunOpts, Task, TaskError};
 
 /// How a durable failure reaches the engine.
 ///
@@ -32,7 +35,12 @@ use crate::{Condition, ConditionSet, Context, Error, TaskError};
 /// reported with `should_not_retry`.
 pub(crate) fn task_error(error: Error) -> TaskError {
     match error {
-        Error::Nondeterminism { .. } => TaskError::non_retryable(error.to_string()),
+        // A run that diverged from its log fails the same way however often it
+        // is retried…
+        Error::Nondeterminism { .. }
+        // …and so does a call the engine is too old for: a retry reaches the
+        // same engine.
+        | Error::UnsupportedFeature { .. } => TaskError::non_retryable(error.to_string()),
         other => TaskError::new(other.to_string()),
     }
 }
@@ -62,16 +70,28 @@ pub(crate) struct DurableInvocation {
     /// about a moment ago, so asking twice would leave the attempts unable to
     /// match: this is the dedup.
     memos: Mutex<HashMap<String, Vec<u8>>>,
+    /// What `Dispatcher/GetVersion` said when this worker was built.
+    ///
+    /// Kept per invocation because the gate that needs it —
+    /// [`DurableContext::spawn`] — can only be checked when it is called:
+    /// whether a handler ever spawns is not knowable from its declaration.
+    engine_version: Arc<str>,
 }
 
 impl DurableInvocation {
-    pub(crate) fn new(stream: DurableStream, task_id: String, invocation_count: i32) -> Self {
+    pub(crate) fn new(
+        stream: DurableStream,
+        task_id: String,
+        invocation_count: i32,
+        engine_version: Arc<str>,
+    ) -> Self {
         Self {
             stream,
             task_id,
             invocation_count,
             sending: tokio::sync::Mutex::new(()),
             memos: Mutex::new(HashMap::new()),
+            engine_version,
         }
     }
 
@@ -454,6 +474,227 @@ impl DurableContext {
         self.memo(NOW_KEY, || async { Ok(SystemTime::now()) }).await
     }
 
+    /// Starts a run of `task` as a child of this one, deterministically.
+    ///
+    /// Unlike [`Context::spawn`](crate::Context::spawn) — which triggers the
+    /// run over the workflow service — this goes through the durable event
+    /// log: the engine records which runs this spawn started, and an attempt
+    /// that reaches the same spawn again is handed **the same runs** rather
+    /// than starting new ones. That is also why the result comes back on
+    /// [`DurableRunHandle::result`] rather than on a run subscription: a
+    /// subscription is this process's, and the log is the run's.
+    ///
+    /// What the engine replays on is the spawn's **position** in this
+    /// invocation's log — measured, and measured to hold even when the
+    /// `child_index` changes. So the rule is the one every durable operation
+    /// keeps: a replay must reach the same durable calls, in the same order,
+    /// with the same number of children each. The `child_index` claimed here —
+    /// from the same sequence [`Context::spawn`] draws on — is the second
+    /// safety net rather than the first.
+    ///
+    /// # Errors
+    ///
+    /// [`TaskError`], non-retryable when the engine is older than
+    /// [`DURABLE_SPAWN_MIN_ENGINE_VERSION`](crate::DURABLE_SPAWN_MIN_ENGINE_VERSION)
+    /// (nothing is sent: an older engine acknowledges the request without
+    /// telling the SDK which run it started), when `input` cannot be
+    /// serialized, or when the options are not usable for a child; retryable
+    /// for a stream that ended or an ack that never came.
+    ///
+    /// ```
+    /// # use hatchet_client::{RunOpts, TaskBuilder};
+    /// # use serde_json::{Value, json};
+    /// let child = TaskBuilder::<Value, Value>::new("child")
+    ///     .handler(|_ctx, _input| async { Ok(json!({"ok": true})) });
+    /// let parent = TaskBuilder::<Value, Value>::new("parent").durable_handler({
+    ///     let child = child.clone();
+    ///     move |ctx, _input| {
+    ///         let child = child.clone();
+    ///         async move {
+    ///             let handle = ctx.spawn(&child, &json!({"n": 1}), RunOpts::default()).await?;
+    ///             let output: Value = handle.result().await?;
+    ///             Ok(output)
+    ///         }
+    ///     }
+    /// });
+    /// # let _ = parent;
+    /// ```
+    pub async fn spawn<I, O>(
+        &self,
+        task: &Task<I, O>,
+        input: &I,
+        opts: RunOpts,
+    ) -> Result<DurableRunHandle<O>, TaskError>
+    where
+        I: Serialize,
+        O: DeserializeOwned,
+    {
+        let mut handles = self
+            .spawn_all(task.name(), std::slice::from_ref(input), &opts)
+            .await?;
+        Ok(handles.pop().expect("one input, one handle"))
+    }
+
+    /// [`spawn`](Self::spawn) for several children of the same task, in
+    /// **one** request — one round trip, and one ack.
+    ///
+    /// The handles come back in the order of `inputs`, and every one of them
+    /// is already waiting for its result: awaiting them one after another is
+    /// safe, whatever order the children finish in.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`spawn`](Self::spawn), plus non-retryable when `inputs` is
+    /// empty, when `opts` carries a [`child_key`](crate::RunOpts::child_key) —
+    /// one key for several children is how the engine is asked to fold them
+    /// into one run (`api-contracts/v1/shared/trigger.proto:56-63`), which is
+    /// never what this method means — or when the engine answers with a
+    /// different number of entries than it was given triggers.
+    ///
+    /// ```
+    /// # use hatchet_client::{RunOpts, TaskBuilder};
+    /// # use serde_json::{Value, json};
+    /// let child = TaskBuilder::<Value, Value>::new("child")
+    ///     .handler(|_ctx, input| async move { Ok(input) });
+    /// let fanout = TaskBuilder::<Value, Value>::new("fanout").durable_handler({
+    ///     let child = child.clone();
+    ///     move |ctx, _input| {
+    ///         let child = child.clone();
+    ///         async move {
+    ///             let handles = ctx
+    ///                 .spawn_many(&child, &[json!({"n": 0}), json!({"n": 1})], RunOpts::default())
+    ///                 .await?;
+    ///             let mut outputs = Vec::new();
+    ///             for handle in handles {
+    ///                 outputs.push(handle.result().await?);
+    ///             }
+    ///             Ok(Value::Array(outputs))
+    ///         }
+    ///     }
+    /// });
+    /// # let _ = fanout;
+    /// ```
+    pub async fn spawn_many<I, O>(
+        &self,
+        task: &Task<I, O>,
+        inputs: &[I],
+        opts: RunOpts,
+    ) -> Result<Vec<DurableRunHandle<O>>, TaskError>
+    where
+        I: Serialize,
+        O: DeserializeOwned,
+    {
+        self.spawn_all(task.name(), inputs, &opts).await
+    }
+
+    /// The one path both spawns take. The order of the steps is the whole
+    /// point, so it is numbered.
+    async fn spawn_all<I, O>(
+        &self,
+        name: &str,
+        inputs: &[I],
+        opts: &RunOpts,
+    ) -> Result<Vec<DurableRunHandle<O>>, TaskError>
+    where
+        I: Serialize,
+        O: DeserializeOwned,
+    {
+        // 1. The gate, before anything is built: an engine below it answers
+        //    the request without saying which runs it started, which is worse
+        //    than a refusal because nothing shows up as wrong.
+        crate::version::ensure_feature(
+            SPAWN_FEATURE,
+            crate::version::DURABLE_SPAWN_MIN_ENGINE_VERSION,
+            &self.durable.engine_version,
+        )
+        .map_err(task_error)?;
+        if inputs.is_empty() {
+            return Err(TaskError::non_retryable(
+                "`DurableContext::spawn_many` was given no inputs; a request with no triggers \
+                 would still make a log entry that the next attempt has to reproduce",
+            ));
+        }
+        if inputs.len() > 1 && opts.has_child_key() {
+            return Err(TaskError::non_retryable(format!(
+                "`DurableContext::spawn_many` was given {} inputs and one `child_key`; the \
+                 engine deduplicates children on `(parent run, parent task run, child key)`, so \
+                 they would all fold into a single run. Call `spawn` once per child instead.",
+                inputs.len()
+            )));
+        }
+
+        // 2. The requests, with one child index each, claimed in order.
+        let namespace = self.namespace()?;
+        let mut requests = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            requests.push(
+                crate::trigger::request(
+                    &namespace,
+                    name,
+                    input,
+                    opts,
+                    Some(ParentRef {
+                        workflow_run_id: self.context.workflow_run_id(),
+                        task_run_external_id: self.context.task_run_id(),
+                        child_index: self.context.claim_child_index(),
+                        worker_id: self.context.worker_id(),
+                    }),
+                )
+                .map_err(task_error)?,
+            );
+        }
+
+        // 3. One request, one ack — under the same lock every durable request
+        //    takes, for the same reason (the ack names only
+        //    `(task, invocation)`).
+        let entries = {
+            let _sending = self.durable.sending.lock().await;
+            self.durable
+                .stream
+                .send_trigger_runs(
+                    self.durable.task_id.clone(),
+                    self.durable.invocation_count,
+                    requests,
+                )
+                .await
+        }
+        .map_err(task_error)?;
+        if entries.len() != inputs.len() {
+            return Err(TaskError::non_retryable(format!(
+                "the engine answered a durable spawn of {} child run(s) with {} log entr(ies); \
+                 the SDK pairs handles with entries by position and cannot do so",
+                inputs.len(),
+                entries.len(),
+            )));
+        }
+
+        // 4. Claim every waiter **now**, before any of them is awaited: an
+        //    unclaimed completion only lives a few seconds, and the caller may
+        //    well await the children one at a time.
+        entries
+            .into_iter()
+            .map(|entry| {
+                let reference = DurableEventLogEntryRef {
+                    durable_task_external_id: self.durable.task_id.clone(),
+                    invocation_count: self.durable.invocation_count,
+                    branch_id: entry.branch_id,
+                    node_id: entry.node_id,
+                };
+                Ok(DurableRunHandle {
+                    run_id: entry.workflow_run_external_id,
+                    task_name: name.to_string(),
+                    wait: self
+                        .durable
+                        .stream
+                        .claim_entry(reference)
+                        .map_err(task_error)?,
+                    context: self.context.clone(),
+                    _output: PhantomData,
+                })
+            })
+            .collect()
+    }
+
     /// The one path every durable wait takes.
     async fn wait(
         &self,
@@ -517,6 +758,122 @@ impl DurableContext {
             .namespace()
             .to_string())
     }
+}
+
+/// What the version gate calls the thing it is gating, in the error and in the
+/// worker's warning, so the two always read the same.
+pub(crate) const SPAWN_FEATURE: &str = "spawning a child run from a durable handler";
+
+/// A child run a durable handler started, and the result it is already waiting
+/// for.
+///
+/// Dropping it gives that wait up; the child goes on running.
+#[must_use = "a durable run handle waits for nothing until `result` is awaited"]
+pub struct DurableRunHandle<O> {
+    run_id: String,
+    task_name: String,
+    wait: crate::durable::stream::EntryWait,
+    context: Context,
+    _output: PhantomData<fn() -> O>,
+}
+
+/// As thin as [`DurableContext`]'s: the wait behind it has nothing printable,
+/// and the child's output does not exist yet.
+impl<O> std::fmt::Debug for DurableRunHandle<O> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DurableRunHandle")
+            .field("run_id", &self.run_id)
+            .field("task_name", &self.task_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<O> DurableRunHandle<O> {
+    /// The engine's id for the child run.
+    ///
+    /// Readable before the result is waited for — logging it is the point.
+    #[must_use]
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+}
+
+impl<O: DeserializeOwned> DurableRunHandle<O> {
+    /// Waits for the child to finish and hands back its output.
+    ///
+    /// Takes `self` rather than `&self` — unlike
+    /// [`RunHandle::result`](crate::RunHandle::result) — because a log entry
+    /// completes **once**: the wait was registered when the child was spawned,
+    /// and there is nothing for a second call to wait for.
+    ///
+    /// There is no time limit. A child that must not be waited for for ever
+    /// needs a deadline of its own, not a `tokio::time::timeout` here: cutting
+    /// a durable wait short changes what the next attempt does and is answered
+    /// with [`Error::Nondeterminism`](crate::Error::Nondeterminism).
+    ///
+    /// # Errors
+    ///
+    /// [`TaskError`] — the child failed (carrying the engine's message), the
+    /// run was cancelled while it waited, the stream ended, or the child's
+    /// output is not an `O`.
+    pub async fn result(self) -> Result<O, TaskError> {
+        let Self {
+            run_id,
+            task_name,
+            wait,
+            context,
+            _output,
+        } = self;
+        // The same cancellation `select!` every durable wait takes, and for
+        // the same reason: a cancelled run wakes out of its wait rather than
+        // standing there until the worker's drain drops it.
+        let payload = tokio::select! {
+            () = context.cancelled() => {
+                return Err(TaskError::new(format!(
+                    "the run was cancelled while it waited for the child run {run_id}",
+                )));
+            }
+            payload = wait.completed() => payload,
+        }
+        .map_err(task_error)?;
+        child_output(&run_id, &task_name, &payload)
+    }
+}
+
+/// One child run's output, as the handler's own type.
+///
+/// The engine completes a spawned child's log entry with the child's output
+/// **verbatim** — no envelope at all, measured on both supported engines
+/// (`{"from":"child","n":0}` for a child that returned exactly that) — so the
+/// whole payload is the value, and nothing is unwrapped by task name.
+///
+/// An **empty** payload is an error of its own rather than a panic or a quiet
+/// default. A child that returns nothing at all still completes its entry with
+/// `null`, four bytes of JSON; no bytes means something else went wrong — on
+/// v0.107.0 a failed child arrives as `is_failure` with the worker's message
+/// and never reaches here, but on v0.80.0 the *same* failure arrives as a
+/// success with an empty payload. Turning that into a made-up `O` — `null` is
+/// a perfectly good [`Value`], after all — would hand the handler a result its
+/// child never produced.
+fn child_output<O: DeserializeOwned>(
+    run_id: &str,
+    task_name: &str,
+    payload: &[u8],
+) -> Result<O, TaskError> {
+    if payload.is_empty() {
+        return Err(TaskError::non_retryable(format!(
+            "the durable child run {run_id} of `{task_name}` completed with an empty payload, so \
+             there is no output to read; on engines below {min} a child that *failed* is reported \
+             this way, which is why that is also the oldest engine this SDK spawns children on",
+            min = crate::version::DURABLE_SPAWN_MIN_ENGINE_VERSION,
+        )));
+    }
+    serde_json::from_slice(payload).map_err(|error| {
+        TaskError::non_retryable(format!(
+            "the output of the durable child run {run_id} of `{task_name}` does not match the \
+             type it was asked for: {error}"
+        ))
+    })
 }
 
 /// The memo key [`DurableContext::now`] uses, as the official Go SDK spells
@@ -632,6 +989,75 @@ mod tests {
             "{}",
             error.message()
         );
+    }
+
+    /// Retrying reaches the same engine, so the answer would be the same.
+    #[test]
+    fn a_call_the_engine_is_too_old_for_is_never_retried() {
+        let error = task_error(Error::UnsupportedFeature {
+            feature: SPAWN_FEATURE.to_string(),
+            found: "v0.80.0".to_string(),
+            minimum: crate::version::DURABLE_SPAWN_MIN_ENGINE_VERSION.to_string(),
+        });
+        assert!(!error.is_retryable());
+        assert!(error.message().contains("v0.80.0"), "{}", error.message());
+        assert!(
+            error
+                .message()
+                .contains(crate::version::DURABLE_SPAWN_MIN_ENGINE_VERSION),
+            "{}",
+            error.message()
+        );
+    }
+
+    /// The engine completes a spawned child's entry with the child's output
+    /// verbatim: no envelope, nothing keyed by task name (Task 0 probe B).
+    #[test]
+    fn a_childs_output_is_read_whole_out_of_its_payload() {
+        let output: Value =
+            child_output("child-a", "child", br#"{"from":"child","n":0}"#).expect("the output");
+        assert_eq!(output, serde_json::json!({"from": "child", "n": 0}));
+        // …and into the handler's own type, not just `Value`.
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Out {
+            n: i32,
+        }
+        assert_eq!(
+            child_output::<Out>("child-a", "child", br#"{"n":7}"#).expect("the output"),
+            Out { n: 7 }
+        );
+    }
+
+    /// An output that is not an `O` is the handler's mistake, not the engine's:
+    /// retrying would decode the same bytes again.
+    #[test]
+    fn an_output_of_the_wrong_shape_is_an_error_that_is_not_retried() {
+        let error = child_output::<i32>("child-a", "child", br#"{"n":7}"#)
+            .expect_err("an object is not an i32");
+        assert!(!error.is_retryable());
+        assert!(error.message().contains("child-a"), "{}", error.message());
+    }
+
+    /// On v0.80.0 a *failed* child arrives as a success with an empty payload.
+    /// Inventing an `O` for it — `null` is a perfectly good [`Value`] — would
+    /// hand the handler a result its child never produced, so it is an error
+    /// for every output type, `()` included.
+    #[test]
+    fn an_empty_payload_is_an_error_rather_than_a_panic_or_a_made_up_value() {
+        for error in [
+            child_output::<Value>("child-a", "child", b"").expect_err("nothing to read"),
+            child_output::<()>("child-a", "child", b"").expect_err("nothing to read"),
+        ] {
+            assert!(
+                error.message().contains("empty payload"),
+                "{}",
+                error.message()
+            );
+            assert!(!error.is_retryable(), "{}", error.message());
+        }
+        // A child that really returned nothing completes with `null`, which is
+        // four bytes rather than none — and reads back as the unit type.
+        child_output::<()>("child-a", "child", b"null").expect("a handler that wanted no output");
     }
 
     #[test]

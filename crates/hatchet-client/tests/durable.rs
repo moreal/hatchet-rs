@@ -17,9 +17,12 @@ use hatchet_client::hatchet_proto::root::{
 use hatchet_client::hatchet_proto::v1::{
     DurableEventLogEntryRef, DurableTaskCompleteMemoRequest, DurableTaskEventMemoAckResponse,
     DurableTaskEventWaitForAckResponse, DurableTaskMemoRequest, DurableTaskRequest,
-    DurableTaskResponse, DurableTaskWaitForRequest, durable_task_request, durable_task_response,
+    DurableTaskResponse, DurableTaskTriggerRunsRequest, DurableTaskWaitForRequest,
+    durable_task_request, durable_task_response,
 };
-use hatchet_client::{Client, Condition, ShutdownHandle, Task, TaskBuilder, TlsStrategy, any_of};
+use hatchet_client::{
+    Client, Condition, RunOpts, ShutdownHandle, Task, TaskBuilder, TlsStrategy, any_of,
+};
 use hatchet_testkit::MockEngine;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -1203,6 +1206,407 @@ async fn now_is_memoised_and_a_deadline_already_past_waits_for_nothing() {
     // The deadline had passed, so no wait was ever sent. The COMPLETED report
     // above is the control.
     assert!(wait_fors(&engine).is_empty());
+
+    running.stop().await.expect("the worker stops cleanly");
+}
+
+// ---------------------------------------------------------------------------
+// Durable child runs: `spawn`, `spawn_many`, and the engine-version gate.
+// ---------------------------------------------------------------------------
+
+/// Every `trigger_runs` the SDK has sent, in arrival order.
+fn trigger_runs(engine: &MockEngine) -> Vec<DurableTaskTriggerRunsRequest> {
+    engine
+        .durable_requests()
+        .into_iter()
+        .filter_map(|request| match request.message {
+            Some(durable_task_request::Message::TriggerRuns(trigger)) => Some(trigger),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An ordinary one-task workflow to be the child of the durable tests below.
+fn child_task() -> Task<Value, Value> {
+    TaskBuilder::new("child").handler(|_ctx, input: Value| async move { Ok(input) })
+}
+
+/// A durable parent's action, with the run ids the assertions pair facts by.
+fn parent_action() -> AssignedAction {
+    AssignedAction {
+        workflow_run_id: "wf-run-1".to_string(),
+        durable_task_invocation_count: Some(1),
+        ..start_action("run-1", "dev_parent:parent")
+    }
+}
+
+/// A durable spawn goes out as one `trigger_runs` carrying the child's wire
+/// name and this run's parent fields, the child indices count up across calls,
+/// and the ack's run ids come back on the handles.
+#[tokio::test]
+async fn a_durable_spawn_sends_one_trigger_runs_and_hands_back_the_engines_run_ids() {
+    let engine = MockEngine::start().await;
+    engine.durable_trigger_run_ids(["child-a", "child-b", "child-c"]);
+    let client = client_for(&engine);
+    let (observed, mut observations) = mpsc::unbounded_channel();
+
+    let child = child_task();
+    let parent = TaskBuilder::<Value, Value>::new("parent").durable_handler({
+        let child = child.clone();
+        move |ctx, _input| {
+            let (child, observed) = (child.clone(), observed.clone());
+            async move {
+                let first = ctx
+                    .spawn(&child, &json!({"n": 0}), RunOpts::default())
+                    .await?;
+                let rest = ctx
+                    .spawn_many(
+                        &child,
+                        &[json!({"n": 1}), json!({"n": 2})],
+                        RunOpts::default(),
+                    )
+                    .await?;
+                let ids: Vec<String> = std::iter::once(first.run_id().to_string())
+                    .chain(rest.iter().map(|handle| handle.run_id().to_string()))
+                    .collect();
+                let _ = observed.send(ids);
+                ctx.cancelled().await;
+                Ok(json!({}))
+            }
+        }
+    });
+
+    let worker = client
+        .worker("spawner")
+        .register(&parent)
+        .register(&child)
+        .build()
+        .await
+        .expect("the mock accepts the registration");
+    let running = spawn(worker);
+    engine.wait_for_durable_streams(1).await;
+    engine.push_action(parent_action());
+
+    let ids = within(observations.recv())
+        .await
+        .expect("the handler reported");
+    assert_eq!(ids, ["child-a", "child-b", "child-c"]);
+
+    let sent = trigger_runs(&engine);
+    assert_eq!(sent.len(), 2, "one request per call, not per child");
+    assert_eq!(sent[0].trigger_opts.len(), 1);
+    assert_eq!(
+        sent[1].trigger_opts.len(),
+        2,
+        "spawn_many sends one request"
+    );
+    for request in &sent {
+        assert_eq!(request.durable_task_external_id, "run-1");
+        assert_eq!(request.invocation_count, 1);
+    }
+    let triggers: Vec<_> = sent
+        .iter()
+        .flat_map(|request| &request.trigger_opts)
+        .collect();
+    assert!(
+        triggers.iter().all(|trigger| trigger.name == "dev_child"),
+        "the child's wire name is namespaced and lowercased: {:?}",
+        triggers
+            .iter()
+            .map(|trigger| &trigger.name)
+            .collect::<Vec<_>>(),
+    );
+    assert!(triggers.iter().all(|trigger| {
+        trigger.parent_id.as_deref() == Some("wf-run-1")
+            && trigger.parent_task_run_external_id.as_deref() == Some("run-1")
+    }));
+    // One sequence across both calls, and one index per child — so a second
+    // `spawn` in the same invocation gets index 1, not 0 again.
+    let indices: Vec<i32> = triggers
+        .iter()
+        .filter_map(|trigger| trigger.child_index)
+        .collect();
+    assert_eq!(indices, [0, 1, 2]);
+    // And each child carries its own input, in the order it was given.
+    let inputs: Vec<&str> = triggers
+        .iter()
+        .map(|trigger| trigger.input.as_str())
+        .collect();
+    assert_eq!(inputs, [r#"{"n":0}"#, r#"{"n":1}"#, r#"{"n":2}"#]);
+
+    running.stop().await.expect("the worker stops cleanly");
+}
+
+/// The result comes from the durable log entry the ack named — not from a run
+/// subscription — and a failed child is an error carrying the engine's message.
+#[tokio::test]
+async fn a_durable_child_result_comes_from_its_log_entry() {
+    let engine = MockEngine::start().await;
+    engine.durable_trigger_run_ids(["child-a", "child-b"]);
+    let client = client_for(&engine);
+    let (observed, mut observations) = mpsc::unbounded_channel();
+
+    let child = child_task();
+    let parent = TaskBuilder::<Value, Value>::new("parent").durable_handler({
+        let child = child.clone();
+        move |ctx, _input| {
+            let (child, observed) = (child.clone(), observed.clone());
+            async move {
+                let handles = ctx
+                    .spawn_many(
+                        &child,
+                        &[json!({"n": 0}), json!({"n": 1})],
+                        RunOpts::default(),
+                    )
+                    .await?;
+                let mut handles = handles.into_iter();
+                let good: Value = handles.next().expect("two handles").result().await?;
+                let _ = observed.send(Ok(good));
+                let bad = handles
+                    .next()
+                    .expect("two handles")
+                    .result()
+                    .await
+                    .map_err(|error| error.message().to_string());
+                let _ = observed.send(bad);
+                ctx.cancelled().await;
+                Ok(json!({}))
+            }
+        }
+    });
+
+    let worker = client
+        .worker("spawner")
+        .register(&parent)
+        .register(&child)
+        .build()
+        .await
+        .expect("the mock accepts the registration");
+    let running = spawn(worker);
+    engine.wait_for_durable_streams(1).await;
+    engine.push_action(parent_action());
+
+    // The mock hands out node ids from one, so the two children are nodes 1
+    // and 2 of invocation 1 — and the SDK must wait on *those*, whatever order
+    // they complete in. The second is completed first, on purpose.
+    engine
+        .wait_until("the trigger_runs request", |engine| {
+            !trigger_runs(engine).is_empty()
+        })
+        .await;
+    engine.fail_durable_entry(reference("run-1", 1, 1, 2), "the child said no".to_string());
+    engine.complete_durable_entry(
+        reference("run-1", 1, 1, 1),
+        br#"{"ok":true}"#.to_vec(),
+        false,
+    );
+
+    let good = within(observations.recv()).await.expect("the first result");
+    assert_eq!(good, Ok(json!({"ok": true})));
+    let bad = within(observations.recv())
+        .await
+        .expect("the second result");
+    let message = bad.expect_err("the failed child is an error");
+    assert!(message.contains("the child said no"), "{message}");
+
+    // Nothing was subscribed to: the log entry is the whole path.
+    assert!(engine.calls_to("SubscribeToWorkflowRuns").is_empty());
+
+    running.stop().await.expect("the worker stops cleanly");
+}
+
+/// A child that completes with no payload at all — which is how a *failed*
+/// child arrives on engines below the gate — is an error rather than a panic
+/// or an invented output.
+#[tokio::test]
+async fn a_child_that_completes_with_an_empty_payload_is_an_error() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let (observed, mut observations) = mpsc::unbounded_channel();
+
+    let child = child_task();
+    let parent = TaskBuilder::<Value, Value>::new("parent").durable_handler({
+        let child = child.clone();
+        move |ctx, _input| {
+            let (child, observed) = (child.clone(), observed.clone());
+            async move {
+                let handle = ctx.spawn(&child, &json!({}), RunOpts::default()).await?;
+                let result: Result<Value, _> = handle.result().await;
+                let _ = observed.send(result.map_err(|error| error.message().to_string()));
+                ctx.cancelled().await;
+                Ok(json!({}))
+            }
+        }
+    });
+
+    let worker = client
+        .worker("spawner")
+        .register(&parent)
+        .register(&child)
+        .build()
+        .await
+        .expect("the mock accepts the registration");
+    let running = spawn(worker);
+    engine.wait_for_durable_streams(1).await;
+    engine.push_action(parent_action());
+
+    engine
+        .wait_until("the trigger_runs request", |engine| {
+            !trigger_runs(engine).is_empty()
+        })
+        .await;
+    engine.complete_durable_entry(reference("run-1", 1, 1, 1), Vec::new(), false);
+
+    let message = within(observations.recv())
+        .await
+        .expect("the handler reported")
+        .expect_err("an empty payload is not an output");
+    assert!(message.contains("empty payload"), "{message}");
+
+    running.stop().await.expect("the worker stops cleanly");
+}
+
+/// The gate: below the measured minimum the SDK refuses without putting
+/// anything on the stream, because what an older engine sends back is an ack
+/// with no run id in it at all.
+#[tokio::test]
+async fn spawning_below_the_minimum_engine_version_is_refused_without_sending_anything() {
+    let engine = MockEngine::start().await;
+    engine.set_version("v0.80.0");
+    let client = client_for(&engine);
+    let (observed, mut observations) = mpsc::unbounded_channel();
+
+    let child = child_task();
+    let parent = TaskBuilder::<Value, Value>::new("parent").durable_handler({
+        let child = child.clone();
+        move |ctx, _input| {
+            let (child, observed) = (child.clone(), observed.clone());
+            async move {
+                let refused = ctx.spawn(&child, &json!({}), RunOpts::default()).await;
+                let _ = observed.send(
+                    refused
+                        .err()
+                        .map(|error| (error.is_retryable(), error.message().to_string())),
+                );
+                // The control: the stream is still usable afterwards.
+                ctx.sleep_for(Duration::from_secs(5)).await?;
+                Ok(json!({"still": "here"}))
+            }
+        }
+    });
+
+    let worker = client
+        .worker("spawner")
+        .register(&parent)
+        .register(&child)
+        .build()
+        .await
+        .expect("v0.80.0 is a supported engine");
+    let running = spawn(worker);
+    engine.wait_for_durable_streams(1).await;
+    engine.push_action(parent_action());
+
+    let (retryable, message) = within(observations.recv())
+        .await
+        .expect("the handler reported")
+        .expect("the spawn was refused");
+    assert!(
+        !retryable,
+        "the same engine would refuse it again: {message}"
+    );
+    assert!(message.contains("v0.80.0"), "{message}");
+    assert!(
+        message.contains(hatchet_client::DURABLE_SPAWN_MIN_ENGINE_VERSION),
+        "{message}",
+    );
+
+    // Nothing was put on the wire, and the durable stream still works.
+    assert!(
+        trigger_runs(&engine).is_empty(),
+        "a refused spawn sends nothing"
+    );
+    let waits = within(wait_fors_reaching(&engine, 1)).await;
+    assert_eq!(
+        waits.len(),
+        1,
+        "the stream is still usable after the refusal"
+    );
+
+    running.stop().await.expect("the worker stops cleanly");
+}
+
+/// `spawn_many` with one `child_key` would ask the engine to fold every child
+/// into a single run, which is never what it means.
+#[tokio::test]
+async fn spawn_many_refuses_a_child_key_shared_by_every_child() {
+    let engine = MockEngine::start().await;
+    let client = client_for(&engine);
+    let (observed, mut observations) = mpsc::unbounded_channel();
+
+    let child = child_task();
+    let parent = TaskBuilder::<Value, Value>::new("parent").durable_handler({
+        let child = child.clone();
+        move |ctx, _input| {
+            let (child, observed) = (child.clone(), observed.clone());
+            async move {
+                let refused = ctx
+                    .spawn_many(
+                        &child,
+                        &[json!({"n": 0}), json!({"n": 1})],
+                        RunOpts::default().child_key("only-one"),
+                    )
+                    .await
+                    .err()
+                    .map(|error| (error.is_retryable(), error.message().to_string()));
+                let _ = observed.send(refused);
+                // The control: one child with that key is fine, and it is the
+                // request that proves nothing above reached the wire.
+                let handle = ctx
+                    .spawn(
+                        &child,
+                        &json!({"n": 0}),
+                        RunOpts::default().child_key("only-one"),
+                    )
+                    .await?;
+                let _ = handle.run_id();
+                ctx.cancelled().await;
+                Ok(json!({}))
+            }
+        }
+    });
+
+    let worker = client
+        .worker("spawner")
+        .register(&parent)
+        .register(&child)
+        .build()
+        .await
+        .expect("the mock accepts the registration");
+    let running = spawn(worker);
+    engine.wait_for_durable_streams(1).await;
+    engine.push_action(parent_action());
+
+    let (retryable, message) = within(observations.recv())
+        .await
+        .expect("the handler reported")
+        .expect("the spawn_many was refused");
+    assert!(!retryable, "{message}");
+    assert!(message.contains("child_key"), "{message}");
+
+    engine
+        .wait_until("the control spawn", |engine| {
+            !trigger_runs(engine).is_empty()
+        })
+        .await;
+    let sent = trigger_runs(&engine);
+    assert_eq!(sent.len(), 1, "only the control reached the wire: {sent:?}");
+    assert_eq!(sent[0].trigger_opts.len(), 1);
+    assert_eq!(
+        sent[0].trigger_opts[0].child_key.as_deref(),
+        Some("only-one"),
+    );
+    // The refused call claimed no child index either: the control is the first.
+    assert_eq!(sent[0].trigger_opts[0].child_index, Some(0));
 
     running.stop().await.expect("the worker stops cleanly");
 }
