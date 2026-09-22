@@ -1,7 +1,7 @@
 //! A long-running handler: it periodically extends its own timeout with
 //! `Context::refresh_timeout`, reports progress with `Context::log` and
 //! `Context::put_stream`, and watches `Context::cancelled()` in a `select!`
-//! so it stops promptly if the engine cancels the run.
+//! so it stops promptly if the run is cancelled.
 //!
 //! Run it the normal way and it sits there, registered and waiting, until you
 //! stop it with Ctrl-C:
@@ -10,12 +10,22 @@
 //!
 //! While it is up, trigger a run of the `crunch` task from another terminal
 //! (or the Hatchet dashboard) and watch its logs and progress stream appear
-//! there; cancelling that run from the dashboard is what proves
-//! `ctx.cancelled()` fires — a handler has no other way to learn it happened.
+//! there; cancelling that run — from another process via
+//! `client.runs().cancel([run_id])` or `handle.cancel()`, or from the
+//! dashboard — is what proves `ctx.cancelled()` fires. A handler has no other
+//! way to learn a cancellation happened.
 //!
 //! For a bounded demonstration that needs no dashboard, set
-//! `LONG_RUNNING_ONE_SHOT=1`: the example then also triggers one short run
-//! itself, waits for it to finish, and exits.
+//! `LONG_RUNNING_ONE_SHOT=1`: the example then triggers a longer run itself,
+//! waits for it to complete two iterations, and cancels it from the client
+//! side with `handle.cancel()` — the public API this crate gives an
+//! application, rather than the generated `AdminServiceClient` an
+//! integration test would reach for. The run then ends as
+//! `Error::RunCancelled`, **not a failure**: the engine records a cancelled
+//! task with an error it never filled in and no output, and this SDK reports
+//! that shape as its own error variant precisely so a caller can tell "someone
+//! stopped this on purpose" apart from "this task failed" — retrying a
+//! cancellation would undo the very thing that was asked for.
 //!
 //!     LONG_RUNNING_ONE_SHOT=1 cargo run -p hatchet-client --example long_running
 
@@ -63,7 +73,7 @@ async fn crunch(ctx: Context, input: Job) -> Result<Progress, TaskError> {
 
         tokio::select! {
             () = ctx.cancelled() => {
-                return Err(TaskError::new("cancelled from the dashboard"));
+                return Err(TaskError::new("cancelled"));
             }
             () = tokio::time::sleep(STEP) => {}
         }
@@ -91,15 +101,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if std::env::var("LONG_RUNNING_ONE_SHOT").is_ok() {
         let running = tokio::spawn(worker.run());
-        let result = crunch_task
-            .run(&client, &Job { iterations: 3 }, RunOpts::default())
-            .await;
+
+        // Ten iterations so there is plenty of run left when the cancel
+        // lands; `run_no_wait` hands back a handle instead of waiting, which
+        // is what lets this process cancel the run instead of just watching
+        // it finish.
+        let handle = crunch_task
+            .run_no_wait(&client, &Job { iterations: 10 }, RunOpts::default())
+            .await?;
+
+        // Let it report two iterations of progress, then stop it — the
+        // public API for that, not the generated `AdminServiceClient` an
+        // integration test reaches for.
+        tokio::time::sleep(STEP * 3).await;
+        handle.cancel().await?;
+        let result = handle.result().await;
 
         shutdown.shutdown();
         running.await??;
 
-        let progress = result?;
-        println!("one-shot run completed {} iteration(s)", progress.completed);
+        match result {
+            Err(hatchet_client::Error::RunCancelled { run_id, .. }) => {
+                println!(
+                    "one-shot run {run_id} ended as Error::RunCancelled: cancelled from \
+                     the client side, not a failure"
+                );
+            }
+            Ok(progress) => {
+                println!(
+                    "one-shot run somehow completed {} iteration(s) before the cancel landed",
+                    progress.completed
+                );
+            }
+            Err(other) => return Err(other.into()),
+        }
     } else {
         println!(
             "waiting for work; trigger a run of `crunch` (by name, or from the dashboard), \

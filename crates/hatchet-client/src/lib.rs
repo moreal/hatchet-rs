@@ -11,9 +11,15 @@
 //! ([`Idempotency`]), static and dynamic (CEL) rate limits ([`RateLimit`])
 //! including upserting a tenant-wide limit ([`Client::rate_limits`]), sticky
 //! child runs ([`RunOpts::sticky`]), and a switch to turn gzip
-//! compression off ([`ClientBuilder::gzip`]). Durable tasks and the REST
-//! management API are not implemented; the repository's README lists the
-//! whole roadmap and the differences from the official Go SDK.
+//! compression off ([`ClientBuilder::gzip`]). Also here: run control over
+//! gRPC — [`Client::runs`] cancels, replays and inspects a run by id or by
+//! [`TasksFilter`], and [`RunHandle::cancel`]/[`WorkflowRunHandle::cancel`]
+//! stop the run a handle names, with a cancelled run reported to a waiter as
+//! its own error ([`Error::RunCancelled`]) rather than an empty-message
+//! failure. Durable tasks are not implemented, and neither is the REST
+//! management API — but run control does not need it, since cancelling,
+//! replaying and inspecting a run are all gRPC here; the repository's README
+//! lists the whole roadmap and the differences from the official Go SDK.
 //!
 //! The oldest engine this SDK works with is [`MIN_ENGINE_VERSION`].
 //!

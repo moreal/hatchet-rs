@@ -132,15 +132,20 @@ second one behind the first instead of failing it)
 ```sh
 LONG_RUNNING_ONE_SHOT=1 cargo run -p hatchet-client --example long_running
 ```
-Expected final line: `one-shot run completed 3 iteration(s)`
+Expected final line (the run id printed on it is different every run):
+`one-shot run <run id> ended as Error::RunCancelled: cancelled from the client side, not a failure`
+(the example triggers a ten-iteration run with `run_no_wait`, lets it report
+two iterations of progress, then cancels it from the client side with
+`handle.cancel()`)
 
 Without `LONG_RUNNING_ONE_SHOT`, `long_running` instead registers its worker
 and sits there — trigger a run of its `crunch` task by hand (from another
 terminal, or the Hatchet dashboard at the engine's `SERVER_URL`) and watch its
-logs and progress stream appear there; cancelling that run from the dashboard
-is what exercises `Context::cancelled()`. `Ctrl-C` (or a second `Ctrl-C`, if
-you are not willing to wait out a run still in flight) stops the worker
-either way.
+logs and progress stream appear there; cancelling that run — from another
+process via `client.runs().cancel([run_id])`/`handle.cancel()`, or from the
+dashboard — is what exercises `Context::cancelled()`. `Ctrl-C` (or a second
+`Ctrl-C`, if you are not willing to wait out a run still in flight) stops the
+worker either way.
 
 ## 5. Clean up
 

@@ -15,6 +15,18 @@ use crate::runs::filter::RunStatus;
 /// a [`WorkflowResult`](crate::WorkflowResult), which only exists for a run
 /// this process waited for, this can be asked for at any time — including
 /// for a run started by another process, or one that is still going.
+///
+/// ```no_run
+/// # use hatchet_client::{Client, Task};
+/// # async fn example(client: &Client, publish: &Task<(), ()>) -> hatchet_client::Result<()> {
+/// let details = client.runs().details("some-run-id").await?;
+/// println!("{}: done={}", details.status(), details.is_done());
+/// if let Some(task) = details.task(publish) {
+///     println!("{}: {:?}", task.name(), task.error());
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct RunDetails {
     run_id: String,
@@ -35,6 +47,18 @@ pub struct RunDetails {
 }
 
 /// What the engine knows about one task of a run.
+///
+/// Get one from [`RunDetails::task`], [`RunDetails::task_by_name`] or
+/// [`RunDetails::tasks`].
+///
+/// ```no_run
+/// # use hatchet_client::RunDetails;
+/// # fn example(details: &RunDetails) {
+/// for (name, task) in details.tasks() {
+///     println!("{name}: {} (evicted: {})", task.status(), task.is_evicted());
+/// }
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct TaskRunDetail {
     external_id: String,

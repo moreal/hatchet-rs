@@ -19,9 +19,11 @@ each crate's own README.
   graceful shutdown waits for in-flight tasks (Python behaviour); per-task
   desired worker labels are supported (Go's v1 task options have them only per run); registered workflow names are
   lowercased (Go and Python lowercase only the action id), so triggers must go
-  through the same name function; and `Workflow::on_success` follows Python
+  through the same name function; `Workflow::on_success` follows Python
   (an ordinary task parented on every leaf), because the wire has no
-  `on_success_task` field and Go has no equivalent.
+  `on_success_task` field and Go has no equivalent; and a non-credential fatal
+  stream error drains the runs in flight (`WorkerBuilder::stream_error_drain`,
+  default 30 s) instead of dropping them, which is what Go does.
 - Documentation states only what the code does. Anything called "verified
   against a real engine" must have an integration test behind it; say so
   explicitly where something was *not* verified.
@@ -112,6 +114,12 @@ out to `libc::kill` to check whether an owner is still alive).
   either supported engine, and a sibling's start is at the engine's mercy
   (0.4 s to 12 s into the same run), so a gap between two arrivals says
   nothing.
+- **A `TasksFilter::statuses` narrowing races the engine's own run-status
+  bookkeeping**, which lags behind the handler: a handler that has visibly
+  started (mpsc-observed) does not prove the engine's own status row has
+  caught up to `RUNNING` yet. A test that needs to narrow a filter to one run
+  it just triggered should use `additional_metadata` (a unique tag per test),
+  not `statuses`.
 
 ## Changelog
 

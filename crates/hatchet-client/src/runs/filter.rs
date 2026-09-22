@@ -18,6 +18,16 @@ use crate::error::{Error, Result};
 /// reported as [`Error::UnknownRunStatus`](crate::Error::UnknownRunStatus)
 /// rather than quietly rounded to `Queued`, which is what the official Go
 /// SDK does (`pkg/client/admin.go:136-137`).
+///
+/// ```
+/// use hatchet_client::RunStatus;
+///
+/// let status = RunStatus::Running;
+/// match status {
+///     RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled => println!("done"),
+///     _ => println!("not done yet: {status}"),
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum RunStatus {

@@ -290,7 +290,9 @@ impl ClientBuilder { pub fn gzip(self, enabled: bool) -> Self; }   // 기본 tru
 
 ---
 
-## P4. 실행 제어 — 공개 취소·재실행 API, 실행 조회, 스트림 오류 경로 좁히기
+## P4. 실행 제어 — 공개 취소·재실행 API, 실행 조회, 스트림 오류 경로 좁히기 — **완료 (2026-09-22)**
+
+> 합격 기준 1–7 전부 통과(기준 4·5는 v0.80.0·v0.107.0 양쪽 실제 엔진, 기준 6은 두 버전 모두 게이트 없이 같은 결과). 계획과 달라진 점: (1) 계획의 `Client::runs()`는 내부 리스너 접근자였던 이름과 충돌해 그것을 `Client::run_listener()`로 옮기고 새 공개 `Client::runs()`가 `RunsClient`를 돌려준다. (2) `RunsClient`는 계획의 `RunsClient<'a>(&'a Client)`가 아니라 `Client`를 복제해 들고 있는 값 타입이다 — `src/rate_limits.rs`의 `RateLimitsClient`와 같은 모양이고, 수명 매개변수가 API 표면에 새지 않는다. (3) `RunHandle`/`WorkflowRunHandle`도 같은 이유로 이제 `Client`를 들고 있다(빌린 구독이 아니라): `cancel()`을 스스로 해내려면 필요했고, 핸들이 만든 클라이언트보다 오래 살아남을 수 있게 됐다(깨는 변경, 아래 참조). (4) `RunStatus`는 `#[non_exhaustive]`이고, 이 SDK가 모르는 상태값은 Go처럼 `QUEUED`로 뭉개지 않고 `Error::UnknownRunStatus`로 보고한다. (5) `GetRunDetailsResponse.task_runs`의 맵 키는 proto 주석이 말하는 "작업 실행의 external id"가 아니라 **readable id**였다(Go·Python 구현이 실제로 그렇게 읽는 것과 일치) — `RunDetails`는 맵 키를 신뢰하지 않고 각 값의 `readable_id` 필드로 다시 색인한다. (6) `TasksFilter`의 실제 인코딩은 스파이크로 확정했다: `statuses`는 proto 열거형 이름 그대로(대문자), `additional_metadata`는 `"key:value"` 쌍(Python의 REST 필터와 같은 인코딩), `since`/`until`은 필수가 아니라 선택(생략 = 전 기간) — 계획의 "`since`는 필수" 가정과 다르다. `since`/`until`만 있는 필터, 또는 아무 조건도 없는 필터는 테넌트 전체를 맞히므로 `cancel_matching`/`replay_matching`은 `statuses`·`workflow_ids`·`additional_metadata` 중 하나도 없으면 보내기 전에 거부한다(이 SDK만의 규칙 — 공식 SDK는 이렇게 막지 않는다). (7) `Error::RunCancelled`의 판정 근거는 상태 필드가 아니라 결과 스트림 행의 **모양**이다: `error`가 엔진이 채우지 않은 빈 문자열이고 `output`이 없는 행이 하나라도 있고, 실제로 실패한 행이 하나도 없으면 취소로 본다(워크플로 실행 id로 취소하면 이미 성공한 작업에도 빈 오류 행이 하나 더 붙기 때문에 "빈 오류"만으로는 부족하다). (8) 드레인 정책의 경계는 인증 계열(`Unauthenticated`·`PermissionDenied`)만 즉시 중단이고, 그 외 모든 Fatal(`InvalidArgument`·`FailedPrecondition`·`NotFound`·`Unimplemented`·10회 연속 무진전) 은 `Unsubscribe`를 먼저 보낸 뒤 heartbeat를 유지하며 `stream_error_drain`(기본 30초)만큼 기다린다 — Go와의 의도적 차이로 README·AGENTS.md에 기록했다. (9) `GetRunDetails`는 v0.80.0에도 있어 버전 게이트가 필요 없었다(계획은 필요할 수 있다고 봤다) — `Unimplemented` 번역 코드만 방어적으로 남겼다. (10) 실효 기본 실행 제한 시간은 두 엔진 모두 **5분까지 관찰상 제한 없음**(70초·5분 실행이 모두 끝까지 돌았다)으로 측정해 문서화했다 — 그보다 긴 경계는 재지 않았다. 이월 세 건(치명적 스트림 오류 경로·`release_slot` 재확인·실효 기본 제한 시간)과 공개 취소 API·취소된 실행의 오류 변형·CANCEL 조건의 실행 중 중단 여부까지 총 여섯 항목이 `carryover.md`에서 닫혔다.
 
 ### 목표
 MVP에서 "생성된 gRPC 클라이언트를 직접 쓰라"고 남겨 둔 취소를 공개 API로 만들고, 같은 서비스에 있는 재실행·조회도 함께 연다. 동시에 이월된 워커 오류 정책 두 건을 정리한다.
@@ -900,18 +902,18 @@ SDK 쪽 스팬 생성·traceparent 전파는 엔진 버전과 무관하다. 엔�
 | 14 | REST: crons, schedules | 로드맵 6 | **P9** | gRPC `ScheduleWorkflow`도 있지만 **Go가 REST를 쓰므로 REST를 따른다**. |
 | 15 | REST: workers, filters, webhooks, logs, metrics, rate limits, tenant | 로드맵 6 | **P9** | Go `features/*`가 부르는 37개 오퍼레이션이 범위. |
 | 16 | REST 생성 전략·크레이트 배치·TLS·base URL·테스트 접근 | 로드맵 6 | **P9** | **직접 작성한 reqwest 클라이언트 + `xtask check-rest` 검증**. 새 크레이트 `hatchet-rest`, `hatchet-client`의 `rest` feature로 연결. base URL은 명시 > 환경변수 > 토큰 클레임. 통합 테스트는 하네스의 8888 매핑 포트. |
-| 17 | 공개 취소 API | 로드맵 6 / 이월 | **P4** | `/v1.AdminService/CancelTasks`(gRPC **존재**). `RunHandle::cancel()`도. |
+| 17 | 공개 취소 API | 로드맵 6 / 이월 | **P4** | `/v1.AdminService/CancelTasks`(gRPC **존재**). `RunHandle::cancel()`도. **P4 완료.** |
 | 18 | 실행 출력 스트림 구독 | 로드맵 7 | **P5** | `SubscribeToWorkflowEvents` + `event_index` 재정렬 + `hangup`. |
 | 19 | OpenTelemetry | 로드맵 8 | **P10** | 선택 feature `otel`. 스팬 이름·속성은 Go와 동일, traceparent는 `additional_metadata["traceparent"]`. |
 | 20 | 구버전 엔진(<v0.80.0): `Listen` v1, 레거시 `slots`, `START_GET_GROUP_KEY` | 로드맵 9 | **P11 — 대표 결정 필요** | **권고: 선택 A**(폴백과 `slots`만, 미검증 표기). `START_GET_GROUP_KEY`와 v0 등록 경로는 하지 않기를 권고. |
 | 21 | gzip 끄기 | 로드맵 10 | **P3** | 공식 이름은 **설정 필드 `DisableGzipCompression`**이고 **환경변수는 존재하지 않는다**(Go/Python/TS 전수 grep). `ClientBuilder::gzip(bool)` + 새 환경변수 `HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION`. |
-| 22 | 치명적 스트림 오류 경로 좁히기 | 이월 | **P4** | 분류표는 유지, 인증 계열만 즉시 중단·나머지는 제한 드레인. Go와의 의도적 차이로 기록. |
+| 22 | 치명적 스트림 오류 경로 좁히기 | 이월 | **P4** | 분류표는 유지, 인증 계열만 즉시 중단·나머지는 제한 드레인. Go와의 의도적 차이로 기록. **P4 완료.** |
 | 23 | 대소문자 구분 상호운용 확인(공식 SDK 컨테이너) | 이월 | **P1** | Python SDK 컨테이너를 통합 하네스에 추가. 결과를 README "Differences" 3번에 반영. |
-| 24 | 실효 기본 실행 제한 시간 측정 | 이월 | **P4** | 70초·5분 두 번 측정해 문서화. |
+| 24 | 실효 기본 실행 제한 시간 측정 | 이월 | **P4** | 70초·5분 두 번 측정해 문서화. **P4 완료**: 두 엔진 모두 5분까지 제한 없음(그보다 긴 경계는 미실측). |
 | 25 | 단독 작업의 워크플로 수준 동시성 | 이월 | **P1** | `TaskBuilder::workflow_concurrency` → `concurrency_arr`. |
 | 26 | `/v1.V1Dispatcher/…` 경로 테스트 | 이월 | **P6** | `crates/hatchet-proto/tests/grpc_paths.rs`에 세 경로 추가. |
 | 27 | `Workflow::task`가 `Task`를 값으로 가져감 | 이월 | **P1** | `&Task`로 변경(**깨는 변경**, Sacho 조각에 before/after). |
-| 28 | `release_slot` 재확인 | 이월 | **P4** | v0.107.0에서 재측정. 결과가 같으면 문서 유지하고 carryover에서 삭제. |
+| 28 | `release_slot` 재확인 | 이월 | **P4** | v0.107.0에서 재측정. 결과가 같으면 문서 유지하고 carryover에서 삭제. **P4 완료**: 관찰 동일, carryover에서 한 줄 재확인으로 축약. |
 | 29 | "언제든" 유지보수자 항목 4건(`xtask` 부분 상태, `TempDir`, `protoc-bin-vendored` 호스트, `Client::new`의 동기 I/O) | 이월 | **보류 — 낮은 우선순위** | 각 단계에서 해당 파일을 건드릴 때 곁다리로 처리한다. 앞의 둘은 P9(`xtask`에 `check-rest` 추가)에서, `Client::new`의 동기 I/O는 P9(REST 클라이언트도 TLS 자료를 읽는다)에서 같이 본다. 단독 단계를 만들지 않는다. |
 
 ### 이 계획에서 **하지 않기로** 한 것
