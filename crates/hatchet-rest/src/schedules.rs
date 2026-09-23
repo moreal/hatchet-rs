@@ -10,13 +10,12 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::runs::{call_json, call_unit, metadata_pairs, push_all};
 use crate::time::{deserialize, deserialize_option, format_rfc3339};
-use crate::transport::Query;
-use crate::types::string_enum;
+use crate::transport::{Query, metadata_pairs};
+use crate::types::{SortDirection, string_enum};
 use crate::{
-    Error, JsonObject, Operation, Page, ResourceMeta, RestClient, Result, SortDirection,
-    TriggerOpts, TriggerOrigin,
+    Error, JsonObject, Operation, Page, ResourceMeta, RestClient, Result, TriggerOpts,
+    TriggerOrigin,
 };
 
 string_enum! {
@@ -209,8 +208,8 @@ impl ScheduleListQuery {
             self.parent_workflow_run_id.as_deref(),
         );
         query.push_opt("parentStepRunId", self.parent_step_run_id.as_deref());
-        push_all(&mut query, "additionalMetadata", &self.additional_metadata);
-        push_all(&mut query, "statuses", &self.statuses);
+        query.push_all("additionalMetadata", &self.additional_metadata);
+        query.push_all("statuses", &self.statuses);
         query
     }
 }
@@ -279,13 +278,10 @@ impl SchedulesApi<'_> {
             priority,
         };
         let workflow = self.client.workflow_name(workflow);
-        call_json(
-            &self.client.inner,
-            Operation::ScheduledWorkflowRunCreate,
-            &[&workflow],
-            &body,
-        )
-        .await
+        self.client
+            .inner
+            .call_json(Operation::ScheduledWorkflowRunCreate, &[&workflow], &body)
+            .await
     }
 
     /// Lists scheduled runs (`workflow-scheduled:list`).
@@ -337,12 +333,10 @@ impl SchedulesApi<'_> {
     /// [`Error::InvalidArgument`] for an empty id, before anything is sent;
     /// otherwise as for any call (see [`Error`]).
     pub async fn delete(&self, id: &str) -> Result<()> {
-        call_unit(
-            &self.client.inner,
-            Operation::WorkflowScheduledDelete,
-            &[id],
-        )
-        .await
+        self.client
+            .inner
+            .call_unit(Operation::WorkflowScheduledDelete, &[id])
+            .await
     }
 }
 

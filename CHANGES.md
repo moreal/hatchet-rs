@@ -370,6 +370,16 @@ To be released.
     accepts everything, which is moot since it ignores idempotency
     altogether.
 
+ -  New `rest` cargo feature, off by default: `Client::rest()` returns a
+    `hatchet_rest::RestClient` for the REST management API, built from the
+    client's own configuration — the same token, tenant, namespace, server
+    URL and root CA file — and cached in the client. It returns a `Result`
+    because a configuration the gRPC side accepts can still be unusable for
+    REST (a server URL that is not `http://` or `https://`, say).
+    `hatchet_client::hatchet_rest` re-exports the crate. The `tls-*`
+    features are forwarded to it, so one TLS stack is linked. Without the
+    feature, `hatchet-client` links no HTTP client.
+
  -  `RateLimitDuration` (`Second`..`Year`) and `RateLimit::dynamic(key_expr)`
     with `.units_expr(..)`, `.limit_expr(..)` and `.duration(..)`: a rate
     limit whose key (and optionally units and allowance) is computed per run
@@ -992,6 +1002,7 @@ To be released.
     `hatchet-client` worker reports no language. Whether `pause` actually
     turns a worker `PAUSED` has not been verified against a real engine.
  -  `RestClient::metrics()`: `workflow(id, WorkflowMetricsQuery)`,
-    `queue(QueueMetricsQuery)` and `task_queue()`. Both supported engines
-    refuse `queue` as deprecated (`Error::Api`, HTTP 400); `task_queue` is
-    the one that answers.
+    `queue(QueueMetricsQuery)` and `task_queue()`;
+    `WorkflowMetricsQuery::status` takes a `WorkflowRunStatus`. Both supported
+    engines refuse `queue` as deprecated (`Error::Api`, HTTP 400); `task_queue`
+    is the one that answers.

@@ -4,21 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::transport::Query;
-use crate::workers::send_json;
+use crate::types::to_object;
 use crate::{Error, JsonObject, Operation, Page, ResourceMeta, RestClient, Result};
-
-/// `value` as a JSON object, or why it is not one. Shared by the filter
-/// payload, the webhook static payload and the CEL input.
-pub(crate) fn to_object(
-    value: &impl Serialize,
-    what: &str,
-) -> std::result::Result<JsonObject, String> {
-    match serde_json::to_value(value) {
-        Ok(serde_json::Value::Object(object)) => Ok(object),
-        Ok(other) => Err(format!("{what} must be a JSON object, not {other}")),
-        Err(error) => Err(format!("{what} could not be serialized: {error}")),
-    }
-}
 
 /// A filter (`V1Filter`).
 #[derive(Clone, Debug, Deserialize)]
@@ -181,12 +168,8 @@ impl FilterListQuery {
         let mut query = Query::new();
         query.push_opt("offset", self.offset);
         query.push_opt("limit", self.limit);
-        for id in &self.workflow_ids {
-            query.push("workflowIds", id);
-        }
-        for scope in &self.scopes {
-            query.push("scopes", scope);
-        }
+        query.push_all("workflowIds", &self.workflow_ids);
+        query.push_all("scopes", &self.scopes);
         query
     }
 }
@@ -268,7 +251,10 @@ impl FiltersApi<'_> {
             expression: &spec.expression,
             payload,
         };
-        send_json(self.client, Operation::V1FilterCreate, &[], &body).await
+        self.client
+            .inner
+            .call_json(Operation::V1FilterCreate, &[], &body)
+            .await
     }
 
     /// Changes a filter (`v1-filter:update`) and returns it as it now is.
@@ -287,13 +273,10 @@ impl FiltersApi<'_> {
                 "a filter update must change something".into(),
             ));
         }
-        send_json(
-            self.client,
-            Operation::V1FilterUpdate,
-            &[filter_id],
-            &update,
-        )
-        .await
+        self.client
+            .inner
+            .call_json(Operation::V1FilterUpdate, &[filter_id], &update)
+            .await
     }
 
     /// Deletes a filter and returns what was deleted (`v1-filter:delete`):

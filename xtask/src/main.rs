@@ -1,5 +1,7 @@
 mod check_rest;
 mod codegen;
+#[cfg(test)]
+mod dependency_tree;
 mod package_files;
 mod vendor;
 

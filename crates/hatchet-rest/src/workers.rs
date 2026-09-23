@@ -4,12 +4,11 @@
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::transport::Query;
+use crate::transport::{Query, metadata_pairs};
 use crate::types::string_enum;
-use crate::{Error, JsonObject, Operation, Page, ResourceMeta, RestClient, Result};
+use crate::{JsonObject, Operation, Page, ResourceMeta, RestClient, Result};
 
 string_enum! {
     /// A worker's state (`WorkerStatus`).
@@ -118,10 +117,10 @@ pub struct Worker {
     #[serde(default)]
     pub status: Option<WorkerStatus>,
     /// Its last heartbeat.
-    #[serde(default, deserialize_with = "deserialize_option_time")]
+    #[serde(default, deserialize_with = "crate::time::deserialize_option")]
     pub last_heartbeat_at: Option<SystemTime>,
     /// When its action listener last connected.
-    #[serde(default, deserialize_with = "deserialize_option_time")]
+    #[serde(default, deserialize_with = "crate::time::deserialize_option")]
     pub last_listener_established: Option<SystemTime>,
     /// The action ids it takes.
     #[serde(default)]
@@ -190,11 +189,7 @@ impl WorkerListQuery {
         mut self,
         pairs: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
-        self.labels.extend(
-            pairs
-                .into_iter()
-                .map(|(key, value)| format!("{}:{}", key.as_ref(), value.as_ref())),
-        );
+        self.labels.extend(metadata_pairs(pairs));
         self
     }
 
@@ -209,12 +204,8 @@ impl WorkerListQuery {
         let mut query = Query::new();
         query.push_opt("offset", self.offset);
         query.push_opt("limit", self.limit);
-        for status in &self.statuses {
-            query.push("statuses", status);
-        }
-        for label in &self.labels {
-            query.push("labels", label);
-        }
+        query.push_all("statuses", &self.statuses);
+        query.push_all("labels", &self.labels);
         query.push_opt("includeOperators", self.include_operators);
         query
     }
@@ -258,7 +249,7 @@ impl WorkersApi<'_> {
     ///
     /// # Errors
     ///
-    /// As for any call; see [`Error`].
+    /// As for any call; see [`Error`](crate::Error).
     pub async fn list(&self, query: WorkerListQuery) -> Result<Page<Worker>> {
         self.client
             .inner
@@ -270,9 +261,9 @@ impl WorkersApi<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] for an id the engine does not know (both
+    /// [`Error::NotFound`](crate::Error::NotFound) for an id the engine does not know (both
     /// supported engines answer `404` `{"message":"not found"}`);
-    /// [`Error::InvalidArgument`] for an empty id; otherwise as for any
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for an empty id; otherwise as for any
     /// call.
     pub async fn get(&self, worker_id: &str) -> Result<Worker> {
         self.client
@@ -317,59 +308,15 @@ impl WorkersApi<'_> {
     }
 
     async fn set_paused(&self, worker_id: &str, is_paused: bool) -> Result<Worker> {
-        send_json(
-            self.client,
-            Operation::WorkerUpdate,
-            &[worker_id],
-            &UpdateBody { is_paused },
-        )
-        .await
+        self.client
+            .inner
+            .call_json(
+                Operation::WorkerUpdate,
+                &[worker_id],
+                &UpdateBody { is_paused },
+            )
+            .await
     }
-}
-
-/// Sends `operation` with `body` as JSON and decodes its 2xx answer (an
-/// empty one reads as JSON `null`). Shared by the bundles with a request
-/// body: workers, filters, webhooks, CEL.
-pub(crate) async fn send_json<T: DeserializeOwned>(
-    client: &RestClient,
-    operation: Operation,
-    args: &[&str],
-    body: &impl Serialize,
-) -> Result<T> {
-    let body = serde_json::to_vec(body).map_err(|source| Error::Json { operation, source })?;
-    let bytes = client
-        .inner
-        .send(operation, args, Query::new(), Some(body))
-        .await?;
-    let bytes = if bytes.iter().all(u8::is_ascii_whitespace) {
-        b"null".as_slice()
-    } else {
-        bytes.as_slice()
-    };
-    serde_json::from_slice(bytes).map_err(|source| Error::Json { operation, source })
-}
-
-/// An optional RFC 3339 timestamp: absent, `null`, `""` and Go's zero time
-/// (`0001-01-01T00:00:00Z`, which the engine sends for a timestamp nobody
-/// set) all read as `None`. A private copy of `time::deserialize_option`,
-/// which is test-only at this bundle's base commit; drop it for that one
-/// once the runs bundle makes it a library item.
-fn deserialize_option_time<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<SystemTime>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error as _;
-    let Some(text) = Option::<String>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    if text.is_empty() || text.starts_with("0001-01-01T00:00:00") {
-        return Ok(None);
-    }
-    crate::time::parse_rfc3339(&text)
-        .map(Some)
-        .ok_or_else(|| D::Error::custom(format!("not an RFC 3339 timestamp: {text:?}")))
 }
 
 #[cfg(test)]

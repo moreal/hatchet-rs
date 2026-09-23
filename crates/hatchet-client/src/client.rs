@@ -71,6 +71,9 @@ struct Inner {
     /// ends the listener's task. A clone of the service handle cannot tell
     /// the listener that: the channel it wraps stays perfectly usable.
     _stop: DropGuard,
+    /// The REST client, built on first use by [`Client::rest`].
+    #[cfg(feature = "rest")]
+    rest: std::sync::OnceLock<hatchet_rest::RestClient>,
 }
 
 impl fmt::Debug for Client {
@@ -145,6 +148,8 @@ impl Client {
                 service,
                 runs,
                 _stop: stop.drop_guard(),
+                #[cfg(feature = "rest")]
+                rest: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -314,6 +319,64 @@ fn subscribing(
                 .into_inner();
             Ok(Box::pin(events) as RunEventStream)
         })
+    }
+}
+
+#[cfg(feature = "rest")]
+impl Client {
+    /// A client for Hatchet's REST management API (the `hatchet-rest`
+    /// crate, re-exported as [`hatchet_rest`](crate::hatchet_rest)), built
+    /// from this client's resolved configuration: the same token, tenant,
+    /// namespace, server URL (explicit, `HATCHET_CLIENT_SERVER_URL`, or the
+    /// token's claim) and root CA file. The [`TlsStrategy`](crate::TlsStrategy)
+    /// does not apply to it: the server URL's scheme decides, and the root CA
+    /// file is used only for an `https://` URL. Needs the `rest` feature.
+    ///
+    /// Built on the first successful call and cached in this client (and its
+    /// clones); later calls hand out a clone of it, which shares its
+    /// connection pool.
+    ///
+    /// Part of what the REST API does, this crate already does over gRPC —
+    /// [`Client::runs`]' cancel, replay and details, and
+    /// [`Client::rate_limits`]' upsert. The REST client is for the rest:
+    /// listing runs, logs, crons, scheduled runs, workers, workflows,
+    /// filters, webhooks and metrics.
+    ///
+    /// ```no_run
+    /// # async fn example(client: hatchet_client::Client) -> Result<(), Box<dyn std::error::Error>> {
+    /// let workers = client.rest()?.workers().list(Default::default()).await?;
+    /// for worker in workers.rows {
+    ///     println!("{} {:?}", worker.name, worker.status);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`RestClientBuilder::build`](hatchet_rest::RestClientBuilder::build).
+    /// The gRPC configuration being complete does not make the REST one
+    /// usable: a server URL that is not `http://` or `https://`, an
+    /// `https://` one in a build with no crypto provider or root store, or
+    /// an unreadable root CA file fail here, not at [`Client::new`]. A failed
+    /// build is not cached; the next call tries again.
+    pub fn rest(&self) -> hatchet_rest::Result<hatchet_rest::RestClient> {
+        if let Some(rest) = self.inner.rest.get() {
+            return Ok(rest.clone());
+        }
+        let config = &self.inner.config;
+        let mut builder = hatchet_rest::RestClient::builder()
+            .token(config.token())
+            .server_url(config.server_url())
+            .tenant_id(config.tenant_id())
+            .namespace(config.namespace());
+        if let Some(path) = config.tls_root_ca_file() {
+            builder = builder.tls_root_ca_file(path);
+        }
+        let rest = builder.build()?;
+        // Two first calls racing each build one; the first stored wins and
+        // both hand out that one.
+        Ok(self.inner.rest.get_or_init(|| rest).clone())
     }
 }
 

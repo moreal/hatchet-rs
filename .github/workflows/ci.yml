@@ -45,6 +45,15 @@ jobs:
           - "--no-default-features"
           - "--no-default-features --features tls-ring"
           - "--no-default-features --features tls-aws-lc,tls-webpki-roots"
+        # hatchet-client's `rest` feature, on the default TLS, on none, and on
+        # the aws-lc choice it must forward to hatchet-rest.
+        include:
+          - crate: hatchet-client
+            features: "--features rest"
+          - crate: hatchet-client
+            features: "--no-default-features --features rest"
+          - crate: hatchet-client
+            features: "--no-default-features --features rest,tls-aws-lc,tls-webpki-roots"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -777,6 +777,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "hatchet-proto",
+ "hatchet-rest",
  "hatchet-testkit",
  "prost",
  "rand 0.9.5",

@@ -7,8 +7,13 @@
 //! built to call exactly the 37 REST operations the official Go SDK's feature
 //! clients call; [`Operation::ALL`] lists them.
 //!
-//! This release sends two of them: [`RestClient::tenant`] and
-//! [`RestClient::rate_limits`].
+//! Each one is sent by a method of a bundle [`RestClient`] hands out —
+//! [`runs`](RestClient::runs), [`logs`](RestClient::logs),
+//! [`crons`](RestClient::crons), [`schedules`](RestClient::schedules),
+//! [`workflows`](RestClient::workflows), [`workers`](RestClient::workers),
+//! [`metrics`](RestClient::metrics), [`rate_limits`](RestClient::rate_limits),
+//! [`tenant`](RestClient::tenant), [`filters`](RestClient::filters),
+//! [`webhooks`](RestClient::webhooks) and [`cel`](RestClient::cel).
 //!
 //! ```no_run
 //! # async fn example() -> hatchet_rest::Result<()> {
@@ -75,14 +80,14 @@ pub use rate_limits::{
 pub use routes::{Method, Operation, Route};
 pub use runs::{
     DurableBranch, MetadataOperator, RunKind, RunListQuery, RunSelector, RunningFilter, RunsApi,
-    SortDirection, TaskEvent, TaskFilter, TaskStatus, TaskSummary, WorkflowRun, WorkflowRunDetails,
+    TaskEvent, TaskFilter, TaskStatus, TaskSummary, WorkflowRun, WorkflowRunDetails,
 };
 pub use schedules::{
     ScheduleListQuery, ScheduleOrderBy, ScheduledRun, ScheduledRunStatus, SchedulesApi,
     WorkflowRunStatus,
 };
 pub use tenant::{Tenant, TenantApi, TenantEnvironment, TenantVersion};
-pub use types::{JsonObject, Page, Pagination, ResourceMeta};
+pub use types::{JsonObject, Page, Pagination, ResourceMeta, SortDirection};
 pub use webhooks::{
     HmacAlgorithm, HmacEncoding, Webhook, WebhookAuth, WebhookAuthType, WebhookListQuery,
     WebhookSource, WebhookSpec, WebhookUpdate, WebhooksApi,
@@ -175,5 +180,123 @@ impl RestClient {
     /// Rate limits (`rate-limit:list`).
     pub fn rate_limits(&self) -> RateLimitsApi<'_> {
         RateLimitsApi { client: self }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Operation;
+
+    /// Every bundle's source, without its tests.
+    const BUNDLES: &[(&str, &str)] = &[
+        ("runs", include_str!("runs.rs")),
+        ("logs", include_str!("logs.rs")),
+        ("crons", include_str!("crons.rs")),
+        ("schedules", include_str!("schedules.rs")),
+        ("workflows", include_str!("workflows.rs")),
+        ("workers", include_str!("workers.rs")),
+        ("metrics", include_str!("metrics.rs")),
+        ("rate_limits", include_str!("rate_limits.rs")),
+        ("tenant", include_str!("tenant.rs")),
+        ("filters", include_str!("filters.rs")),
+        ("webhooks", include_str!("webhooks.rs")),
+        ("cel", include_str!("cel.rs")),
+    ];
+
+    /// The bundle and the public method(s) that send each operation.
+    /// Exhaustive, so an operation added to the table without an entry
+    /// fails to compile.
+    fn methods_for(operation: Operation) -> (&'static str, &'static [&'static str]) {
+        match operation {
+            Operation::V1WorkflowRunGet => ("runs", &["get"]),
+            Operation::V1WorkflowRunGetStatus => ("runs", &["status"]),
+            Operation::V1WorkflowRunList => ("runs", &["list"]),
+            Operation::V1TaskCancel => ("runs", &["cancel"]),
+            Operation::V1TaskReplay => ("runs", &["replay"]),
+            Operation::V1TaskRestore => ("runs", &["restore"]),
+            Operation::V1DurableTaskBranch => ("runs", &["branch_durable_task"]),
+            Operation::V1LogLineList => ("logs", &["list"]),
+            Operation::CronWorkflowTriggerCreate => ("crons", &["create"]),
+            Operation::CronWorkflowList => ("crons", &["list"]),
+            Operation::WorkflowCronGet => ("crons", &["get"]),
+            Operation::WorkflowCronDelete => ("crons", &["delete"]),
+            Operation::ScheduledWorkflowRunCreate => ("schedules", &["create"]),
+            Operation::WorkflowScheduledList => ("schedules", &["list"]),
+            Operation::WorkflowScheduledGet => ("schedules", &["get"]),
+            Operation::WorkflowScheduledDelete => ("schedules", &["delete"]),
+            Operation::WorkerList => ("workers", &["list"]),
+            Operation::WorkerGet => ("workers", &["get"]),
+            Operation::WorkerUpdate => ("workers", &["pause", "unpause"]),
+            Operation::WorkflowList => ("workflows", &["list", "find"]),
+            Operation::WorkflowDelete => ("workflows", &["delete"]),
+            Operation::WorkflowGetMetrics => ("metrics", &["workflow"]),
+            Operation::TenantGetQueueMetrics => ("metrics", &["queue"]),
+            Operation::TenantGetStepRunQueueMetrics => ("metrics", &["task_queue"]),
+            Operation::RateLimitList => ("rate_limits", &["list"]),
+            Operation::TenantGet => ("tenant", &["get"]),
+            Operation::V1FilterList => ("filters", &["list"]),
+            Operation::V1FilterGet => ("filters", &["get"]),
+            Operation::V1FilterCreate => ("filters", &["create"]),
+            Operation::V1FilterUpdate => ("filters", &["update"]),
+            Operation::V1FilterDelete => ("filters", &["delete"]),
+            Operation::V1WebhookList => ("webhooks", &["list"]),
+            Operation::V1WebhookGet => ("webhooks", &["get"]),
+            Operation::V1WebhookCreate => ("webhooks", &["create"]),
+            Operation::V1WebhookUpdate => ("webhooks", &["update"]),
+            Operation::V1WebhookDelete => ("webhooks", &["delete"]),
+            Operation::V1CelDebug => ("cel", &["debug"]),
+        }
+    }
+
+    /// `source` up to its test module, without comment lines.
+    fn code(source: &str) -> String {
+        let library = source.split("#[cfg(test)]").next().unwrap_or(source);
+        library
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn every_operation_has_a_public_method() {
+        let lib = code(include_str!("lib.rs"));
+        let mut claimed = std::collections::HashSet::new();
+        for &operation in Operation::ALL {
+            let (bundle, methods) = methods_for(operation);
+            let variant = format!("Operation::{operation:?}");
+            // Sent from its own bundle, and from no other.
+            let senders: Vec<&str> = BUNDLES
+                .iter()
+                .filter(|(_, source)| {
+                    code(source)
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                        .any(|word| word == variant)
+                })
+                .map(|(name, _)| *name)
+                .collect();
+            assert_eq!(
+                senders,
+                [bundle],
+                "{variant} is referenced by these bundles"
+            );
+            // The bundle and its public methods exist.
+            let source = code(BUNDLES.iter().find(|(name, _)| *name == bundle).unwrap().1);
+            let accessor = format!("pub fn {bundle}(&self)");
+            assert!(
+                source.contains(&accessor) || lib.contains(&accessor),
+                "RestClient::{bundle} is missing"
+            );
+            for method in methods {
+                assert!(
+                    source.contains(&format!("pub async fn {method}(")),
+                    "{bundle}().{method} (for {variant}) is missing"
+                );
+                assert!(
+                    claimed.insert((bundle, *method)),
+                    "{bundle}().{method} is listed for two operations"
+                );
+            }
+        }
     }
 }

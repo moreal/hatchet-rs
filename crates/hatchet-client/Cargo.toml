@@ -20,16 +20,24 @@ exclude = ["tests/**"]
 default = ["tls-ring", "tls-native-roots"]
 # Crypto providers. At least one is needed for `TlsStrategy::Tls`/`Mtls`;
 # without one the crate still builds and those strategies fail at
-# `Client::new` with `Error::Config`.
-tls-ring = ["tonic/tls-ring"]
-tls-aws-lc = ["tonic/tls-aws-lc"]
-# Root stores. Native roots win when both are enabled.
-tls-native-roots = ["tonic/tls-native-roots"]
-tls-webpki-roots = ["tonic/tls-webpki-roots"]
+# `Client::new` with `Error::Config`. With `rest`, the same choice is
+# forwarded to hatchet-rest, so one TLS stack is linked.
+tls-ring = ["tonic/tls-ring", "hatchet-rest?/tls-ring"]
+tls-aws-lc = ["tonic/tls-aws-lc", "hatchet-rest?/tls-aws-lc"]
+# Root stores. Native roots win when both are enabled (for gRPC; the REST
+# client trusts the union).
+tls-native-roots = ["tonic/tls-native-roots", "hatchet-rest?/tls-native-roots"]
+tls-webpki-roots = ["tonic/tls-webpki-roots", "hatchet-rest?/tls-webpki-roots"]
+# The REST management API (the hatchet-rest crate) through `Client::rest()`.
+# Off by default: it links an HTTP client (reqwest).
+rest = ["dep:hatchet-rest"]
 
 [dependencies]
 base64.workspace = true
 hatchet-proto = { path = "../hatchet-proto", version = "0.1.0" }
+# TLS only through the `tls-*` forwarding above: its own defaults would link
+# a second crypto provider next to a `tls-aws-lc` choice.
+hatchet-rest = { path = "../hatchet-rest", version = "0.1.0", optional = true, default-features = false }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -41,12 +49,13 @@ tonic = { workspace = true, features = ["channel", "codegen", "gzip"] }
 tracing.workspace = true
 
 [dev-dependencies]
-hatchet-testkit = { path = "../hatchet-testkit" }
+hatchet-testkit = { path = "../hatchet-testkit", features = ["http"] }
 prost.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "test-util", "time"] }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 
-# The default features: one crypto provider and one root store. `--all-features`
-# would pull in aws-lc-rs (a C/cmake build) for no documentation gain.
+# The default features and `rest`: one crypto provider and one root store.
+# `--all-features` would pull in aws-lc-rs (a C/cmake build) for no
+# documentation gain.
 [package.metadata.docs.rs]
-features = ["tls-ring", "tls-native-roots"]
+features = ["tls-ring", "tls-native-roots", "rest"]

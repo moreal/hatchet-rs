@@ -10,75 +10,13 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::time::{deserialize, deserialize_option, format_rfc3339};
-use crate::transport::{Inner, Query};
+use crate::transport::{Query, metadata_pairs};
 use crate::types::string_enum;
 use crate::{Error, JsonObject, Operation, Page, ResourceMeta, RestClient, Result};
-
-// ---------------------------------------------------------------------------
-// Helpers the runs, logs, crons, schedules and workflows bundles share.
-
-string_enum! {
-    /// Sort direction of the log, cron and scheduled-run lists.
-    SortDirection {
-        /// Ascending.
-        Asc => "ASC",
-        /// Descending.
-        Desc => "DESC",
-    }
-}
-
-/// Adds `name=value` once per value: arrays go on the wire as repeated
-/// keys (`statuses=A&statuses=B`), which both supported engines accept.
-pub(crate) fn push_all<T: std::fmt::Display>(query: &mut Query, name: &'static str, values: &[T]) {
-    for value in values {
-        query.push(name, value);
-    }
-}
-
-/// Metadata pairs as the list filters take them: `"key:value"`.
-pub(crate) fn metadata_pairs<K: AsRef<str>, V: AsRef<str>>(
-    pairs: impl IntoIterator<Item = (K, V)>,
-) -> impl Iterator<Item = String> {
-    pairs
-        .into_iter()
-        .map(|(key, value)| format!("{}:{}", key.as_ref(), value.as_ref()))
-}
-
-/// Sends `operation` with `body` as its JSON body and decodes the answer;
-/// an empty answer reads as `null`.
-pub(crate) async fn call_json<T: DeserializeOwned>(
-    inner: &Inner,
-    operation: Operation,
-    args: &[&str],
-    body: &impl Serialize,
-) -> Result<T> {
-    let body = serde_json::to_vec(body).map_err(|source| Error::Json { operation, source })?;
-    let bytes = inner
-        .send(operation, args, Query::new(), Some(body))
-        .await?;
-    decode(operation, &bytes)
-}
-
-/// Sends a bodiless request whose success answer carries no body (`204`),
-/// ignoring whatever body a 2xx does carry.
-pub(crate) async fn call_unit(inner: &Inner, operation: Operation, args: &[&str]) -> Result<()> {
-    inner.send(operation, args, Query::new(), None).await?;
-    Ok(())
-}
-
-fn decode<T: DeserializeOwned>(operation: Operation, bytes: &[u8]) -> Result<T> {
-    let bytes = if bytes.iter().all(u8::is_ascii_whitespace) {
-        b"null".as_slice()
-    } else {
-        bytes
-    };
-    serde_json::from_slice(bytes).map_err(|source| Error::Json { operation, source })
-}
 
 // ---------------------------------------------------------------------------
 // Types.
@@ -523,8 +461,8 @@ impl RunListQuery {
         query.push("since", format_rfc3339(self.since.unwrap_or(UNIX_EPOCH)));
         query.push_opt("until", self.until.map(format_rfc3339));
         query.push("only_tasks", self.only_tasks);
-        push_all(&mut query, "statuses", &self.statuses);
-        push_all(&mut query, "workflow_ids", &self.workflow_ids);
+        query.push_all("statuses", &self.statuses);
+        query.push_all("workflow_ids", &self.workflow_ids);
         query.push_opt("worker_id", self.worker_id.as_deref());
         query.push_opt(
             "parent_task_external_id",
@@ -534,14 +472,14 @@ impl RunListQuery {
             "triggering_event_external_id",
             self.triggering_event_external_id.as_deref(),
         );
-        push_all(&mut query, "additional_metadata", &self.additional_metadata);
+        query.push_all("additional_metadata", &self.additional_metadata);
         query.push_opt(
             "additional_metadata_operator",
             self.metadata_operator.as_ref(),
         );
         query.push_opt("include_payloads", self.include_payloads);
         query.push_opt("running_filter", self.running_filter.as_ref());
-        push_all(&mut query, "idempotency_keys", &self.idempotency_keys);
+        query.push_all("idempotency_keys", &self.idempotency_keys);
         query.push_opt("offset", self.offset);
         query.push_opt("limit", self.limit);
         query
@@ -840,7 +778,11 @@ impl RunsApi<'_> {
     /// otherwise as for any call (see [`Error`]).
     pub async fn cancel(&self, selector: RunSelector) -> Result<Vec<String>> {
         let body = selector.body()?;
-        let ids: Ids = call_json(&self.client.inner, Operation::V1TaskCancel, &[], &body).await?;
+        let ids: Ids = self
+            .client
+            .inner
+            .call_json(Operation::V1TaskCancel, &[], &body)
+            .await?;
         Ok(ids.ids)
     }
 
@@ -865,7 +807,11 @@ impl RunsApi<'_> {
     /// As for [`cancel`](Self::cancel).
     pub async fn replay(&self, selector: RunSelector) -> Result<Vec<String>> {
         let body = selector.body()?;
-        let ids: Ids = call_json(&self.client.inner, Operation::V1TaskReplay, &[], &body).await?;
+        let ids: Ids = self
+            .client
+            .inner
+            .call_json(Operation::V1TaskReplay, &[], &body)
+            .await?;
         Ok(ids.ids)
     }
 
@@ -931,13 +877,10 @@ impl RunsApi<'_> {
             node_id,
             branch_id,
         };
-        call_json(
-            &self.client.inner,
-            Operation::V1DurableTaskBranch,
-            &[],
-            &body,
-        )
-        .await
+        self.client
+            .inner
+            .call_json(Operation::V1DurableTaskBranch, &[], &body)
+            .await
     }
 }
 

@@ -2,7 +2,7 @@
 
 use std::time::SystemTime;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// A JSON object as the engine sends it (inputs, outputs, metadata,
 /// payloads, fields this crate does not model).
@@ -63,6 +63,29 @@ macro_rules! string_enum {
     };
 }
 pub(crate) use string_enum;
+
+string_enum! {
+    /// Sort direction of the log, cron and scheduled-run lists.
+    SortDirection {
+        /// Ascending.
+        Asc => "ASC",
+        /// Descending.
+        Desc => "DESC",
+    }
+}
+
+/// `value` as a JSON object, or why it is not one. Shared by the filter
+/// payload, the webhook static payload and the CEL input.
+pub(crate) fn to_object(
+    value: &impl Serialize,
+    what: &str,
+) -> std::result::Result<JsonObject, String> {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::Object(object)) => Ok(object),
+        Ok(other) => Err(format!("{what} must be a JSON object, not {other}")),
+        Err(error) => Err(format!("{what} could not be serialized: {error}")),
+    }
+}
 
 /// The `metadata` every resource carries.
 #[derive(Clone, Debug, Deserialize)]

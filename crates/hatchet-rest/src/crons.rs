@@ -10,10 +10,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::runs::{call_json, call_unit, metadata_pairs, push_all};
-use crate::transport::Query;
-use crate::types::string_enum;
-use crate::{Error, JsonObject, Operation, Page, ResourceMeta, RestClient, Result, SortDirection};
+use crate::transport::{Query, metadata_pairs};
+use crate::types::{SortDirection, string_enum};
+use crate::{Error, JsonObject, Operation, Page, ResourceMeta, RestClient, Result};
 
 string_enum! {
     /// Who made a cron or a scheduled run (`CronWorkflowsMethod`,
@@ -237,7 +236,7 @@ impl CronListQuery {
                 .map(|name| client.workflow_name(name)),
         );
         query.push_opt("cronName", self.cron_name.as_deref());
-        push_all(&mut query, "additionalMetadata", &self.additional_metadata);
+        query.push_all("additionalMetadata", &self.additional_metadata);
         if let Some((field, direction)) = &self.order_by {
             query.push("orderByField", field);
             query.push("orderByDirection", direction);
@@ -321,13 +320,10 @@ impl CronsApi<'_> {
             priority,
         };
         let workflow = self.client.workflow_name(workflow);
-        call_json(
-            &self.client.inner,
-            Operation::CronWorkflowTriggerCreate,
-            &[&workflow],
-            &body,
-        )
-        .await
+        self.client
+            .inner
+            .call_json(Operation::CronWorkflowTriggerCreate, &[&workflow], &body)
+            .await
     }
 
     /// Lists crons (`cron-workflow:list`).
@@ -389,12 +385,10 @@ impl CronsApi<'_> {
     /// [`Error::InvalidArgument`] for an empty id, before anything is sent;
     /// otherwise as for any call (see [`Error`]).
     pub async fn delete(&self, cron_id: &str) -> Result<()> {
-        call_unit(
-            &self.client.inner,
-            Operation::WorkflowCronDelete,
-            &[cron_id],
-        )
-        .await
+        self.client
+            .inner
+            .call_unit(Operation::WorkflowCronDelete, &[cron_id])
+            .await
     }
 }
 

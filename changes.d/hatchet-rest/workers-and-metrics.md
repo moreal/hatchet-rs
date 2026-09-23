@@ -5,6 +5,7 @@
     `hatchet-client` worker reports no language. Whether `pause` actually
     turns a worker `PAUSED` has not been verified against a real engine.
  -  `RestClient::metrics()`: `workflow(id, WorkflowMetricsQuery)`,
-    `queue(QueueMetricsQuery)` and `task_queue()`. Both supported engines
-    refuse `queue` as deprecated (`Error::Api`, HTTP 400); `task_queue` is
-    the one that answers.
+    `queue(QueueMetricsQuery)` and `task_queue()`;
+    `WorkflowMetricsQuery::status` takes a `WorkflowRunStatus`. Both supported
+    engines refuse `queue` as deprecated (`Error::Api`, HTTP 400); `task_queue`
+    is the one that answers.

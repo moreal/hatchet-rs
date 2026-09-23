@@ -4,9 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
-use crate::filters::to_object;
-use crate::types::string_enum;
-use crate::workers::send_json;
+use crate::types::{string_enum, to_object};
 use crate::{Error, JsonObject, Operation, RestClient, Result};
 
 string_enum! {
@@ -152,7 +150,11 @@ impl CelApi<'_> {
             filter_payload,
             additional_metadata: &request.additional_metadata,
         };
-        let answer: DebugAnswer = send_json(self.client, Operation::V1CelDebug, &[], &body).await?;
+        let answer: DebugAnswer = self
+            .client
+            .inner
+            .call_json(Operation::V1CelDebug, &[], &body)
+            .await?;
         let failed = answer.output.status == Some(CelDebugStatus::Error);
         match answer.error.filter(|error| !error.is_empty()) {
             Some(description) => Err(evaluation_failed(description)),

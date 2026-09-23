@@ -3,12 +3,11 @@
 //! `tenant:get:step-run-queue-metrics`).
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use serde::Deserialize;
 
-use crate::transport::Query;
-use crate::{JsonObject, Operation, RestClient, Result};
+use crate::transport::{Query, metadata_pairs};
+use crate::{JsonObject, Operation, RestClient, Result, WorkflowRunStatus};
 
 /// A workflow's concurrency-group counts (`WorkflowMetrics`).
 #[derive(Clone, Debug, Deserialize)]
@@ -31,7 +30,7 @@ pub struct WorkflowMetrics {
 #[derive(Clone, Debug, Default)]
 #[must_use]
 pub struct WorkflowMetricsQuery {
-    status: Option<String>,
+    status: Option<WorkflowRunStatus>,
     group_key: Option<String>,
 }
 
@@ -41,11 +40,9 @@ impl WorkflowMetricsQuery {
         Self::default()
     }
 
-    /// Only runs in this status — a `WorkflowRunStatus` of the spec
-    /// (`PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`, `CANCELLED`, `QUEUED`,
-    /// `BACKOFF`), sent as its [`Display`](fmt::Display) text.
-    pub fn status(mut self, status: impl fmt::Display) -> Self {
-        self.status = Some(status.to_string());
+    /// Only runs in this status.
+    pub fn status(mut self, status: WorkflowRunStatus) -> Self {
+        self.status = Some(status);
         self
     }
 
@@ -113,11 +110,7 @@ impl QueueMetricsQuery {
         mut self,
         pairs: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
-        self.additional_metadata.extend(
-            pairs
-                .into_iter()
-                .map(|(key, value)| format!("{}:{}", key.as_ref(), value.as_ref())),
-        );
+        self.additional_metadata.extend(metadata_pairs(pairs));
         self
     }
 }
@@ -168,7 +161,7 @@ impl MetricsApi<'_> {
         query: WorkflowMetricsQuery,
     ) -> Result<WorkflowMetrics> {
         let mut params = Query::new();
-        params.push_opt("status", query.status.as_deref());
+        params.push_opt("status", query.status.as_ref());
         params.push_opt("groupKey", query.group_key.as_deref());
         self.client
             .inner
@@ -188,12 +181,8 @@ impl MetricsApi<'_> {
     /// the one that answers. Otherwise as for any call.
     pub async fn queue(&self, query: QueueMetricsQuery) -> Result<TenantQueueMetrics> {
         let mut params = Query::new();
-        for workflow in &query.workflows {
-            params.push("workflows", workflow);
-        }
-        for pair in &query.additional_metadata {
-            params.push("additionalMetadata", pair);
-        }
+        params.push_all("workflows", &query.workflows);
+        params.push_all("additionalMetadata", &query.additional_metadata);
         self.client
             .inner
             .call(Operation::TenantGetQueueMetrics, &[], params)

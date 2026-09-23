@@ -5,11 +5,10 @@ use std::time::SystemTime;
 
 use serde::Deserialize;
 
-use crate::runs::push_all;
 use crate::time::{deserialize, format_rfc3339};
 use crate::transport::Query;
-use crate::types::string_enum;
-use crate::{JsonObject, Operation, Page, RestClient, Result, SortDirection};
+use crate::types::{SortDirection, string_enum};
+use crate::{JsonObject, Operation, Page, RestClient, Result};
 
 string_enum! {
     /// A log line's level (`V1LogLineLevel`).
@@ -130,7 +129,7 @@ impl LogListQuery {
         query.push_opt("since", self.since.map(format_rfc3339));
         query.push_opt("until", self.until.map(format_rfc3339));
         query.push_opt("search", self.search.as_deref());
-        push_all(&mut query, "levels", &self.levels);
+        query.push_all("levels", &self.levels);
         query.push_opt("order_by_direction", self.direction.as_ref());
         query.push_opt("attempt", self.attempt);
         query

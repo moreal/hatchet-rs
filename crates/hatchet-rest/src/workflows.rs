@@ -4,7 +4,6 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::runs::call_unit;
 use crate::transport::Query;
 use crate::{JsonObject, Operation, Page, ResourceMeta, RestClient, Result};
 
@@ -172,12 +171,10 @@ impl WorkflowsApi<'_> {
     /// empty id, before anything is sent; otherwise as for any call (see
     /// [`Error`](crate::Error)).
     pub async fn delete(&self, workflow_id: &str) -> Result<()> {
-        call_unit(
-            &self.client.inner,
-            Operation::WorkflowDelete,
-            &[workflow_id],
-        )
-        .await
+        self.client
+            .inner
+            .call_unit(Operation::WorkflowDelete, &[workflow_id])
+            .await
     }
 }
 

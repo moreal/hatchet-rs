@@ -5,6 +5,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
@@ -37,9 +38,30 @@ impl Query {
         }
     }
 
+    /// Adds `name=value` once per value: arrays go on the wire as repeated
+    /// keys (`statuses=A&statuses=B`), which both supported engines accept.
+    pub(crate) fn push_all<T: std::fmt::Display>(
+        &mut self,
+        name: &'static str,
+        values: impl IntoIterator<Item = T>,
+    ) {
+        for value in values {
+            self.push(name, value);
+        }
+    }
+
     fn contains(&self, name: &str) -> bool {
         self.0.iter().any(|(key, _)| *key == name)
     }
+}
+
+/// Metadata pairs as the list filters take them: `"key:value"`.
+pub(crate) fn metadata_pairs<K: AsRef<str>, V: AsRef<str>>(
+    pairs: impl IntoIterator<Item = (K, V)>,
+) -> impl Iterator<Item = String> {
+    pairs
+        .into_iter()
+        .map(|(key, value)| format!("{}:{}", key.as_ref(), value.as_ref()))
 }
 
 /// Everything a request needs besides its arguments.
@@ -215,6 +237,26 @@ impl Inner {
     ) -> Result<T> {
         let bytes = self.send(operation, args, query, None).await?;
         decode(operation, &bytes)
+    }
+
+    /// Sends `operation` with `body` as its JSON body and decodes the
+    /// answer; an empty answer reads as `null`.
+    pub(crate) async fn call_json<T: DeserializeOwned>(
+        &self,
+        operation: Operation,
+        args: &[&str],
+        body: &impl Serialize,
+    ) -> Result<T> {
+        let body = serde_json::to_vec(body).map_err(|source| Error::Json { operation, source })?;
+        let bytes = self.send(operation, args, Query::new(), Some(body)).await?;
+        decode(operation, &bytes)
+    }
+
+    /// Sends a bodiless request whose success answer carries no body
+    /// (`204`), ignoring whatever body a 2xx does carry.
+    pub(crate) async fn call_unit(&self, operation: Operation, args: &[&str]) -> Result<()> {
+        self.send(operation, args, Query::new(), None).await?;
+        Ok(())
     }
 }
 

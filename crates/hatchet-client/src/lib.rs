@@ -46,10 +46,13 @@
 //! output per member ([`BatchInput`], [`BatchOutput`]);
 //! [`TaskBuilder::batch_broadcast_handler`] is the shape where one value goes
 //! to every member instead. Needs an engine of at least
-//! [`BATCH_MIN_ENGINE_VERSION`]. The
-//! REST management API is not implemented — but run control does not need it, since cancelling,
-//! replaying and inspecting a run are all gRPC here; the repository's README
-//! lists the whole roadmap and the differences from the official Go SDK.
+//! [`BATCH_MIN_ENGINE_VERSION`]. The REST management API — listing runs,
+//! logs, crons, scheduled runs, workers, workflows, filters, webhooks and
+//! metrics — is the `hatchet-rest` crate, reached from here through
+//! `Client::rest()` with the `rest` feature (see below). Run control does not
+//! need it, since cancelling, replaying and inspecting a run are all gRPC
+//! here; the repository's README lists the whole roadmap and the differences
+//! from the official Go SDK.
 //!
 //! The oldest engine this SDK works with is [`MIN_ENGINE_VERSION`].
 //!
@@ -62,6 +65,12 @@
 //! still builds and [`TlsStrategy::None`] still works, while
 //! [`TlsStrategy::Tls`] and [`TlsStrategy::Mtls`] fail at [`Client::new`]
 //! with an [`Error::Config`] naming what to enable.
+//!
+//! With the `rest` feature (off by default), `Client::rest()` returns a
+//! `hatchet_rest::RestClient` for the REST management API, built from the
+//! client's own configuration, and `hatchet_client::hatchet_rest` re-exports
+//! that crate. The `tls-*` features are forwarded to it, so one TLS stack is
+//! linked. Without the feature, this crate links no HTTP client.
 //!
 //! Declare a task, register it on a worker, and let the engine hand it work.
 //! The handler's [`Context`] is how it talks back: logging, asking for more
@@ -188,6 +197,10 @@ pub use hatchet_proto;
 /// Re-exported so users can name tonic's types (e.g. `tonic::Status`,
 /// `tonic::Code`) that appear in [`Error`].
 pub use hatchet_proto::tonic;
+/// The REST management API client, re-exported so the types
+/// [`Client::rest`] returns can be named. Needs the `rest` feature.
+#[cfg(feature = "rest")]
+pub use hatchet_rest;
 pub use rate_limits::RateLimitsClient;
 pub use runs::{
     OutputStream, RunDetails, RunHandle, RunStatus, RunsClient, StreamChunk, TaskRunDetail,

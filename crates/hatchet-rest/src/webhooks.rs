@@ -6,10 +6,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::filters::to_object;
 use crate::transport::Query;
-use crate::types::string_enum;
-use crate::workers::send_json;
+use crate::types::{string_enum, to_object};
 use crate::{Error, JsonObject, Operation, Page, ResourceMeta, RestClient, Result};
 
 string_enum! {
@@ -432,12 +430,8 @@ impl WebhookListQuery {
         let mut query = Query::new();
         query.push_opt("offset", self.offset);
         query.push_opt("limit", self.limit);
-        for source in &self.source_names {
-            query.push("sourceNames", source);
-        }
-        for name in &self.webhook_names {
-            query.push("webhookNames", name);
-        }
+        query.push_all("sourceNames", &self.source_names);
+        query.push_all("webhookNames", &self.webhook_names);
         query
     }
 }
@@ -534,7 +528,10 @@ impl WebhooksApi<'_> {
             auth_type: spec.auth.auth_type(),
             auth: AuthBody::new(&spec.auth),
         };
-        send_json(self.client, Operation::V1WebhookCreate, &[], &body).await
+        self.client
+            .inner
+            .call_json(Operation::V1WebhookCreate, &[], &body)
+            .await
     }
 
     /// Changes a webhook, by name (`v1-webhook:update`), and returns it as
@@ -558,7 +555,10 @@ impl WebhooksApi<'_> {
                 "a webhook update must change something".into(),
             ));
         }
-        send_json(self.client, Operation::V1WebhookUpdate, &[name], &update).await
+        self.client
+            .inner
+            .call_json(Operation::V1WebhookUpdate, &[name], &update)
+            .await
     }
 
     /// Deletes a webhook, by name, and returns what was deleted

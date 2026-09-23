@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use hatchet_rest::{
     Error, Operation, QueueMetricsQuery, RestClient, WorkerKind, WorkerListQuery, WorkerStatus,
-    WorkflowMetricsQuery,
+    WorkflowMetricsQuery, WorkflowRunStatus,
 };
 use hatchet_testkit::{MockResponse, MockRest};
 use serde_json::json;
@@ -225,7 +225,7 @@ async fn the_three_metrics() {
         rest.metrics().workflow(
             WORKFLOW,
             WorkflowMetricsQuery::new()
-                .status("RUNNING")
+                .status(WorkflowRunStatus::Running)
                 .group_key("acme"),
         ),
     )
