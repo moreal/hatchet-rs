@@ -39,6 +39,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Both crates have the same four TLS features.
+        crate: [hatchet-client, hatchet-rest]
         features:
           - "--no-default-features"
           - "--no-default-features --features tls-ring"
@@ -47,8 +49,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p hatchet-client ${{ matrix.features }} --locked
-      - run: cargo test -p hatchet-client ${{ matrix.features }} --lib --locked
+      - run: cargo check -p ${{ matrix.crate }} ${{ matrix.features }} --locked
+      - run: cargo test -p ${{ matrix.crate }} ${{ matrix.features }} --lib --locked
 
   docs:
     runs-on: ubuntu-latest
@@ -61,8 +63,9 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   package:
-    # Proves both crates are publishable. Nothing is uploaded: `--dry-run`
-    # stops at "aborting upload due to dry run".
+    # Proves every publishable crate (hatchet-proto, hatchet-client,
+    # hatchet-rest) is publishable. Nothing is uploaded: `--dry-run` stops at
+    # "aborting upload due to dry run".
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -117,4 +120,4 @@ jobs:
         with:
           toolchain: "1.88"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p hatchet-proto -p hatchet-client --all-features --locked
+      - run: cargo check -p hatchet-proto -p hatchet-client -p hatchet-rest --all-features --locked

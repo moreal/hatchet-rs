@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 protoc-bin-vendored.workspace = true
 tonic-prost-build.workspace = true
+yaml-rust2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

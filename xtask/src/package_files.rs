@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 
 /// `(source, copy)`, both relative to the workspace root.
-pub const COPIES: [(&str, &str); 5] = [
+pub const COPIES: [(&str, &str); 7] = [
     ("LICENSE-MIT", "crates/hatchet-client/LICENSE-MIT"),
     ("LICENSE-APACHE", "crates/hatchet-client/LICENSE-APACHE"),
     ("LICENSE-MIT", "crates/hatchet-proto/LICENSE-MIT"),
@@ -19,6 +19,10 @@ pub const COPIES: [(&str, &str); 5] = [
         "api-contracts/LICENSE",
         "crates/hatchet-proto/LICENSE-HATCHET",
     ),
+    // No LICENSE-HATCHET here: the vendored OpenAPI spec is read by the
+    // xtask only and is not packaged with hatchet-rest.
+    ("LICENSE-MIT", "crates/hatchet-rest/LICENSE-MIT"),
+    ("LICENSE-APACHE", "crates/hatchet-rest/LICENSE-APACHE"),
 ];
 
 pub fn run(args: &[String], workspace_root: &Path) -> Result<(), String> {

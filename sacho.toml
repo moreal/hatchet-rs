@@ -16,7 +16,7 @@ next-file = "next"
 preset = "git"
 
 [check]
-paths = ["crates/hatchet-client/src/**", "crates/hatchet-proto/src/**", "api-contracts/**"]
+paths = ["crates/hatchet-client/src/**", "crates/hatchet-proto/src/**", "crates/hatchet-rest/src/**", "api-contracts/**"]
 
 [[sections]]
 id = "hatchet-client"
@@ -26,4 +26,9 @@ paths = ["crates/hatchet-client/src/**", "crates/hatchet-client/Cargo.toml"]
 [[sections]]
 id = "hatchet-proto"
 directory = "hatchet-proto"
-paths = ["crates/hatchet-proto/src/**", "crates/hatchet-proto/Cargo.toml", "api-contracts/**"]
+paths = ["crates/hatchet-proto/src/**", "crates/hatchet-proto/Cargo.toml", "api-contracts/dispatcher/**", "api-contracts/events/**", "api-contracts/workflows/**", "api-contracts/v1/**", "api-contracts/VERSION", "api-contracts/LICENSE"]
+
+[[sections]]
+id = "hatchet-rest"
+directory = "hatchet-rest"
+paths = ["crates/hatchet-rest/src/**", "crates/hatchet-rest/Cargo.toml", "api-contracts/openapi/**"]

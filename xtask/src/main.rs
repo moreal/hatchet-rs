@@ -1,3 +1,4 @@
+mod check_rest;
 mod codegen;
 mod package_files;
 mod vendor;
@@ -8,9 +9,12 @@ use std::process::ExitCode;
 const USAGE: &str = "usage: cargo xtask <subcommand>
 
 subcommands:
-  vendor-protos <tag>   copy api-contracts/ protos from the official Hatchet repository
+  vendor-protos <tag> [--from <checkout>]
+                        copy api-contracts/ protos and the OpenAPI spec from the
+                        official Hatchet repository (or a local clone of it)
   codegen               regenerate crates/hatchet-proto/src/gen/ from api-contracts/
-  sync-package-files    copy the licences each publishable crate must package";
+  sync-package-files    copy the licences each publishable crate must package
+  check-rest            check hatchet-rest's operations against api-contracts/openapi/";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -26,6 +30,7 @@ fn run(args: &[String]) -> Result<(), String> {
             "vendor-protos" => vendor::run(rest, &workspace_root()),
             "codegen" => codegen::run(rest, &workspace_root()),
             "sync-package-files" => package_files::run(rest, &workspace_root()),
+            "check-rest" => check_rest::run(rest, &workspace_root()),
             other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
         },
     }

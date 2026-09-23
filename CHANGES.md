@@ -930,3 +930,12 @@ To be released.
  -  `hatchet-proto` re-exports `prost`, `prost_types` and `tonic`, and its
     public API is made of their types: **a major-version bump of any of them is
     a breaking change here**, and will come with a major bump of this crate.
+
+### hatchet-rest
+
+ -  New crate `hatchet-rest`, a client for Hatchet's REST management API.
+    This first release holds only the table of the 37 REST operations the
+    official Go SDK's feature clients call — `Operation::ALL`, each with its
+    `Route` (`Method`, path template, `operationId`, query parameter names,
+    request and response schema names, success status) — checked against
+    the OpenAPI spec of Hatchet v0.107.0. It does not send requests yet.

@@ -1,0 +1,42 @@
+[package]
+name = "hatchet-rest"
+description = "Rust client for the Hatchet REST management API: runs, crons, schedules, workers and more"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage = "https://github.com/moreal/hatchet-rs"
+documentation = "https://docs.rs/hatchet-rest"
+readme = "README.md"
+keywords = ["hatchet", "workflow", "task-queue", "rest", "api"]
+categories = ["api-bindings", "asynchronous", "web-programming::http-client"]
+# The tests need `hatchet-testkit`, an unpublished path dev-dependency that
+# cargo strips from the published manifest (same reason as hatchet-client).
+exclude = ["tests/**"]
+
+[features]
+default = ["tls-ring", "tls-native-roots"]
+# The same four features, with the same meaning, as hatchet-client's.
+# Crypto providers. Without one only `http://` server URLs work.
+tls-ring = ["reqwest/rustls-tls-manual-roots"]
+tls-aws-lc = ["reqwest/rustls-tls-manual-roots-no-provider", "dep:rustls", "rustls/aws_lc_rs"]
+# Root stores. With both, reqwest trusts the union of the two.
+tls-native-roots = ["reqwest/rustls-tls-native-roots-no-provider"]
+tls-webpki-roots = ["reqwest/rustls-tls-webpki-roots-no-provider"]
+
+[dependencies]
+base64.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rustls = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
+url.workspace = true
+
+# The default features: one crypto provider and one root store. `--all-features`
+# would pull in aws-lc-rs (a C/cmake build) for no documentation gain.
+[package.metadata.docs.rs]
+features = ["tls-ring", "tls-native-roots"]

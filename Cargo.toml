@@ -19,9 +19,17 @@ tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 tempfile = "3"
 base64 = "0.22"
+bytes = "1"
 http = "1"
+http-body-util = "0.1"
+hyper = "1"
+hyper-util = "0.1"
 libc = "0.2"
 rand = "0.9"
+# The 0.12 line: its `rustls-tls-*` features map one-to-one onto the
+# `tls-*` features hatchet-client already has (see crates/hatchet-rest).
+reqwest = { version = "0.12", default-features = false }
+rustls = { version = "0.23", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The newest 0.x line; its MSRV (1.88) matches the workspace's.
@@ -33,3 +41,6 @@ tokio-util = "0.7"
 tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+url = "2"
+# `cargo xtask check-rest` walks the OpenAPI YAML; no serde mapping needed.
+yaml-rust2 = { version = "0.10", default-features = false }

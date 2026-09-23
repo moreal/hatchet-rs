@@ -1,6 +1,7 @@
 # AGENTS.md
 
-Rust SDK for Hatchet (`hatchet-client`, `hatchet-proto`). Design:
+Rust SDK for Hatchet (`hatchet-client`, `hatchet-proto`, and the REST
+management client `hatchet-rest`, which depends on neither). Design:
 `docs/2026-09-19-hatchet-rs-design.md`. Milestones: `docs/2026-09-19-hatchet-rs-mvp.md`.
 Per-milestone code-level plans live in `docs/plans/`; what is deferred is in
 `docs/plans/carryover.md`. User-facing docs: `README.md`, `CHANGES.md`, and
@@ -12,8 +13,9 @@ each crate's own README.
 - **Never copy code from the community Rust SDKs** (eswolinsky3241/hatchet-rust-sdk,
   jakubadamw/hatchet-rust-sdk). Reference only the official Hatchet repository at
   v0.107.0: its protos and the Go, Python, and TypeScript SDKs.
-- Protos are copied unmodified from v0.107.0 `api-contracts/`. Generated code is
-  committed; users must not need `protoc`.
+- Protos and the OpenAPI spec (`api-contracts/openapi/`) are copied unmodified
+  from v0.107.0 `api-contracts/`. Generated code is committed; users must not
+  need `protoc`.
 - Minimum supported engine is v0.80.0; older engines get a clear error at connect time.
 - Wire behaviour follows design doc §5. Intentional differences from the Go SDK:
   graceful shutdown waits for in-flight tasks (Python behaviour); per-task
@@ -76,13 +78,16 @@ The examples are a separate gate on purpose: the publish dry-run below builds
 only the libraries, so a broken example passes it.
 
 When touching TLS, `Cargo.toml` features, or `transport.rs`, also check the
-feature combinations CI checks — the one with no TLS at all included:
+feature combinations CI checks — the one with no TLS at all included — for
+both crates that have the four `tls-*` features:
 
 ```sh
-for f in "--no-default-features" \
-         "--no-default-features --features tls-ring" \
-         "--no-default-features --features tls-aws-lc,tls-webpki-roots"; do
-  cargo check -p hatchet-client $f --locked || break
+for p in hatchet-client hatchet-rest; do
+  for f in "--no-default-features" \
+           "--no-default-features --features tls-ring" \
+           "--no-default-features --features tls-aws-lc,tls-webpki-roots"; do
+    cargo check -p $p $f --locked || break 2
+  done
 done
 ```
 
@@ -92,6 +97,10 @@ run must end with `aborting upload due to dry run`):
 ```sh
 cargo publish --dry-run --workspace --locked
 ```
+
+`hatchet-rest` depends on no other crate of the workspace, so it can be
+published before or after `hatchet-proto` and `hatchet-client`; `--workspace`
+orders the other two itself.
 
 The end-to-end tests in `crates/hatchet-integration-tests` run against a real
 `hatchet-lite` engine and are all `#[ignore = "needs Docker"]`, so the commands
@@ -194,8 +203,16 @@ hand — it is generated from the fragments in `changes.d/`.
 
 Repo tasks run through `cargo xtask <subcommand>`:
 
-- `cargo xtask vendor-protos <tag>` copies the protos from the official repository into `api-contracts/` (never edit them by hand).
+- `cargo xtask vendor-protos <tag>` copies the protos and the OpenAPI spec from the official repository into `api-contracts/` (never edit them by hand); `--from <checkout>` copies from a local clone that has `<tag>` checked out instead of cloning.
 - `cargo xtask codegen` regenerates `crates/hatchet-proto/src/gen/` (never edit it by hand; a test fails if it is stale).
+- `cargo xtask check-rest` checks every row of `hatchet-rest`'s operation table
+  (`crates/hatchet-rest/src/routes.rs`, which the xtask compiles in with
+  `#[path]`, so that file must stay self-contained) against
+  `api-contracts/openapi/`: method, path, operationId, query names (and that
+  every required one is listed), body and response schema names, success
+  status; it also follows every `$ref` in the spec. A test runs the same check,
+  so `cargo test --workspace` fails on drift. When they disagree, fix the table,
+  never the spec.
 - `cargo xtask sync-package-files` refreshes the licence copies each publishable crate must carry
   (cargo packages only files under a crate root), from the root `LICENSE-*` and `api-contracts/LICENSE`;
   a test fails if a copy drifts.
@@ -205,6 +222,6 @@ the root `README.md` and in `crates/hatchet-client/README.md` must both be
 `crates/hatchet-client/examples/standalone_task.rs` minus its `//!` header, so
 the code users copy is the code CI compiles.
 
-Proto update procedure: `vendor-protos <tag>` → `codegen` → all tests → commit.
+Proto update procedure: `vendor-protos <tag>` → `codegen` → `check-rest` → all tests → commit.
 When the proto tag changes, `hatchet_proto::HATCHET_VERSION` must change with it — a test checks it
 against `api-contracts/VERSION`.
