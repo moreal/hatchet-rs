@@ -30,6 +30,8 @@ mod harness;
 mod idempotency;
 #[path = "engine/lifecycle.rs"]
 mod lifecycle;
+#[path = "engine/otel.rs"]
+mod otel;
 #[path = "engine/output_stream.rs"]
 mod output_stream;
 #[path = "engine/rate_limits.rs"]

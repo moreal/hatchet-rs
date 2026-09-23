@@ -802,11 +802,16 @@ dependencies = [
  "hatchet-client",
  "hatchet-rest",
  "libc",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "rand 0.9.5",
  "serde",
  "serde_json",
  "testcontainers",
  "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]
