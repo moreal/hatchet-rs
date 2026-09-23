@@ -59,6 +59,17 @@
 //! this crate's integration tests, so the retry-then-succeed path is
 //! verified against `hatchet-testkit`'s mock server only.
 //!
+//! ## Tracing
+//!
+//! [`SchedulesApi::create`] opens a `tracing` span, `hatchet.schedule_workflow`,
+//! named and attributed as the official Go SDK's schedules client opens it:
+//! `instrumentor`, `hatchet.workflow_name` (as the caller named it) and
+//! `hatchet.trigger_at` (RFC 3339), with the `otel.kind`/`otel.status_*`
+//! fields a `tracing-opentelemetry` layer turns into a producer span and its
+//! status. Like Go, it puts no trace context into the scheduled run's
+//! metadata, and this crate links no OpenTelemetry crate. No other call opens
+//! a span.
+//!
 //! ## Engine versions
 //!
 //! v0.80.0 and v0.107.0 were both observed to serve all 37 operations, with

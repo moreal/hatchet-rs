@@ -10,11 +10,12 @@ use hatchet_proto::prost_types::Timestamp;
 use hatchet_proto::root::{BulkPushEventRequest, Event, PushEventRequest};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use tracing::{Instrument, Span};
 
 use crate::config::namespace;
 use crate::declare::Priority;
 use crate::error::{Error, Result};
-use crate::{Client, retry};
+use crate::{Client, otel, retry};
 
 /// Pushes events to the engine, one at a time or in bulk.
 ///
@@ -55,8 +56,29 @@ impl EventsClient {
         payload: &P,
         opts: PushOpts,
     ) -> Result<PushedEvent> {
+        let key = key.as_ref();
+        let span = otel::push_event(key);
+        let pushed = self
+            .push_under(&span, key, payload, &opts)
+            .instrument(span.clone())
+            .await;
+        otel::record_result(&span, &pushed);
+        pushed
+    }
+
+    /// [`push`](Self::push) under `span`, whose traceparent the event
+    /// carries (with the `otel` feature), as Go's `Push` puts it into the
+    /// event's metadata (`pkg/client/event.go:205-208`).
+    async fn push_under<P: Serialize>(
+        &self,
+        span: &Span,
+        key: &str,
+        payload: &P,
+        opts: &PushOpts,
+    ) -> Result<PushedEvent> {
         let namespace = self.client.config().namespace();
-        let request = request(namespace, key.as_ref(), payload, &opts)?;
+        let mut request = request(namespace, key, payload, opts)?;
+        otel::inject(span, &mut request.additional_metadata);
         let response = retry::unary(|| {
             let mut events = self.client.events_grpc();
             let request = retry::timed(request.clone());
@@ -80,10 +102,32 @@ impl EventsClient {
         &self,
         events: impl IntoIterator<Item = EventInput>,
     ) -> Result<Vec<PushedEvent>> {
+        let events: Vec<EventInput> = events.into_iter().collect();
+        let span = otel::bulk_push_event(events.len());
+        let pushed = self
+            .bulk_push_under(&span, &events)
+            .instrument(span.clone())
+            .await;
+        otel::record_result(&span, &pushed);
+        pushed
+    }
+
+    /// [`bulk_push`](Self::bulk_push) under `span`; every event carries its
+    /// traceparent (with the `otel` feature), as Go's `BulkPush` puts it into
+    /// each (`pkg/client/event.go:262`).
+    async fn bulk_push_under(
+        &self,
+        span: &Span,
+        events: &[EventInput],
+    ) -> Result<Vec<PushedEvent>> {
         let namespace = self.client.config().namespace();
         let requests = events
-            .into_iter()
-            .map(|input| request(namespace, &input.key, &input.payload, &input.opts))
+            .iter()
+            .map(|input| {
+                let mut request = request(namespace, &input.key, &input.payload, &input.opts)?;
+                otel::inject(span, &mut request.additional_metadata);
+                Ok(request)
+            })
             .collect::<Result<Vec<_>>>()?;
         if requests.is_empty() {
             return Ok(Vec::new());

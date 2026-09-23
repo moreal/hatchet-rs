@@ -10,10 +10,12 @@
 //! rather than through a `TextMapPropagator`: the W3C one lives in
 //! `opentelemetry_sdk`, which this crate does not link.
 
-use opentelemetry::trace::{SpanContext, TraceContextExt};
+use std::sync::Once;
+
+use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
 use serde_json::{Map, Value};
 use tracing::Span;
-use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 
 /// The additional-metadata key the trace context travels under.
 const KEY: &str = "traceparent";
@@ -70,9 +72,102 @@ pub(crate) fn inject(span: &Span, metadata: &mut Option<String>) {
     }
 }
 
+/// The trace context a run's additional metadata names: its `traceparent`,
+/// as a remote parent — the one key Go's middleware extracts
+/// (`sdks/go/opentelemetry/middleware.go:30-38`). `None` when there is no
+/// metadata, no such key, or a value that does not parse; then the run
+/// starts a trace of its own.
+///
+/// Only `traceparent` is read. A `tracestate` beside it is neither read nor
+/// touched: the metadata the handler sees is the metadata that arrived.
+pub(crate) fn extract(metadata: Option<&str>) -> Option<opentelemetry::Context> {
+    let parent = from_metadata(metadata?)?;
+    Some(opentelemetry::Context::new().with_remote_span_context(parent))
+}
+
+/// Makes the run `span` stands for a child of the trace [`extract`] finds in
+/// the action's additional metadata. Nothing to extract: `span` stays a root.
+///
+/// Must be called before `span` is first entered: an OpenTelemetry span's
+/// parent is fixed when it starts.
+pub(crate) fn continue_from(span: &Span, metadata: Option<&str>) {
+    let Some(parent) = extract(metadata) else {
+        return;
+    };
+    if let Err(SetParentError::LayerNotFound) = span.set_parent(parent) {
+        warn_once_without_a_layer();
+    }
+}
+
+/// The `traceparent` in a run's additional metadata (a JSON object), if
+/// there is one that parses. Anything else there — a number, an object, a
+/// key spelled another way — is ignored: v0.80.0 hands a run whatever its
+/// trigger put under the key.
+fn from_metadata(raw: &str) -> Option<SpanContext> {
+    let object: Map<String, Value> = serde_json::from_str(raw).ok()?;
+    parse(object.get(KEY)?.as_str()?)
+}
+
+/// Reads a `traceparent` as W3C Trace Context §3.2 defines it: lowercase hex
+/// fields `version-trace_id-parent_id-flags`, version `ff` forbidden, an
+/// all-zero trace or span id invalid, and only a version other than `00`
+/// allowed to carry more fields after the fourth. Anything else is `None` —
+/// ignored, as Go's propagator ignores it. Only the `sampled` flag is kept,
+/// the one flag the specification defines.
+fn parse(value: &str) -> Option<SpanContext> {
+    let mut fields = value.split('-');
+    let version = fields.next()?;
+    let trace_id = fields.next()?;
+    let span_id = fields.next()?;
+    let flags = fields.next()?;
+    if !is_lower_hex(version, 2) || version == "ff" {
+        return None;
+    }
+    if version == "00" && fields.next().is_some() {
+        return None;
+    }
+    if !is_lower_hex(trace_id, 32) || !is_lower_hex(span_id, 16) || !is_lower_hex(flags, 2) {
+        return None;
+    }
+    let flags = u8::from_str_radix(flags, 16).ok()?;
+    let context = SpanContext::new(
+        TraceId::from_hex(trace_id).ok()?,
+        SpanId::from_hex(span_id).ok()?,
+        TraceFlags::new(flags) & TraceFlags::SAMPLED,
+        true,
+        TraceState::NONE,
+    );
+    context.is_valid().then_some(context)
+}
+
+/// `field` is exactly `len` lowercase hex digits. `from_hex` alone would take
+/// uppercase and a leading `+`, which the specification does not.
+fn is_lower_hex(field: &str, len: usize) -> bool {
+    field.len() == len
+        && field
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A trace that should have continued and could not: `otel` is on, a run
+/// arrived with a `traceparent`, and the subscriber has no layer this crate
+/// can reach — none at all, or one of another `tracing-opentelemetry` line
+/// than the 0.33 this crate is built on. A setup mistake rather than an
+/// event, so it is said once per process.
+fn warn_once_without_a_layer() {
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            "a run arrived with a `traceparent`, but the subscriber has no \
+             tracing-opentelemetry 0.33 layer this SDK can reach, so the trace does not \
+             continue here; see the `otel` feature in hatchet-client's README"
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
-    use opentelemetry::trace::{SpanId, TraceFlags, TraceId, TraceState, TracerProvider as _};
+    use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::SdkTracerProvider;
     use serde_json::json;
     use tracing_subscriber::layer::SubscriberExt;
@@ -230,6 +325,117 @@ mod tests {
             let mut metadata = Some("[1,2]".to_string());
             inject(&span, &mut metadata);
             assert_eq!(metadata.as_deref(), Some("[1,2]"));
+        });
+    }
+
+    const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const SPAN: &str = "00f067aa0ba902b7";
+    const VALID: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    #[test]
+    fn a_version_00_traceparent_is_a_remote_sampled_context() {
+        let parsed = parse(VALID).expect("a valid traceparent");
+        assert_eq!(parsed.trace_id(), TraceId::from_hex(TRACE).unwrap());
+        assert_eq!(parsed.span_id(), SpanId::from_hex(SPAN).unwrap());
+        assert!(parsed.is_sampled());
+        assert!(parsed.is_remote(), "it came from another process");
+    }
+
+    #[test]
+    fn parse_and_format_round_trip() {
+        for value in [
+            VALID,
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+        ] {
+            assert_eq!(format(&parse(value).unwrap()).as_deref(), Some(value));
+        }
+    }
+
+    /// W3C Trace Context §3.2.4: a later version may append fields.
+    #[test]
+    fn a_later_version_may_carry_more_fields() {
+        let later = "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-what-comes-next";
+        assert!(parse(later).is_some());
+    }
+
+    /// Only `sampled` is defined; unknown bits are not passed on.
+    #[test]
+    fn only_the_sampled_flag_is_kept() {
+        let parsed = parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff").unwrap();
+        assert_eq!(parsed.trace_flags(), TraceFlags::SAMPLED);
+    }
+
+    /// Everything Task 0 saw an engine hand a worker that is not a valid
+    /// traceparent (v0.80.0 keeps all of it; v0.107.0 keeps version `ff`,
+    /// all-zero ids and uppercase): quietly nothing.
+    #[test]
+    fn malformed_traceparents_are_ignored() {
+        for value in [
+            "",
+            "not-a-traceparent",
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01",
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+            "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01",
+            "00-+bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1",
+            "0-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        ] {
+            assert!(parse(value).is_none(), "{value:?} must not parse");
+        }
+    }
+
+    #[test]
+    fn from_metadata_reads_that_one_key() {
+        assert!(from_metadata(&format!(r#"{{"traceparent":"{VALID}","other":1}}"#)).is_some());
+        assert!(from_metadata(&format!(r#"{{"Traceparent":"{VALID}"}}"#)).is_none());
+        assert!(from_metadata(r#"{"traceparent":7}"#).is_none());
+        assert!(from_metadata(r#"{"traceparent":""}"#).is_none());
+        assert!(from_metadata(r#"{"traceparent":null}"#).is_none());
+        assert!(from_metadata("not json").is_none());
+        assert!(from_metadata("[]").is_none());
+    }
+
+    #[test]
+    fn extract_names_the_remote_parent_or_nothing() {
+        let tracestate = format!(r#"{{"traceparent":"{VALID}","tracestate":"vendor=1"}}"#);
+        let context = extract(Some(&tracestate)).expect("a parent");
+        let parent = context.span().span_context().clone();
+        assert_eq!(parent.trace_id(), TraceId::from_hex(TRACE).unwrap());
+        assert!(parent.is_remote());
+        assert!(extract(None).is_none());
+        assert!(extract(Some(r#"{"customer":"acme"}"#)).is_none());
+    }
+
+    #[test]
+    fn continue_from_puts_the_span_under_the_remote_parent() {
+        traced(|| {
+            let span = tracing::info_span!("run");
+            continue_from(&span, Some(&format!(r#"{{"traceparent":"{VALID}"}}"#)));
+            let context = span.context();
+            let own = context.span().span_context().clone();
+            assert_eq!(own.trace_id(), TraceId::from_hex(TRACE).unwrap());
+            assert_ne!(
+                own.span_id(),
+                SpanId::from_hex(SPAN).unwrap(),
+                "a span of its own"
+            );
+        });
+    }
+
+    #[test]
+    fn continue_from_without_a_traceparent_leaves_a_root() {
+        traced(|| {
+            let span = tracing::info_span!("run");
+            continue_from(&span, Some(r#"{"customer":"acme"}"#));
+            continue_from(&span, None);
+            let context = span.context();
+            assert_ne!(
+                context.span().span_context().trace_id(),
+                TraceId::from_hex(TRACE).unwrap()
+            );
         });
     }
 }

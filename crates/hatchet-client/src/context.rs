@@ -18,10 +18,11 @@ use serde_json::{Map, Value};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
+use tracing::{Instrument, Span};
 
 use crate::durable::DurableInvocation;
 use crate::trigger::{ParentRef, RunOpts};
-use crate::{Client, Error, LabelValue, Task, Workflow, retry, trigger};
+use crate::{Client, Error, LabelValue, Task, Workflow, otel, retry, trigger};
 
 /// The level every [`Context::log`] line is filed under. The engine takes a
 /// free-form string; a handler that wants levels of its own can put them in
@@ -719,7 +720,13 @@ impl Context {
     where
         I: serde::Serialize,
     {
-        self.trigger_child("spawn", task.name(), input, &opts).await
+        let span = otel::run_workflow(task.name());
+        let run_id = self
+            .trigger_child("spawn", task.name(), input, &opts, &span)
+            .instrument(span.clone())
+            .await;
+        otel::record_result(&span, &run_id);
+        run_id
     }
 
     /// [`spawn`](Context::spawn), for a whole [`Workflow`] rather than a
@@ -737,8 +744,13 @@ impl Context {
     where
         I: serde::Serialize,
     {
-        self.trigger_child("spawn_workflow", workflow.name(), input, &opts)
-            .await
+        let span = otel::run_workflow(workflow.name());
+        let run_id = self
+            .trigger_child("spawn_workflow", workflow.name(), input, &opts, &span)
+            .instrument(span.clone())
+            .await;
+        otel::record_result(&span, &run_id);
+        run_id
     }
 
     /// Triggers a run of `task` as a child of this one and waits for its
@@ -811,23 +823,39 @@ impl Context {
     {
         // Triggered first and subscribed to second, as everywhere else: the
         // engine answers a subscription for a run that has already finished
-        // straight away.
-        let run_id = self.trigger_child("run", task.name(), input, &opts).await?;
-        let event = self.engine("run")?.run_listener().wait(run_id).await?;
-        crate::runs::output_of(&event, task.name())
+        // straight away. One span over both, as Go's `Run` holds it
+        // (`sdks/go/workflow.go:932-963`).
+        let span = otel::run_workflow(task.name());
+        let output = async {
+            let run_id = self
+                .trigger_child("run", task.name(), input, &opts, &span)
+                .await?;
+            let event = self.engine("run")?.run_listener().wait(run_id).await?;
+            crate::runs::output_of(&event, task.name())
+        }
+        .instrument(span.clone())
+        .await;
+        otel::record_result(&span, &output);
+        output
     }
 
     /// Triggers the workflow declared as `name` as a child of this run, on
     /// behalf of the public `method` that asked for it.
+    ///
+    /// The request carries `span`'s traceparent (with the `otel` feature), so
+    /// the child continues this run's trace — on v0.80.0, which passes a
+    /// parent's metadata on to no child, that is the only way it does — and
+    /// the child's id is recorded on `span`.
     async fn trigger_child<I: serde::Serialize>(
         &self,
         method: &str,
         name: &str,
         input: &I,
         opts: &RunOpts,
+        span: &Span,
     ) -> crate::Result<String> {
         let client = self.engine(method)?;
-        let request = trigger::request(
+        let mut request = trigger::request(
             client.config().namespace(),
             name,
             input,
@@ -841,12 +869,17 @@ impl Context {
                 worker_id: self.worker_id(),
             }),
         )?;
+        otel::inject(span, &mut request.additional_metadata);
         let response = send(request, |request| {
             let mut workflows = client.workflows_grpc();
             async move { workflows.trigger_workflow(request).await }
         })
         .await
         .map_err(crate::collision::from_trigger)?;
+        span.record(
+            "hatchet.child_workflow_run_id",
+            response.workflow_run_id.as_str(),
+        );
         Ok(response.workflow_run_id)
     }
 }

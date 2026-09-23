@@ -74,24 +74,49 @@
 //!
 //! Triggering a run opens a `tracing` span named the way the official Go SDK
 //! names its own: `hatchet.run_workflow` around [`Task::run_no_wait`],
-//! [`Task::run`] and their [`Workflow`] counterparts (for `run`, until the
-//! result arrives), and one `hatchet.run_workflows` around a `run_many`. They
-//! are `INFO` spans with the attributes `instrumentor`,
-//! `hatchet.workflow_name` (as declared), `hatchet.child_workflow_run_id` or
-//! `hatchet.num_workflows`, and the `otel.kind`/`otel.status_*` fields a
-//! `tracing-opentelemetry` layer turns into a producer span and its status.
-//! They exist with or without any feature, and never record a run's input or
-//! metadata.
+//! [`Task::run`], their [`Workflow`] counterparts and [`Context::spawn`],
+//! [`Context::spawn_workflow`], [`Context::run`] and
+//! [`DurableContext::spawn`] (for `run`, until the result arrives), and one
+//! `hatchet.run_workflows` around a `run_many` or
+//! [`DurableContext::spawn_many`]. They are producer spans with the
+//! attributes `instrumentor`, `hatchet.workflow_name` (as declared),
+//! `hatchet.child_workflow_run_id` or `hatchet.num_workflows`. Pushing events
+//! opens `hatchet.push_event` (`hatchet.event_key`, the key as given) or one
+//! `hatchet.bulk_push_event` (`hatchet.num_events`).
 //!
-//! With the `otel` feature (off by default), a trigger also writes its span's
-//! W3C `traceparent` (version `00`) into the run's additional metadata under
-//! the key `"traceparent"` — the key the official SDKs use — replacing a
-//! value already there, as they do; a `run_many` writes its one span's value
-//! into every run. That happens only when the subscriber has a
-//! `tracing-opentelemetry` 0.33 layer (built on `opentelemetry` 0.32, the
-//! pair this crate links) and the span is enabled; otherwise the metadata is
-//! sent as given. No OpenTelemetry type appears in this crate's API, and the
-//! OpenTelemetry SDK and exporters are the application's own choice.
+//! A worker runs each action inside `hatchet.start_step_run`, a consumer span
+//! with the attributes Go's middleware sets (tenant, worker, workflow run,
+//! step run, step id, action and step names, retry count; workflow, workflow
+//! version, parent run, child index and child key when the action has them);
+//! the handler runs inside it, so what the handler opens — a child's trigger
+//! above all — is its child. A batch is one such span for the whole batch
+//! (with `hatchet.batch_id` and `hatchet.batch_size`, this SDK's own). An
+//! engine-sent cancellation opens `hatchet.cancel_step_run`, as the official
+//! Python SDK does (Go opens nothing there). A failed or panicking handler
+//! marks the run's span as an error; a cancelled run's status is left unset.
+//!
+//! All of these are `INFO` spans carrying the `otel.kind`/`otel.status_*`
+//! fields a `tracing-opentelemetry` layer turns into a span kind and status.
+//! They exist with or without any feature, and never record a run's input,
+//! output or metadata.
+//!
+//! With the `otel` feature (off by default), the trace crosses the engine. A
+//! trigger — a child spawned from a handler and a pushed event included —
+//! writes its span's W3C `traceparent` (version `00`) into the run's or
+//! event's additional metadata under the key `"traceparent"`, the key the
+//! official SDKs use, replacing a value already there, as they do; a
+//! `run_many` or `spawn_many` writes its one span's value into every run. A
+//! worker makes `hatchet.start_step_run` a child of the `traceparent` in the
+//! action's metadata; a value that is not a valid version-`00` (or later)
+//! W3C `traceparent` — missing, not a string, the wrong length, uppercase,
+//! version `ff`, all-zero ids — is ignored and the run starts a trace of its
+//! own. Only `traceparent` is written or read; a `tracestate` in the
+//! metadata is passed through untouched. All of that happens only when the
+//! subscriber has a `tracing-opentelemetry` 0.33 layer (built on
+//! `opentelemetry` 0.32, the pair this crate links) and the span is enabled;
+//! otherwise the metadata is sent as given and runs are roots. No
+//! OpenTelemetry type appears in this crate's API, and the OpenTelemetry SDK
+//! and exporters are the application's own choice.
 //!
 //! Declare a task, register it on a worker, and let the engine hand it work.
 //! The handler's [`Context`] is how it talks back: logging, asking for more

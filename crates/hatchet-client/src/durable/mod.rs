@@ -24,11 +24,12 @@ use hatchet_proto::v1::DurableEventLogEntryRef;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use tracing::{Instrument, Span};
 
 use crate::declare::condition::to_durable_proto;
 use crate::durable::stream::DurableStream;
 use crate::trigger::ParentRef;
-use crate::{Condition, ConditionSet, Context, Error, RunOpts, Task, TaskError};
+use crate::{Condition, ConditionSet, Context, Error, RunOpts, Task, TaskError, otel};
 
 /// How a durable failure reaches the engine.
 ///
@@ -562,10 +563,16 @@ impl DurableContext {
         I: Serialize,
         O: DeserializeOwned,
     {
-        let mut handles = self
-            .spawn_all(task.name(), std::slice::from_ref(input), &opts)
-            .await?;
-        Ok(handles.pop().expect("one input, one handle"))
+        let span = otel::run_workflow(task.name());
+        let spawned = self
+            .spawn_all(task.name(), std::slice::from_ref(input), &opts, &span)
+            .instrument(span.clone())
+            .await;
+        otel::record_result(&span, &spawned);
+        let mut handles = spawned?;
+        let handle = handles.pop().expect("one input, one handle");
+        span.record("hatchet.child_workflow_run_id", handle.run_id());
+        Ok(handle)
     }
 
     /// [`spawn`](Self::spawn) for several children of the same task, in
@@ -618,16 +625,26 @@ impl DurableContext {
         I: Serialize,
         O: DeserializeOwned,
     {
-        self.spawn_all(task.name(), inputs, &opts).await
+        // Go's `RunMany` opens `hatchet.run_workflows` whatever the count
+        // (`sdks/go/workflow.go:1070-1077`).
+        let span = otel::run_workflows(task.name(), inputs.len());
+        let spawned = self
+            .spawn_all(task.name(), inputs, &opts, &span)
+            .instrument(span.clone())
+            .await;
+        otel::record_result(&span, &spawned);
+        spawned
     }
 
     /// The one path both spawns take. The order of the steps is the whole
-    /// point, so it is numbered.
+    /// point, so it is numbered. Every child's trigger carries `span`'s
+    /// traceparent (with the `otel` feature).
     async fn spawn_all<I, O>(
         &self,
         name: &str,
         inputs: &[I],
         opts: &RunOpts,
+        span: &Span,
     ) -> Result<Vec<DurableRunHandle<O>>, TaskError>
     where
         I: Serialize,
@@ -661,21 +678,28 @@ impl DurableContext {
         let namespace = self.namespace()?;
         let mut requests = Vec::with_capacity(inputs.len());
         for input in inputs {
-            requests.push(
-                crate::trigger::request(
-                    &namespace,
-                    name,
-                    input,
-                    opts,
-                    Some(ParentRef {
-                        workflow_run_id: self.context.workflow_run_id(),
-                        task_run_external_id: self.context.task_run_id(),
-                        child_index: self.context.claim_child_index(),
-                        worker_id: self.context.worker_id(),
-                    }),
-                )
-                .map_err(task_error)?,
-            );
+            let mut request = crate::trigger::request(
+                &namespace,
+                name,
+                input,
+                opts,
+                Some(ParentRef {
+                    workflow_run_id: self.context.workflow_run_id(),
+                    task_run_external_id: self.context.task_run_id(),
+                    child_index: self.context.claim_child_index(),
+                    worker_id: self.context.worker_id(),
+                }),
+            )
+            .map_err(task_error)?;
+            // The spawn's own span, as Go injects before its durable path
+            // (`sdks/go/workflow.go:1000`, `:1021`). A replay sends a
+            // different one: the engine leaves metadata out of a log entry's
+            // determinism check (v0.107.0: `pkg/repository/durable_events.go:784-785`),
+            // and the P10 spike measured a replay being handed the same child
+            // on v0.107.0 (v0.85.0-v0.106.x unmeasured). The child keeps the
+            // first attempt's traceparent.
+            otel::inject(span, &mut request.additional_metadata);
+            requests.push(request);
         }
 
         // 3. One request, one ack — under the same lock every durable request

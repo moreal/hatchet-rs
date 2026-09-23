@@ -16,6 +16,7 @@ use serde_json::Value;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, Span};
 
 use super::events;
 use crate::batch::{self, BatchMemberId, BatchReport};
@@ -24,7 +25,7 @@ use crate::declare::RegisteredAction;
 use crate::durable::DurableInvocation;
 use crate::durable::eviction::EvictionBook;
 use crate::durable::stream::DurableStream;
-use crate::{Client, Context, TaskError};
+use crate::{Client, Context, TaskError, otel};
 
 /// How a report reaches the engine.
 ///
@@ -172,7 +173,12 @@ impl Runner {
         match ActionType::try_from(action.action_type) {
             Ok(ActionType::StartStepRun) => self.start(action),
             Ok(ActionType::StartBatch) => self.start_batch(action),
-            Ok(ActionType::CancelStepRun) => self.cancel(&action.task_run_external_id),
+            Ok(ActionType::CancelStepRun) => {
+                // Python's span (`instrumentor.py:524-541`); Go names it but
+                // opens none for a cancellation.
+                let span = otel::cancel_step_run(&action.task_run_external_id);
+                span.in_scope(|| self.cancel(&action.task_run_external_id));
+            }
             Ok(other) => tracing::warn!(
                 action_type = other.as_str_name(),
                 action_id = %action.action_id,
@@ -488,6 +494,12 @@ async fn run(inner: &Inner, action: AssignedAction, cancel: CancellationToken) {
         return;
     }
 
+    // The run's span, from STARTED to its terminal report — the extent of Go's
+    // middleware around a step run (`sdks/go/opentelemetry/middleware.go:50-68`).
+    // With the `otel` feature it continues the trace the action's metadata
+    // names. A run that never started (cancelled while queued, above) has none.
+    let span = otel::start_step_run(&action, &inner.worker_id);
+
     // STARTED goes out while the handler runs, so a slow report does not
     // delay the work.
     let started = tokio::spawn({
@@ -496,7 +508,9 @@ async fn run(inner: &Inner, action: AssignedAction, cancel: CancellationToken) {
         async move { report(event).await }
     });
 
-    let outcome = execute(inner, &action, cancel.clone(), slot).await;
+    let outcome = execute(inner, &action, cancel.clone(), slot, &span)
+        .instrument(span.clone())
+        .await;
 
     // ...but the run's terminal event must never overtake its STARTED.
     if let Err(error) = started.await {
@@ -518,15 +532,21 @@ async fn run(inner: &Inner, action: AssignedAction, cancel: CancellationToken) {
     }
 
     let event = match outcome {
-        Outcome::Completed(output) => events::completed(&action, &inner.worker_id, &output),
+        Outcome::Completed(output) => {
+            otel::record_ok(&span);
+            events::completed(&action, &inner.worker_id, &output)
+        }
         Outcome::Failed(error) => {
-            tracing::warn!(
-                task_run_external_id = %action.task_run_external_id,
-                action_id = %action.action_id,
-                retryable = error.is_retryable(),
-                message = error.message(),
-                "a task run failed",
-            );
+            otel::record_error(&span, error.message());
+            span.in_scope(|| {
+                tracing::warn!(
+                    task_run_external_id = %action.task_run_external_id,
+                    action_id = %action.action_id,
+                    retryable = error.is_retryable(),
+                    message = error.message(),
+                    "a task run failed",
+                );
+            });
             events::failed(&action, &inner.worker_id, &error)
         }
         Outcome::Stopped => return,
@@ -541,6 +561,7 @@ async fn execute(
     action: &AssignedAction,
     cancel: CancellationToken,
     slot: Slot,
+    span: &Span,
 ) -> Outcome {
     let Some(registered) = inner.handlers.get(&action.action_id).cloned() else {
         return Outcome::Failed(TaskError::non_retryable(format!(
@@ -607,7 +628,13 @@ async fn execute(
     // The handler gets a task of its own so that a panic inside it fails the
     // run instead of unwinding the worker. The guard makes sure the handler
     // cannot outlive the run that owns it.
-    let mut handler_task = AbortOnDrop(tokio::spawn(async move { handler(context, input).await }));
+    //
+    // The handler's task carries the run's span: a task of its own does not
+    // inherit the caller's, and everything the handler opens — a child run's
+    // trigger above all — belongs under it.
+    let mut handler_task = AbortOnDrop(tokio::spawn(
+        async move { handler(context, input).await }.instrument(span.clone()),
+    ));
     match (&mut handler_task.0).await {
         Ok(Ok(output)) => Outcome::Completed(output),
         Ok(Err(error)) => Outcome::Failed(error),
@@ -685,6 +712,10 @@ async fn run_batch(inner: &Inner, action: AssignedAction, cancel: CancellationTo
         return;
     }
 
+    // One span for the whole batch, as it is one handler call; see
+    // `otel::start_batch_run`.
+    let span = otel::start_batch_run(&action, &inner.worker_id, members.len());
+
     // STARTED names every member and goes out before the handler is called,
     // as both official SDKs do (`pkg/worker/worker.go:867-885`), from a task of
     // its own so that a slow report does not delay the work.
@@ -694,7 +725,9 @@ async fn run_batch(inner: &Inner, action: AssignedAction, cancel: CancellationTo
         async move { report(event).await }
     });
 
-    let outcome = execute_batch(inner, &action, cancel.clone(), slot).await;
+    let outcome = execute_batch(inner, &action, cancel.clone(), slot, &span)
+        .instrument(span.clone())
+        .await;
 
     // ...but nothing terminal may overtake that STARTED.
     if let Err(error) = started.await {
@@ -716,16 +749,24 @@ async fn run_batch(inner: &Inner, action: AssignedAction, cancel: CancellationTo
     let report = match outcome {
         // Already one entry per member: the handler wrapper reconciles what the
         // handler answered against what it was given.
-        BatchOutcome::Reported(report) => report,
+        // A member that failed is that member's report, not the handler's
+        // failure: the handler call itself went through.
+        BatchOutcome::Reported(report) => {
+            otel::record_ok(&span);
+            report
+        }
         BatchOutcome::FailedAll(error) => {
-            tracing::warn!(
-                batch_id = ?action.batch_id,
-                action_id = %action.action_id,
-                members = members.len(),
-                retryable = error.is_retryable(),
-                message = error.message(),
-                "a batch failed as a whole",
-            );
+            otel::record_error(&span, error.message());
+            span.in_scope(|| {
+                tracing::warn!(
+                    batch_id = ?action.batch_id,
+                    action_id = %action.action_id,
+                    members = members.len(),
+                    retryable = error.is_retryable(),
+                    message = error.message(),
+                    "a batch failed as a whole",
+                );
+            });
             batch::fail_all(&members, &error)
         }
         BatchOutcome::Stopped => return,
@@ -769,6 +810,7 @@ async fn execute_batch(
     action: &AssignedAction,
     cancel: CancellationToken,
     slot: Slot,
+    span: &Span,
 ) -> BatchOutcome {
     let Some(handler) = inner
         .handlers
@@ -799,7 +841,7 @@ async fn execute_batch(
     // of unwinding the worker, and cannot outlive the batch that owns it.
     let assignment = action.clone();
     let mut handler_task = AbortOnDrop(tokio::spawn(
-        async move { handler(context, assignment).await },
+        async move { handler(context, assignment).await }.instrument(span.clone()),
     ));
     match (&mut handler_task.0).await {
         Ok(Ok(report)) => BatchOutcome::Reported(report),

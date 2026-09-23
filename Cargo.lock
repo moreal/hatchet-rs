@@ -828,6 +828,8 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "hatchet-testkit",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "reqwest",
  "rustls",
  "serde",
@@ -835,6 +837,8 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "url",
 ]
 

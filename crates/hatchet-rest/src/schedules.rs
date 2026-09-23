@@ -9,6 +9,7 @@
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use tracing::Instrument;
 
 use crate::time::{deserialize, deserialize_option, format_rfc3339};
 use crate::transport::{Query, metadata_pairs};
@@ -239,6 +240,9 @@ impl SchedulesApi<'_> {
     /// official SDKs do. `at` is sent in RFC 3339 (UTC); an instant in the
     /// past is not refused — both supported engines accept it.
     ///
+    /// Runs inside a `hatchet.schedule_workflow` span, and adds no trace
+    /// context to the run's metadata (see [Tracing](crate#tracing)).
+    ///
     /// ```no_run
     /// # async fn example(rest: hatchet_rest::RestClient) -> hatchet_rest::Result<()> {
     /// use std::time::{Duration, SystemTime};
@@ -265,23 +269,49 @@ impl SchedulesApi<'_> {
         at: SystemTime,
         opts: TriggerOpts,
     ) -> Result<ScheduledRun> {
-        if workflow.is_empty() {
-            return Err(Error::InvalidArgument(
-                "a scheduled run needs a workflow".into(),
-            ));
+        // The span Go's schedules client opens (`sdks/go/features/schedules.go:57-64`):
+        // the workflow as the caller named it, and the instant. Go puts no
+        // trace context into the scheduled run's metadata; neither does this.
+        let trigger_at = format_rfc3339(at);
+        let span = tracing::info_span!(
+            "hatchet.schedule_workflow",
+            otel.kind = "producer",
+            otel.status_code = tracing::field::Empty,
+            otel.status_description = tracing::field::Empty,
+            instrumentor = "hatchet",
+            hatchet.workflow_name = workflow,
+            hatchet.trigger_at = trigger_at.as_str(),
+        );
+        let created = async {
+            if workflow.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "a scheduled run needs a workflow".into(),
+                ));
+            }
+            let (input, additional_metadata, priority) = opts.parts()?;
+            let body = CreateBody {
+                trigger_at,
+                input,
+                additional_metadata,
+                priority,
+            };
+            let workflow = self.client.workflow_name(workflow);
+            self.client
+                .inner
+                .call_json(Operation::ScheduledWorkflowRunCreate, &[&workflow], &body)
+                .await
         }
-        let (input, additional_metadata, priority) = opts.parts()?;
-        let body = CreateBody {
-            trigger_at: format_rfc3339(at),
-            input,
-            additional_metadata,
-            priority,
-        };
-        let workflow = self.client.workflow_name(workflow);
-        self.client
-            .inner
-            .call_json(Operation::ScheduledWorkflowRunCreate, &[&workflow], &body)
-            .await
+        .instrument(span.clone())
+        .await;
+        match &created {
+            Ok(_) => {
+                span.record("otel.status_code", "ok");
+            }
+            Err(error) => {
+                span.record("otel.status_description", error.to_string().as_str());
+            }
+        }
+        created
     }
 
     /// Lists scheduled runs (`workflow-scheduled:list`).
