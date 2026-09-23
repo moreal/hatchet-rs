@@ -3,7 +3,7 @@
 > **실행하는 에이전트에게:** 이 문서는 단계(P1–P11)별 작업 분해다. 각 단계를 시작할 때 superpowers:writing-plans로 **코드 수준 계획**(파일·테스트 코드·구현 코드·명령)을 `docs/plans/`에 먼저 쓰고, superpowers:subagent-driven-development(권장) 또는 superpowers:executing-plans로 실행한다. 단계마다 합격 기준을 모두 통과하고 보고한 뒤 다음 단계로 간다. 단계 간 이월 사항은 `docs/plans/carryover.md`에 적고, 처리하면 지운다.
 
 - 작성일: 2026-09-22
-- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)**, **P3 완료 (2026-09-22)**, **P4 완료 (2026-09-22)**, **P5 완료 (2026-09-22)**, **P6 완료 (2026-09-22)**, **P7 완료 (2026-09-22)**, **P8 완료 (2026-09-23)**, **P9 완료 (2026-09-23)**, **P10 완료 (2026-09-23)** — 아래 각 절 참조.
+- 상태: **완료** (P1–P10 구현·병합, P11은 하지 않기로 결정). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)**, **P3 완료 (2026-09-22)**, **P4 완료 (2026-09-22)**, **P5 완료 (2026-09-22)**, **P6 완료 (2026-09-22)**, **P7 완료 (2026-09-22)**, **P8 완료 (2026-09-23)**, **P9 완료 (2026-09-23)**, **P10 완료 (2026-09-23)** — 아래 각 절 참조.
 - 기준선: MVP(H0–H9) 완료. `main`의 `8715526` (`chore(changelog): manage the changelog with Sacho`). 크레이트 `hatchet-client`, `hatchet-proto`, `hatchet-testkit`, `hatchet-integration-tests`, `xtask`.
 - 목표: README "Not yet supported / roadmap"의 **모든 항목**과 `docs/plans/carryover.md`의 `## MVP 이후` **모든 항목**을 마일스톤에 배정해 구현한다. 구현하지 않기로 하는 항목은 이유와 함께 "결정 필요/보류"로 남긴다.
 - 제약: `AGENTS.md`와 동일. 특히 **커뮤니티 Rust SDK(eswolinsky3241, jakubadamw) 코드 참조·복사 금지**, 참고는 공식 Hatchet 저장소 v0.107.0(proto·Go·Python·TypeScript SDK)뿐. proto는 `api-contracts/`에 수정 없이 두고 생성 코드는 커밋한다(사용자에게 `protoc` 불필요). 최소 엔진 v0.80.0. 라이선스 MIT OR Apache-2.0. 게시·태그 푸시·공개 설정 변경은 대표 승인 없이 하지 않는다.
@@ -905,7 +905,9 @@ SDK 쪽 스팬 생성·traceparent 전파는 엔진 버전과 무관하다. 엔�
 
 ---
 
-## P11. 구버전 엔진(< v0.80.0) 지원 — **대표 결정 필요**
+## P11. 구버전 엔진(< v0.80.0) 지원 — **하지 않기로 결정 (2026-09-23)**
+
+> **대표 결정:** 구버전 엔진은 지원하지 않는다. 지원 범위는 **Hatchet v0.80.0 이상**으로 명시하고(README "Requirements"), 그보다 낮은 엔진은 `WorkerBuilder::build`에서 명확한 오류로 거부한다(이미 그렇게 동작한다). `Listen` v1 폴백·레거시 `slots`·`START_GET_GROUP_KEY`·v0 등록 경로는 만들지 않는다. 아래 조사 내용은 기록으로만 남긴다.
 
 > 설계 문서는 이 항목을 §1의 "MVP 이후"와 "**비목표**"에 **동시에** 올려 두었다. 그래서 조용히 빼지 않고 마지막 단계로 남겨 대표 결정을 받는다.
 
@@ -974,7 +976,7 @@ SDK 쪽 스팬 생성·traceparent 전파는 엔진 버전과 무관하다. 엔�
 | 17 | 공개 취소 API | 로드맵 6 / 이월 | **P4** | `/v1.AdminService/CancelTasks`(gRPC **존재**). `RunHandle::cancel()`도. **P4 완료.** |
 | 18 | 실행 출력 스트림 구독 | 로드맵 7 | **P5** | `SubscribeToWorkflowEvents` + `event_index` 재정렬 + `hangup`. **P5 완료** — 메타데이터 구독은 두 버전 모두 동작, `event_index`는 두 버전 모두 0-based·정확, `REORDER_BUFFER = 1`, `hangup`은 출력 완료 신호가 아니다. |
 | 19 | OpenTelemetry | 로드맵 8 | **P10 완료** | 선택 feature `otel`. 스팬 이름·속성은 Go와 동일, traceparent는 `additional_metadata["traceparent"]`. 두 지원 엔진에서 트리거→실행→자식 실행의 한 trace, 이벤트 전파, `cancel_step_run`, durable 재생(v0.107.0)을 통합 테스트로 확인. |
-| 20 | 구버전 엔진(<v0.80.0): `Listen` v1, 레거시 `slots`, `START_GET_GROUP_KEY` | 로드맵 9 | **P11 — 대표 결정 필요** | **권고: 선택 A**(폴백과 `slots`만, 미검증 표기). `START_GET_GROUP_KEY`와 v0 등록 경로는 하지 않기를 권고. |
+| 20 | 구버전 엔진(<v0.80.0): `Listen` v1, 레거시 `slots`, `START_GET_GROUP_KEY` | 로드맵 9 | **하지 않음 (대표 결정, 2026-09-23)** | 지원 범위는 v0.80.0 이상으로 명시. README Requirements 참조. |
 | 21 | gzip 끄기 | 로드맵 10 | **P3** | 공식 이름은 **설정 필드 `DisableGzipCompression`**이고 **환경변수는 존재하지 않는다**(Go/Python/TS 전수 grep). `ClientBuilder::gzip(bool)` + 새 환경변수 `HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION`. |
 | 22 | 치명적 스트림 오류 경로 좁히기 | 이월 | **P4** | 분류표는 유지, 인증 계열만 즉시 중단·나머지는 제한 드레인. Go와의 의도적 차이로 기록. **P4 완료.** |
 | 23 | 대소문자 구분 상호운용 확인(공식 SDK 컨테이너) | 이월 | **P1** | Python SDK 컨테이너를 통합 하네스에 추가. 결과를 README "Differences" 3번에 반영. |

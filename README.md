@@ -27,7 +27,14 @@ so a major-version bump of any of them is a breaking change for it.
 - Rust **1.88** or newer (edition 2024; the MSRV comes from tonic 0.14).
 - A Hatchet engine at **v0.80.0 or newer**. The worker checks this at
   `WorkerBuilder::build` and refuses to start against anything older;
-  `Client::check_engine_version()` asks on its own.
+  `Client::check_engine_version()` asks on its own. **Engines older than
+  v0.80.0 are not supported and support for them is not planned** — the
+  older wire (`Listen` v1, the legacy `slots` field, `START_GET_GROUP_KEY`)
+  is deliberately left out. Some features need a newer engine still:
+  durable child spawn v0.85.0 (`DURABLE_SPAWN_MIN_ENGINE_VERSION`), batch
+  tasks v0.98.0 (`BATCH_MIN_ENGINE_VERSION`), idempotency v0.107.0
+  (`IDEMPOTENCY_MIN_ENGINE_VERSION`); each is refused with a clear error on
+  an engine below its floor.
 - CI runs the real-engine integration suite against **v0.80.0** (the minimum)
   and **v0.107.0** (the baseline the protos come from), both as `hatchet-lite`
   in Docker.
@@ -341,8 +348,8 @@ None of these exist today, and none of them are faked:
   limitations). Durable tasks themselves, deterministic child spawn from a
   durable handler and worker-initiated eviction are all supported — see the
   table above.
-- Engines older than v0.80.0 (`Listen` v1, legacy `slots`,
-  `START_GET_GROUP_KEY`).
+
+Engines older than v0.80.0 are **not on the roadmap** (see Requirements).
 
 ## Differences from the official Go SDK
 

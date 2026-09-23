@@ -48,7 +48,7 @@
 
 ## P9 이후
 - **v0.80.0–v0.107.0 사이(v0.81.0–v0.106.x)는 REST 오퍼레이션을 하나도 재보지 않았다.** Task 0과 Task 10은 두 지원 버전만 쟀다 — 37개 전부 두 버전에서 서빙된다는 것(R1)이 그 사이에서도 유지되는지는 확인되지 않았다.
-- **429가 실제 엔진에서 관찰되지 않았다.** Task 0의 커브 스파이크는 37/60 burst로 429를 봤다는 기록이 있었으나, Task 10의 통합 테스트(두 버전 모두, 500 ms 폴링)에서는 한 번도 429가 오지 않았다 — 재시도-후-성공 경로(`429`/`502`/`503`/`504`, `Retry-After` 처리)는 `hatchet-testkit`의 목 서버로만 검증되었다.
+- **429는 실제 엔진에서 curl 스파이크로만 관찰했다.** Task 0의 curl 스파이크는 60건 연속 호출 중 37건에서 429를 받았고(두 버전 모두, `Retry-After` 없음), Task 10의 통합 테스트(두 버전 모두, 500 ms 폴링)에서는 한 번도 429가 오지 않았다 — 재시도-후-성공 경로(`429`/`502`/`503`/`504`, `Retry-After` 처리)는 `hatchet-testkit`의 목 서버로만 검증되었다.
 - **`branch_durable_task`는 durable 작업이나 실제 branch/node id에 대해 한 번도 보내지 않았다.** P6·P7의 "`branch_id`는 1만 관찰" 이월 항목과 같은 원인(분기를 만드는 `AdminService.BranchDurableTask`를 어느 태스크도 부르지 않았다) — REST의 `v1-durable-task:branch`도 비-durable 작업에 대해서만 불렀고, 두 엔진 모두 `500`을 돌려주는 것만 확인했다(엔진 결함으로 기록, README Known limitations).
 - **`restore`는 쫓겨난 적이 없는 작업에만 REST로 불렀다.** `Ok(true)`를 두 엔진에서 확인했지만, 실제로 쫓겨난 작업에 대한 REST `restore`는 시험하지 않았다(gRPC `RunsClient::restore_evicted`는 P7에서 쫓겨난 작업으로 검증됨).
 - **`worker:list`의 `labels` 쿼리가 `"key:value"` 모양을 받는지 엔진으로 확인하지 않았다.** 다른 모든 `key:value` 메타데이터 쿼리와의 유추로 그렇게 보낼 뿐이다.
@@ -76,3 +76,6 @@
 - **durable `wait_for`의 `or_group_id`가 재실행마다 새로 난수화된다**(P6 최종 리뷰): 재생된 `wait_for`는 로그의 것과 다른 group id를 싣는다. 두 엔진 모두 통과하지만(엔진이 group id를 결정성 비교에 쓰지 않는 것으로 보임) 확인되지 않은 가정이다. 결정적 group id(노드 순서 기반)로 바꿀지 검토.
 - **`DurableStream::send_pending`이 응답 읽기 `select!` 밖에서 `reserve()`를 기다린다**(P6 최종 리뷰 M1): 요청 큐(64)가 가득 차고 상대가 읽기를 멈추면 완료와 `worker_status`가 막힌다. 별도 전송 태스크로 분리 검토.
 - **배치 COMPLETED 보고가 전송 실패로 유실되면 모든 항목이 엔진에서 `Running`으로 남는다**(P8 최종 리뷰): 일반 작업의 단일 이벤트와 같은 노출이지만 배치는 항목 수만큼 영향이 크다. 보고 재시도 뒤에도 실패하면 로그만 남는다. 재전송 큐를 둘지 검토.
+
+## 하지 않기로 한 것
+- **v0.80.0 미만 엔진 지원**(P11, 2026-09-23 대표 결정): 지원 범위는 Hatchet v0.80.0 이상이며, `Listen` v1 폴백·레거시 `slots`·`START_GET_GROUP_KEY`·v0 등록 경로는 만들지 않는다. README "Requirements"에 명시했다. 로드맵에서 뺐다.
