@@ -1,6 +1,6 @@
 # Running the examples against hatchet-lite
 
-Eleven of these are `hatchet-client` examples and one, `rest_admin`, is
+Twelve of these are `hatchet-client` examples and one, `rest_admin`, is
 `hatchet-rest`'s. They need a real Hatchet engine to talk to; this walkthrough
 brings up `hatchet-lite` v0.107.0 in Docker, points the examples at it, runs
 each one, and cleans up afterwards.
@@ -188,6 +188,20 @@ together with one `run_many` call so the engine buffers them into a single
 `START_BATCH`, and the handler prints that it was called once with all five
 items before answering each one with its own output. Needs an engine that
 batches — v0.98.0 and newer; verified against `hatchet-lite` v0.107.0)
+
+```sh
+cargo run -p hatchet-client --example otel --features otel
+```
+Expected final line: `worker returned: hello, HATCHET`
+(needs the `otel` feature, which is why this is the one example with
+`--features otel` on the command line; it sets up an in-memory OpenTelemetry
+exporter and a `tracing-opentelemetry` layer, triggers `greet` inside its own
+`caller` span, and `greet`'s handler spawns a child run — `shout` — from
+inside the run's own span. It prints the trace id the caller's span carries
+and the trace id the worker's handler continued from the `traceparent` the
+trigger wrote into the run's metadata — the same id, both times, verified
+against `hatchet-lite` v0.107.0 — then the count of spans exported and how
+many distinct trace ids they carry: one, for all five)
 
 ```sh
 HATCHET_CLIENT_TOKEN="$HATCHET_CLIENT_TOKEN" HATCHET_CLIENT_SERVER_URL="http://localhost:8888" \

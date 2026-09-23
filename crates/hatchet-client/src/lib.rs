@@ -72,6 +72,14 @@
 //! that crate. The `tls-*` features are forwarded to it, so one TLS stack is
 //! linked. Without the feature, this crate links no HTTP client.
 //!
+//! With the `otel` feature (off by default), a trigger writes its span's W3C
+//! `traceparent` into the run's additional metadata and a worker continues
+//! the trace from the value it finds there — see "Tracing" below. It links
+//! OpenTelemetry's API (`opentelemetry` 0.32) and `tracing-opentelemetry`
+//! 0.33, never its SDK or an exporter.
+//!
+//! # Tracing
+//!
 //! Triggering a run opens a `tracing` span named the way the official Go SDK
 //! names its own: `hatchet.run_workflow` around [`Task::run_no_wait`],
 //! [`Task::run`], their [`Workflow`] counterparts and [`Context::spawn`],
@@ -109,8 +117,12 @@
 //! worker makes `hatchet.start_step_run` a child of the `traceparent` in the
 //! action's metadata; a value that is not a valid version-`00` (or later)
 //! W3C `traceparent` — missing, not a string, the wrong length, uppercase,
-//! version `ff`, all-zero ids — is ignored and the run starts a trace of its
-//! own. Only `traceparent` is written or read; a `tracestate` in the
+//! version `ff`, all-zero ids — is rejected by this SDK's own parser and the
+//! run starts a trace of its own, unless the *engine* has already replaced
+//! that value with a `traceparent` it derived itself (v0.107.0 does this for
+//! some malformed shapes; see the root README's "Tracing" section for which
+//! ones, per engine version), in which case the handler continues the
+//! engine's trace instead. Only `traceparent` is written or read; a `tracestate` in the
 //! metadata is passed through untouched. All of that happens only when the
 //! subscriber has a `tracing-opentelemetry` 0.33 layer (built on
 //! `opentelemetry` 0.32, the pair this crate links) and the span is enabled;

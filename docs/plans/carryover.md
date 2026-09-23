@@ -58,6 +58,16 @@
 - **`includeOrchestratorEvents`(v0.107.0의 `v1-workflow-run:get` 쿼리)는 노출하지 않았다.** v0.80.0에는 없는 쿼리라, 버전 게이트 없이 이 크레이트에 추가하면 바이트가 버전마다 달라진다 — 필요해지면 옵션으로 추가하고 v0.80.0 대조군으로 재확인할 것.
 - **`Pagination`의 의미는 두 버전 모두 같았다(실측).** `pagination`이 아예 없는 응답(v0.80.0의 `worker:list`, 두 버전의 `webhook:list`)만 `Option::None`으로 내렸을 뿐, 있는 곳에서는 필드 이름·의미가 버전 사이에 달라지지 않았다.
 
+## P10 이후
+- **엔진 수집기로의 전송은 만들지 않았고 시험하지도 않았다.** Go·Python의 계측기는 기본으로 엔진의 OTLP 수집기에 보낸다(`sdks/go/opentelemetry/instrumentor.go:80-117`, `exporter.go:54-74`). 필요해지면 `otel-collector` 같은 별도 피처로 `opentelemetry-otlp`를 검토한다(자체 tonic 줄과의 맞물림을 먼저 볼 것).
+- **이벤트의 `hatchet__source_workflow_run_id`/`hatchet__source_step_run_id`를 넣지 않는다**(`pkg/client/event.go:331-344`). `EventsClient::push`가 자신이 어느 실행 안에서 불렸는지 모른다 — 핸들러에서 부르는 푸시(`Context`에 `push_event` 같은 것)를 만들 때 함께 볼 것. 엔진은 이 키로 이벤트가 트리거한 실행의 trace id를 정한다(`pkg/repository/trigger.go:631-635`).
+- **Go의 `HatchetAttributeSpanProcessor`를 따라 하지 않았다**(`span_processor.go:23-37` — 실행 안의 모든 자식 스팬에 `hatchet.*` 속성을 복사). 우리 쪽 자식 스팬은 실행 스팬의 자식이라 트레이스로는 묶이지만 `hatchet.step_run_id`로는 검색되지 않는다.
+- **Python에만 있는 것은 옮기지 않았다**: `hatchet.payload`·`hatchet.workflow_name`·`hatchet.triggering_event_*` 액션 속성, `HATCHET_CLIENT_OPENTELEMETRY_*` 설정(`config.py:79-100`), `hatchet.durable.wait_for` 스팬(`instrumentor.py:1143-1180`), 대량 트리거의 항목별 스팬.
+- **스팬이 `INFO`라 필터가 전파까지 끈다.** Go에는 레벨이 없다. 불만이 나오면 트리거·실행 스팬만 필터와 무관하게 전파하는 길(스팬이 꺼져도 들어온 traceparent를 그대로 넘기는 것)을 검토한다.
+- **`opentelemetry`/`tracing-opentelemetry` 짝을 함께 올려야 한다.** `opentelemetry 0.33`이 나왔지만 그 위의 `tracing-opentelemetry`가 아직 없다. 새 짝이 나오면 두 줄을 함께 올리고 README·CHANGES에 짝을 적는다(공개 API는 그대로이므로 우리 semver를 깨지 않는다 — 다만 사용자의 레이어 버전은 바뀐다).
+- **v0.81.0–v0.106.x는 재보지 않았다.** Task 0의 스파이크와 Task 5의 통합 테스트 모두 v0.80.0과 v0.107.0 두 버전만 쟀다 — 엔진이 traceparent가 없거나 손상된 값을 언제부터/어디까지 자기 것으로 대체하기 시작했는지(v0.107.0의 동작이 그 사이 어느 버전부터인지)는 미실측. 그리고 durable 재생이 첫 시도의 traceparent를 유지하는 것도 v0.107.0만 확인했다(v0.80.0은 durable spawn 자체가 `DURABLE_SPAWN_MIN_ENGINE_VERSION`(v0.85.0) 게이트 밖이라 애초에 시험 대상이 아니다).
+- **`Context::run`(스폰과 동시에 결과를 기다리는 트리거)이 실제 엔진에 대해 걸리는 현상을 관찰했다** — MVP 이후 항목이 아니라 P10 Task 6에서 `examples/otel.rs`를 실제 v0.107.0에 대해 돌리다가 우연히 발견한 것이라 여기에 남긴다. 자식(`shout`)을 `ctx.spawn`으로만 띄우고 결과를 기다리지 않으면 몇 초 안에 끝나고, `client.runs().details(child_run_id)`로 폴링해도 완료가 즉시 관찰되는데, 같은 자식을 핸들러 안에서 `ctx.run`으로 (트리거 + 대기를 한 번에) 부르면 자식 자체는 정상적으로 완료되는데도(`shout handler: running, about to return`이 찍힌다) `ctx.run`의 반환이 60초~180초 넘게 돌아오지 않았다(재현: 같은 프로세스, 같은 컨테이너, 여러 차례). 최상위에서 부르는 `Task::run`(중첩되지 않은 트리거)은 같은 환경에서 1초 이내로 끝난다 — 그래서 `RunListener`의 구독 메커니즘 자체보다는 핸들러 태스크 안에서 중첩 호출됐을 때만 걸리는 무언가로 보인다. `otel.rs` 예제는 이 경로를 피해서 `ctx.spawn` + 폴링으로 다시 짰다(코드에 위 관찰을 남겨 두었다). MockEngine 단위 테스트(`a_child_run_and_waited_for_is_one_span`)는 이 경로를 쓰지만 목 서버라 통과한다 — 실제 엔진에서 `Context::run`을 쓰는 통합 테스트가 없다는 뜻이기도 하다. **재현 조건과 정확한 원인은 다음 마일스톤이 별도로 파고들 것**: `tests/context.rs`나 통합 테스트에 `Context::run`을 실제 엔진에 대해 거는 테스트를 추가해 재현을 고정하고, `RunListener`가 워커의 액션 처리 태스크 안에서 (같은 `Client`로) 호출됐을 때만 구독이 늦거나 사라지는지부터 좁혀볼 것.
+
 ## 언제든 (유지보수자 전용 경로, 낮은 우선순위)
 - `xtask`의 `vendor::install`·`codegen::run`은 대상 디렉터리를 먼저 지운다. 중간 실패 시 부분 상태가 남는다(git으로 복구 가능). 고친다면 임시 디렉터리에 만든 뒤 교체.
 - `vendor-protos`의 PID 기반 임시 디렉터리 이름 → `tempfile::TempDir`.

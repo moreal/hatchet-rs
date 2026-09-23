@@ -193,6 +193,114 @@ TLS stack for both crates. The one difference: on the REST side, with both
 root-store features compiled in, `reqwest` trusts the *union* of the two
 stores, where the gRPC side above has native roots win.
 
+## Tracing
+
+Every trigger and every run is a [`tracing`](https://docs.rs/tracing) span,
+named and attributed the way the official Go SDK names its OpenTelemetry
+spans:
+
+| Span | Kind | Opened by | Attributes |
+|---|---|---|---|
+| `hatchet.run_workflow` | producer | `Task`/`Workflow::run` and `run_no_wait`; `Context::spawn`, `spawn_workflow` and `run`; `DurableContext::spawn` | `instrumentor`, `hatchet.workflow_name` (as declared), `hatchet.child_workflow_run_id` |
+| `hatchet.run_workflows` | producer | `run_many`; `DurableContext::spawn_many` | `instrumentor`, `hatchet.workflow_name`, `hatchet.num_workflows` |
+| `hatchet.start_step_run` | consumer | a worker running an action (one per batch) | `instrumentor`, `hatchet.tenant_id`, `hatchet.worker_id`, `hatchet.workflow_run_id`, `hatchet.step_run_id`, `hatchet.step_id`, `hatchet.action_name`, `hatchet.step_name`, `hatchet.retry_count`; and, when the action has them, `hatchet.workflow_id`, `hatchet.workflow_version_id`, `hatchet.parent_workflow_run_id`, `hatchet.child_workflow_index`, `hatchet.child_workflow_key` |
+| `hatchet.cancel_step_run` | consumer | an engine-sent cancellation (as in Python; Go opens none) | `instrumentor`, `hatchet.step_run_id` |
+| `hatchet.push_event` / `hatchet.bulk_push_event` | producer | `EventsClient::push` / `bulk_push` | `instrumentor`, `hatchet.event_key` (as given) / `hatchet.num_events` |
+| `hatchet.schedule_workflow` | producer | `hatchet-rest`'s `SchedulesApi::create` | `instrumentor`, `hatchet.workflow_name`, `hatchet.trigger_at` |
+
+A failure sets the span's status to an error carrying the message. No span
+carries a run's input, output or metadata. Kind and status are the
+`otel.kind`, `otel.status_code` and `otel.status_description` fields that
+`tracing-opentelemetry` reads; the spans are at `INFO`.
+
+Without any feature these are ordinary `tracing` spans: a `fmt` subscriber
+prints them, and a `tracing-opentelemetry` layer on your subscriber exports
+them as OpenTelemetry spans. They just do not cross the engine.
+
+### One trace across the engine: the `otel` feature
+
+With `otel`, a trigger writes its span's W3C trace context into the run's
+additional metadata under `traceparent` — the key and format the official Go
+and Python SDKs use — and a worker makes the value it finds there the parent
+of the run's `hatchet.start_step_run`. A trace started by a Rust client
+continues in a Go or Python worker, and the other way round.
+`examples/otel.rs` shows the whole chain, printing the trace id the caller's
+span carries and the trace id the worker's handler continued from it.
+
+```rust,ignore
+use opentelemetry::trace::TracerProvider as _;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+    .with_batch_exporter(your_exporter)
+    .build();
+tracing_subscriber::registry()
+    .with(tracing_subscriber::fmt::layer())
+    .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("my-service")))
+    .init();
+```
+
+- This crate is built on `opentelemetry` 0.32 and `tracing-opentelemetry`
+  0.33, and links neither OpenTelemetry's SDK nor an exporter. **Your
+  subscriber's layer must come from that same `tracing-opentelemetry` line**:
+  a layer of another line is a different type to this crate, and the trace
+  silently stops at the engine (a worker says so once, in a `warn`).
+- Nothing is injected when there is nothing to carry: without the feature,
+  without an OpenTelemetry layer, or with the span filtered out — a filter
+  that turns `hatchet_client` below `INFO` off turns propagation off with it.
+  A `traceparent` you put in `RunOpts::metadata` yourself then goes through
+  untouched in every one of those cases.
+- When a `tracing-opentelemetry` layer is active and there is a span to
+  carry, its `traceparent` **replaces** one already in the metadata — a
+  caller-supplied `traceparent` is only ever overwritten by this SDK when a
+  layer is installed, as the Go and Python SDKs do unconditionally.
+- Only `traceparent` crosses; `tracestate` does not (neither official SDK
+  carries it on a trigger). A value that is not a valid version-00
+  `traceparent` is ignored by this SDK's own parser, and the handler's span
+  starts a trace of its own — unless the engine has already replaced that
+  value with one of its own (see below), in which case the handler continues
+  whatever trace the engine started.
+- A handler runs inside its run's span: `opentelemetry::Context::current()`
+  and `tracing::Span::current()` both name it, and a child run it triggers is
+  traced under it. A task the handler starts with `tokio::spawn` is outside
+  the span unless you `instrument` it.
+- `Context::additional_metadata()` shows the `traceparent` a run arrived
+  with.
+- **Verified against both supported engines** (`hatchet-integration-tests`,
+  `otel::a_trace_runs_from_the_trigger_through_the_run_to_its_child` and
+  siblings): one trace runs from the caller, through the trigger, the
+  worker's run and a child it spawns; a `traceparent` pushed with an event
+  continues in the run that event triggers; an engine-sent cancellation opens
+  `hatchet.cancel_step_run` as a child of the run's own trace.
+- **Verified, per engine version, for a run that arrives without a valid
+  `traceparent`:** v0.107.0 adds an engine `traceparent` derived from the run
+  id (stable across a replay), so a worker's spans join the engine's own
+  trace even when no client started one; v0.80.0 adds nothing, and the run's
+  span starts a trace of its own. This holds both for a run with **no**
+  `traceparent` in its metadata and for one with a **malformed** value (for
+  example a plain string that is not the W3C shape at all): on v0.107.0 the
+  engine replaces the malformed value with one of its own derivation and the
+  run **continues that engine-derived trace** — it is not a fresh, isolated
+  root there, even though the value the client sent could not be parsed; on
+  v0.80.0 the malformed value reaches the handler exactly as sent, this SDK's
+  parser rejects it, and the run is a root. A version-`ff`, all-zero-id or
+  uppercase-hex value is instead kept as sent by both engines and rejected by
+  this SDK's parser the same way a v0.80.0 malformed value is. v0.81–v0.106
+  were not measured (see `docs/plans/carryover.md`).
+- **Verified against v0.107.0 only** (the durable-spawn gate,
+  `DURABLE_SPAWN_MIN_ENGINE_VERSION`, already excludes v0.80.0 from durable
+  spawn): a replayed durable spawn sends a new `traceparent`, but the engine
+  hands back the same child the first attempt started, which keeps that
+  first attempt's `traceparent` — the engine's determinism check ignores the
+  metadata.
+- `tracestate` is preserved by both engines and never touched by this SDK.
+- The SDK sets up no exporter and reads no `OTEL_*` variable — neither do the
+  official SDKs; configure your OpenTelemetry SDK as you would for any
+  service. The official instrumentors also export to the engine's own OTLP
+  collector by default; this SDK does not (Differences #13), and pointing
+  your own OTLP exporter at the engine has not been tried.
+
 ## Supported scope
 
 | Area | What is there |
@@ -203,6 +311,7 @@ stores, where the gRPC side above has native roots win.
 | Task context | Input, parent outputs, `was_skipped`, `step_run_errors` (in an on-failure handler), additional metadata, retry count, ids; `refresh_timeout`, `release_slot`, `log`, `put_stream` (read back with `Client::runs().stream`), `upsert_labels`; spawning child runs and awaiting them |
 | Durable tasks | `TaskBuilder::durable_handler` and the `DurableContext` it hands the handler: `sleep_for`, `sleep_until`, `wait_for_event`, `wait_for`/`wait_for_labeled` over the same `Condition`/`any_of` as a task's gates, `memo` and `now`, `spawn`/`spawn_many` to start deterministic child runs and await their results (`DurableRunHandle`); a reconnecting `V1Dispatcher.DurableTask` stream with a 1 Hz `worker_status`; a `durable` slot pool of its own (`WorkerBuilder::durable_slots`, 1000 by default); a diverged run reported non-retryable (`Error::Nondeterminism`); an engine-sent eviction cancelling the invocation without reporting it; worker-initiated eviction of a waiting durable invocation (`TaskBuilder::eviction_policy`, `EvictionPolicy`) and `RunsClient::restore_evicted` to requeue one directly |
 | Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels; sticky child runs (`RunOpts::sticky`); `rate_limits().put` to upsert a tenant-wide rate limit; `WorkflowResult::was_skipped`; `runs().cancel`/`replay`/`cancel_matching`/`replay_matching`/`details` and `RunHandle::cancel`/`WorkflowRunHandle::cancel`; `runs().stream`/`stream_by_metadata` and `RunHandle::stream`/`WorkflowRunHandle::stream` to read a run's output chunks in order |
+| Tracing | `tracing` spans named and attributed as the official SDKs' OpenTelemetry spans — `hatchet.run_workflow`/`run_workflows` (triggers and spawns), `hatchet.start_step_run` (a worker's run), `hatchet.cancel_step_run`, `hatchet.push_event`/`bulk_push_event`, and `hatchet.schedule_workflow` in `hatchet-rest`; with the `otel` feature, W3C `traceparent` propagation through a run's additional metadata, so one trace runs from a trigger through the engine to the run and its children — the same key and format as the Go and Python SDKs |
 | Batch tasks | `TaskBuilder::batch_handler`/`batch_broadcast_handler` with a `BatchConfig` (`max_size`, `max_interval`, `group_key`, `group_max_runs`); the engine buffers concurrent runs and hands them to one worker as a single `START_BATCH`, answered once with a `BatchInput`/`BatchOutput` pair reported per member over `SendBatchActionEvent`; needs an engine that batches (v0.98.0 and newer) — `WorkerBuilder::build` refuses an older one |
 | REST management API | `hatchet-rest` (or `hatchet-client`'s `rest` feature and `Client::rest()`): all 37 operations the official Go SDK's feature clients call — runs (get, status, list, cancel, replay, restore, durable branch), logs, crons, scheduled runs, workers (list, get, pause), workflows (list, find, delete), metrics, rate limits, tenant, filters, webhooks, CEL debug |
 
@@ -230,7 +339,6 @@ None of these exist today, and none of them are faked:
   limitations). Durable tasks themselves, deterministic child spawn from a
   durable handler and worker-initiated eviction are all supported — see the
   table above.
-- OpenTelemetry.
 - Engines older than v0.80.0 (`Listen` v1, legacy `slots`,
   `START_GET_GROUP_KEY`).
 
@@ -238,7 +346,7 @@ None of these exist today, and none of them are faked:
 
 ### Intentional design differences
 
-Twelve, recorded in [`AGENTS.md`](AGENTS.md):
+Thirteen, recorded in [`AGENTS.md`](AGENTS.md):
 
 1. **Graceful shutdown waits for the runs in flight.** Go does not; Python
    does, and this SDK follows Python. A worker asked to stop leaves the action
@@ -358,12 +466,19 @@ Twelve, recorded in [`AGENTS.md`](AGENTS.md):
     `sdks/python/hatchet_sdk/features/cron.py:259`) all apply
     that same rule — anything else would point a namespaced client's cron at
     a workflow that does not exist.
+13. **Tracing is `tracing`, and nothing is sent to the engine's collector.**
+    The Go and Python SDKs make OpenTelemetry spans directly and, by
+    default, export them to the engine's own OTLP collector with the tenant
+    token (`sdks/go/opentelemetry/instrumentor.go:80-117`). This SDK opens
+    `tracing` spans with the same names and attributes and leaves exporting
+    to your subscriber; the `otel` feature adds only the `traceparent` that
+    crosses the engine, in the same key and format as theirs.
 
 ### Other user-visible behavioural differences
 
 These are implementation choices, not design goals:
 
-13. **Cancelling, replaying and inspecting a run go over gRPC, not REST.**
+14. **Cancelling, replaying and inspecting a run go over gRPC, not REST.**
    The official Go SDK's `RunsClient.Cancel` and `.Replay` call the REST API
    (`V1TaskCancelWithBodyWithResponse`/`V1TaskReplayWithBodyWithResponse`,
    `sdks/go/features/runs.go:129-152`), and only `.GetDetails` uses gRPC
@@ -374,13 +489,13 @@ These are implementation choices, not design goals:
    message neither official SDK's gRPC path fills in (see Known
    limitations); the REST calls Go uses are in `hatchet-rest`
    (`Client::rest().runs()`) for those who want them.
-14. **A cancelled run is its own error, not an empty-message failure.** Both
+15. **A cancelled run is its own error, not an empty-message failure.** Both
    official SDKs report a cancelled run through the same path as a failed
    one, with nothing distinguishing the two beyond an empty message. This
    SDK reports it as `Error::RunCancelled` instead, matched against the wire
    shape described in Known limitations rather than a status field the
    result stream does not carry.
-15. **`cancel_matching`/`replay_matching` refuse a filter with no narrowing
+16. **`cancel_matching`/`replay_matching` refuse a filter with no narrowing
    criterion.** Neither official SDK does this in its own validation — the
    Python SDK's `BulkCancelReplayOpts` only checks that `ids` or `filters` is
    given, not that the filter itself narrows anything
@@ -388,49 +503,49 @@ These are implementation choices, not design goals:
    additionally requires at least one of `statuses`, `workflow_ids` or
    `additional_metadata`, because `since`/`until` alone still match every run
    of the whole tenant in the window — see Known limitations.
-16. **A run handle keeps its `Client` alive.** `RunHandle` and
+17. **A run handle keeps its `Client` alive.** `RunHandle` and
    `WorkflowRunHandle` now hold a clone of the `Client` they were started
    from (an `Arc`, so the cost is a reference) so they can cancel and wait on
    their own; the official SDKs' equivalents are not a design this SDK is
    diverging from so much as a consequence of adding `cancel()` to the
    handle itself.
-17. **A namespace that already ends in `_` is not given another one.**
+18. **A namespace that already ends in `_` is not given another one.**
    `dev_` stays `dev_`; Go turns it into `dev__`. Python and TypeScript behave
    as this SDK does.
-18. **`run_many` stops at the chunk that failed** and returns the ids it
+19. **`run_many` stops at the chunk that failed** and returns the ids it
    already started as `Error::PartialBulkTrigger` (or the plain error, when
    nothing was started). Go sends every remaining chunk and joins the errors,
    which costs the positional correspondence between ids and inputs. Verified
    against real engines: on success, `run_many` pairs results with inputs by
    position.
-19. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
+20. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
    and the engine *rejects* `Register` with `UNKNOWN` (`invalid sdk: UNKNOWN`)
    — observed against a real engine during development. The SDK sends `extra = "rust"` instead,
    and omits `language_version` too.
-20. **The heartbeat interval starts when a beat completes**, not when it was
+21. **The heartbeat interval starts when a beat completes**, not when it was
    due — 4 seconds either way, and the same as Python. Go measures start to
    start, which follows a slow beat with one right behind it.
-21. **An engine below v0.80.0, or one whose version string will not parse, is
+22. **An engine below v0.80.0, or one whose version string will not parse, is
    an error at worker startup** (`Error::UnsupportedEngine` /
    `Error::InvalidEngineVersion`). Go treats a version it cannot parse as
    supported.
-22. **No fallback to the v1 action stream.** Stream errors are classified as
+23. **No fallback to the v1 action stream.** Stream errors are classified as
     in Go (including `Unimplemented` as fatal), with one exception: Go's action
     listener answers `Unimplemented` on `ListenV2` by falling back to the older
     `Listen` stream, while this SDK requires `ListenV2` — every supported
     engine (v0.80.0 and later) has it — and surfaces the error.
-23. **An on-failure or on-success task keeps the name it was declared with.**
+24. **An on-failure or on-success task keeps the name it was declared with.**
     All three SDKs differ here: Go overwrites the on-failure task's readable id
     with `on-failure` and its action with `<workflow>:on-failure`, Python
     appends `-on-failure` / `-on-success` to the declared name, and this SDK
     sends the name as written. So the name in `Register.actions`, in the keys
     of `Context::step_run_errors`, and in the dashboard is the one in the
     source.
-24. **On-failure handlers are declared on a workflow, not on a task.**
+25. **On-failure handlers are declared on a workflow, not on a task.**
     `Workflow::on_failure` is the only way to declare one; Go additionally lets
     a standalone task carry one (`StandaloneTask.OnFailure`). A standalone task
     that needs one becomes a one-task `Workflow`.
-25. **A condition's event key carries the namespace.** The official Go SDK
+26. **A condition's event key carries the namespace.** The official Go SDK
     sends it exactly as written (`pkg/worker/condition/condition.go:137`); the
     official Python SDK applies the namespace
     (`sdks/python/hatchet_sdk/conditions.py`,
@@ -439,13 +554,13 @@ These are implementation choices, not design goals:
     same treatment a namespaced client could never satisfy its own condition.
     A key that already starts with the namespace is left alone, so another
     namespace's events can still be waited on by their full key.
-26. **`cancel_if` exists, because Python has it and the current Go SDK does
+27. **`cancel_if` exists, because Python has it and the current Go SDK does
     not.** `sdks/go` exposes only `WithWaitFor` and `WithSkipIf`; there is no
     `WithCancelIf` anywhere in the official repository at v0.107.0, and the
     `CancelIf` field survives only on the deprecated `pkg/client/create` task
     struct. The official Python SDK exposes all three gates, and so does this
     SDK.
-27. **A sleep or event `skip_if`/`cancel_if` with no sleep or event `wait_for`
+28. **A sleep or event `skip_if`/`cancel_if` with no sleep or event `wait_for`
     beside it is rejected** as an `Error::InvalidDeclaration`, where both
     official SDKs accept the declaration (Python's only check over the three
     gates is that their readable keys are unique). Verified against real
@@ -454,18 +569,18 @@ These are implementation choices, not design goals:
     finishes — no error, anywhere. Having parents does not help, and neither
     does a `wait_for` made only of parent conditions, which an integration
     test pins on both versions against a control task that does run.
-28. **An or-group id is minted while the registration request is built**, not
+29. **An or-group id is minted while the registration request is built**, not
     when the condition is declared. Go and Python give each condition a fresh
     UUID at construction and overwrite it when it joins an or-group; a
     `Condition` here carries no id at all, so two identical declarations
     compare equal and what a declaration maps to can be tested by value.
-29. **A parent condition's default key includes its expression.** The engine
+30. **A parent condition's default key includes its expression.** The engine
     tells one task's conditions apart by a `readable_data_key`: Go uses the
     bare parent name, so two conditions reading the same parent collide, and
     Python appends the expression *and* the current time, so the same
     declaration never maps twice to the same request. This SDK uses the
     parent's name, plus `:<expression>` when there is one.
-30. **`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` is this SDK's own name.** The
+31. **`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` is this SDK's own name.** The
     official Go SDK has a configuration field `DisableGzipCompression`
     (`pkg/client/client.go:153`, v1 option `WithDisableGzipCompression`) and
     no environment variable at all; Python and TypeScript have neither.
@@ -473,54 +588,67 @@ These are implementation choices, not design goals:
     compressed answers, which is exactly what Go does (it registers the gzip
     codec unconditionally with `grpc.UseCompressor("gzip")` only skipped when
     disabled, `pkg/client/client.go:354-357`).
-31. **`RunOpts::desired_worker_id` is honoured on its own.** The official
+32. **`RunOpts::desired_worker_id` is honoured on its own.** The official
     Python SDK drops a `desired_worker_id` unless `sticky` is also set
     (`sdks/python/hatchet_sdk/clients/admin.py:388-390`); the official Go SDK
     has no explicit id at all, only `WithRunSticky`. Naming a worker here
     sends it, because an option that is silently dropped is worse than one
     that fails.
-32. **`RunOpts::sticky()` from a client is an error, not a no-op** — there is
+33. **`RunOpts::sticky()` from a client is an error, not a no-op** — there is
     no worker to stick to.
-33. **A static rate limit's wire is Go's, not Python's.** The official
+34. **A static rate limit's wire is Go's, not Python's.** The official
     Python SDK always sends `limit_values_expr = "-1"` and
     `duration = MINUTE` for a static limit
     (`sdks/python/hatchet_sdk/types/rate_limit.py`, `to_proto`); this SDK
     leaves both unset for `RateLimit::new`, as Go does
     (`pkg/client/admin.go:882-916`), unless `.limit_expr(..)` or
     `.duration(..)` is called explicitly.
-34. **`DurableContext::wait_for_labeled` exists, because Python has it and
+35. **`DurableContext::wait_for_labeled` exists, because Python has it and
     the current Go SDK does not.** The official Go SDK always sends an empty
     `label` on a durable `wait_for` (`pkg/worker/context.go:1207`); the
     official Python SDK lets the caller set one, and this SDK follows Python.
     Both supported engines accept a filled label; what the dashboard does
     with it was not measured from here.
-35. **A durable wait ends when its run is cancelled.** Neither official SDK
+36. **A durable wait ends when its run is cancelled.** Neither official SDK
     wakes a handler parked on a durable wait when the run is cancelled or
     evicted before the wait was registered — it stands there until the worker
     drops it. This SDK fails the wait instead, so the handler returns; the
     run's terminal event is suppressed either way, so nothing is reported
     that would not have been.
-36. **REST errors say what went wrong.** Go's feature clients turn every
+37. **REST errors say what went wrong.** Go's feature clients turn every
     non-200 into one error string (`sdks/go/features/utils.go:7-19`), and
     `CronsClient.List`/`Get` return nothing at all on one
     (`crons.go:136-166`). `hatchet-rest` reports `Forbidden` (401/403),
     `NotFound` (a 404 with the engine's error body), `NotSupportedByEngine`
     (a 404 from the engine's router, or 501) and `Http` for the rest.
-37. **A REST delete succeeds on any 2xx.** The spec answers cron,
+38. **A REST delete succeeds on any 2xx.** The spec answers cron,
     scheduled-run and workflow deletes with 204; Go's check accepts only 200
     (`crons.go:128`, `schedules.go:120`, `workflows.go:116`) — verified
     against real engines, which answer 204 as the spec says.
-38. **`workflows().find` wants the exact name.** Go's `WorkflowsClient.Get`
+39. **`workflows().find` wants the exact name.** Go's `WorkflowsClient.Get`
     takes the first row of a name search (`workflows.go:48-69`), which for
     `greet` can be `greeter`.
-39. **A REST cancel/replay filter must narrow.** Same rule as `TasksFilter`
+40. **A REST cancel/replay filter must narrow.** Same rule as `TasksFilter`
     (15 above); Go sends whatever it is given.
-40. **Only a bodiless `GET` is retried over REST** — this is Go's policy
+41. **Only a bodiless `GET` is retried over REST** — this is Go's policy
     (`pkg/client/retry/rest.go:143-169`); Python's tenacity wrapper also
     retries 404 and 5xx on writes (`clients/rest/tenacity_utils.py:39-47`).
 
 ### Known limitations
 
+- **Tracing spans are at `INFO`, so a filter that turns them off also turns
+  off propagation.** A `RUST_LOG`/`EnvFilter` setting that drops
+  `hatchet_client` below `INFO` (or filters out the trigger/run spans by
+  name) means `otel::inject` has nothing to read a context from, and a run
+  goes out with no `traceparent` this SDK added, exactly as if the `otel`
+  feature were off.
+- **`otel` propagation needs your subscriber's `tracing-opentelemetry` layer
+  to be the same 0.33 line this SDK is built on.** A layer from a different
+  `tracing-opentelemetry` version compiles (it is still a `tracing::Layer`)
+  but is a different Rust type to this crate's context calls, so nothing is
+  injected or continued and the trace silently stops at the engine — a
+  worker logs one `warn` for the whole process the first time this happens,
+  not once per run.
 - **Sticky pins a run's tasks to one worker, but does not fail over.**
   `SOFT` and `HARD` both kept every task of a run on the worker that ran its
   first task (4/4 across four runs, on both v0.80.0 and v0.107.0, against a

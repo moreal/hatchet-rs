@@ -118,6 +118,15 @@ a client for an `https://` URL without one is `Error::Config`. With only
 `RestClient::builder().build()` installs aws-lc-rs as the default provider
 the first time it is called.
 
+## Tracing
+
+`SchedulesApi::create` opens a `hatchet.schedule_workflow` `tracing` span
+(`instrumentor`, `hatchet.workflow_name`, `hatchet.trigger_at`), the way the
+official Go SDK's schedules client does — no feature needed, and nothing is
+added to the scheduled run's own metadata. This crate links no OpenTelemetry
+crate on its own; see `hatchet-client`'s README for the `otel` feature that
+carries a trace across the engine, which lives there, not here.
+
 ## Errors and retries
 
 | Answer | Error |

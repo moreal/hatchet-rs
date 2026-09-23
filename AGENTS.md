@@ -51,7 +51,10 @@ each crate's own README.
   Go's `CronsClient.Create` does not (its `SchedulesClient.Create` does) —
   this SDK registers every workflow under its lowercased, namespaced name,
   so leaving the cron path unnamespaced would point it at a workflow that
-  does not exist.
+  does not exist; and tracing is `tracing` spans named as the official SDKs'
+  OpenTelemetry spans, with only the `traceparent` behind the `otel`
+  feature — nothing is exported to the engine's OTLP collector, which both
+  official instrumentors do by default.
 - Testing note: the eviction integration tests bring up their own worker
   (separate from the other durable tests') and budget at least 30 seconds —
   capacity eviction waits out a 10-second floor before a candidate is even
@@ -78,12 +81,16 @@ cargo test -p hatchet-client --test otel --locked
 cargo check --workspace --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 cargo build -p hatchet-client --examples --locked
+cargo build -p hatchet-client --examples --features otel --locked
 cargo build -p hatchet-rest --examples --locked
 ```
 
 The examples are a separate gate on purpose: the publish dry-run below builds
 only the libraries, so a broken example passes it. `hatchet-rest`'s own
 example (`rest_admin`) is built the same way, alongside `hatchet-client`'s.
+`examples/otel.rs` needs its feature (`required-features = ["otel"]` in
+`Cargo.toml`), so the first `--examples` build skips it and the examples are
+built a second time with `--features otel` to cover it.
 
 When touching TLS, `Cargo.toml` features, or `transport.rs`, also check the
 feature combinations CI checks — the one with no TLS at all included — for
@@ -164,6 +171,12 @@ out to `libc::kill` to check whether an owner is still alive).
   instead. See the "What the mock does not model" section of
   `hatchet-testkit`'s crate docs before concluding anything from a mock
   answer.
+- **A test that needs a `tracing-opentelemetry` layer installs it with
+  `tracing::subscriber::set_default`, never a global subscriber
+  (`tracing_subscriber::…::init()`).** A global subscriber is process-wide
+  and outlives the test; the per-thread default in `tests/otel.rs`'s
+  `Recording::install()` is scoped to the current-thread `#[tokio::test]`
+  that installs it, so one test's spans never leak into another's recording.
 - **Integration tests take a lowercase, unique namespace per test**
   (`harness::namespace("my_test")` → `it-my-test-k3f9qz`) and their own worker
   name, because they share one engine. Uppercase would not match: the SDK

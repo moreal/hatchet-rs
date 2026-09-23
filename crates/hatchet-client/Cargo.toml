@@ -66,6 +66,12 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sign
 tracing-opentelemetry.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "registry"] }
 
+# Needs the feature it shows; `cargo build --examples` without it skips this
+# one, so CI builds the examples a second time with `--features otel`.
+[[example]]
+name = "otel"
+required-features = ["otel"]
+
 # The default features, `rest` and `otel`: one crypto provider and one root
 # store. `--all-features` would pull in aws-lc-rs (a C/cmake build) for no
 # documentation gain.
