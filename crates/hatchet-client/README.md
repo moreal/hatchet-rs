@@ -101,12 +101,14 @@ feature that forwards to tonic's feature of the same name:
 | `tls-aws-lc` | no | aws-lc-rs as the crypto provider (needs a C toolchain and cmake) |
 | `tls-native-roots` | yes | verify the engine against the platform's trust store |
 | `tls-webpki-roots` | no | verify it against the bundled webpki roots |
+| `rest` | no | `Client::rest()`: the REST management API through `hatchet-rest` (links reqwest); the `tls-*` features are forwarded to it |
 
 With no crypto provider the crate still builds, and plaintext
 (`HATCHET_CLIENT_TLS_STRATEGY=none`) still works; `tls` and `mtls` then fail at
 `Client::new` with an `Error::Config` that names the features to enable. Native
 roots win when both root stores are compiled in, and
-`HATCHET_CLIENT_TLS_ROOT_CA_FILE` overrides both.
+`HATCHET_CLIENT_TLS_ROOT_CA_FILE` overrides both. Without `rest`, this crate
+links no HTTP client (a test in `xtask` checks the dependency graph).
 
 ## License
 

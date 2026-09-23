@@ -46,6 +46,18 @@
 - **배치 핸들러의 `Context`에서 무의미한 메서드(`log`, `put_stream`, `refresh_timeout`, `release_slot`)를 지금은 문서로만 경고하고 런타임에 거절하지 않는다.** 실제로 호출하면 빈 식별자(`task_run_id`가 빈 문자열 등)로 엔진에 요청을 보내고 조용히 실패하거나 아무 효과가 없다 — 컴파일 타임에 막을 수 없는 한, 배치 컨텍스트를 별도 타입으로 좁히거나 런타임에 `Err`를 돌려주는 안을 검토할 것.
 - **한 배치의 항목 하나만 취소하는 경로가 없다.** 장부 키가 `batch:<batch_id>`이므로 개별 멤버의 실행 id로 취소를 걸어도 아무것도 매치하지 않는다(무시된다) — 배치 전체를 취소하거나(그 배치를 지원하는 워커를 종료하거나) 기다리는 수밖에 없다. 엔진이 항목 단위 취소를 지원하게 되면 다시 볼 것.
 
+## P9 이후
+- **v0.80.0–v0.107.0 사이(v0.81.0–v0.106.x)는 REST 오퍼레이션을 하나도 재보지 않았다.** Task 0과 Task 10은 두 지원 버전만 쟀다 — 37개 전부 두 버전에서 서빙된다는 것(R1)이 그 사이에서도 유지되는지는 확인되지 않았다.
+- **429가 실제 엔진에서 관찰되지 않았다.** Task 0의 커브 스파이크는 37/60 burst로 429를 봤다는 기록이 있었으나, Task 10의 통합 테스트(두 버전 모두, 500 ms 폴링)에서는 한 번도 429가 오지 않았다 — 재시도-후-성공 경로(`429`/`502`/`503`/`504`, `Retry-After` 처리)는 `hatchet-testkit`의 목 서버로만 검증되었다.
+- **`branch_durable_task`는 durable 작업이나 실제 branch/node id에 대해 한 번도 보내지 않았다.** P6·P7의 "`branch_id`는 1만 관찰" 이월 항목과 같은 원인(분기를 만드는 `AdminService.BranchDurableTask`를 어느 태스크도 부르지 않았다) — REST의 `v1-durable-task:branch`도 비-durable 작업에 대해서만 불렀고, 두 엔진 모두 `500`을 돌려주는 것만 확인했다(엔진 결함으로 기록, README Known limitations).
+- **`restore`는 쫓겨난 적이 없는 작업에만 REST로 불렀다.** `Ok(true)`를 두 엔진에서 확인했지만, 실제로 쫓겨난 작업에 대한 REST `restore`는 시험하지 않았다(gRPC `RunsClient::restore_evicted`는 P7에서 쫓겨난 작업으로 검증됨).
+- **`worker:list`의 `labels` 쿼리가 `"key:value"` 모양을 받는지 엔진으로 확인하지 않았다.** 다른 모든 `key:value` 메타데이터 쿼리와의 유추로 그렇게 보낼 뿐이다.
+- **라우터 수준 404/501 → `Error::NotSupportedByEngine` 경로는 실제로 시험하지 못했다.** 이 크레이트에 원시 요청을 보낼 API가 없어서, 존재하지 않는 라우트에 대해 무엇이 오는지는 Task 0의 curl 스파이크로만 확인했고 통합 테스트로는 재현하지 못했다.
+- **`metrics().workflow`(`workflow:get:metrics`)가 성공하는 모습을 한 번도 보지 못했다.** Task 0과 Task 10 모두, 방금 등록한 워크플로에 대해 `500`만 받았다 — 성공 응답의 실제 모양(`WorkflowMetrics`)은 스펙만 보고 구현했다.
+- **Python에만 있는 REST 기능은 범위 밖으로 남겼다.** `tenant_get_task_stats`, `v1_task_list_status_metrics`, 스케줄의 bulk delete/update, `workflow_update`로 일시정지, Prometheus 스크랩 — 이 계획은 Go의 37개만 다룬다(Corrections 8번).
+- **`includeOrchestratorEvents`(v0.107.0의 `v1-workflow-run:get` 쿼리)는 노출하지 않았다.** v0.80.0에는 없는 쿼리라, 버전 게이트 없이 이 크레이트에 추가하면 바이트가 버전마다 달라진다 — 필요해지면 옵션으로 추가하고 v0.80.0 대조군으로 재확인할 것.
+- **`Pagination`의 의미는 두 버전 모두 같았다(실측).** `pagination`이 아예 없는 응답(v0.80.0의 `worker:list`, 두 버전의 `webhook:list`)만 `Option::None`으로 내렸을 뿐, 있는 곳에서는 필드 이름·의미가 버전 사이에 달라지지 않았다.
+
 ## 언제든 (유지보수자 전용 경로, 낮은 우선순위)
 - `xtask`의 `vendor::install`·`codegen::run`은 대상 디렉터리를 먼저 지운다. 중간 실패 시 부분 상태가 남는다(git으로 복구 가능). 고친다면 임시 디렉터리에 만든 뒤 교체.
 - `vendor-protos`의 PID 기반 임시 디렉터리 이름 → `tempfile::TempDir`.

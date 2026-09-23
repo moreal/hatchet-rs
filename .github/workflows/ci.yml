@@ -31,6 +31,10 @@ jobs:
       # The dry-run in `package` only verifies the libraries; examples have no
       # other gate.
       - run: cargo build -p hatchet-client --examples --locked
+      - run: cargo build -p hatchet-rest --examples --locked
+      # Also checked by `cargo test --workspace` above; run standalone so its
+      # "37 operations match" is visible in the log on its own.
+      - run: cargo xtask check-rest
 
   features:
     # `check` covers the default features and `--all-features`; these are the

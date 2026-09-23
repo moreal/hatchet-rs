@@ -46,7 +46,12 @@ each crate's own README.
   batch and throw away the outputs the handler did produce; and a batch task
   cannot declare `retries` (`Error::InvalidDeclaration`), where both official
   SDKs silently force it to `0` (`sdks/go/batch_task_test.go:75-87`,
-  `sdks/python/hatchet_sdk/runnables/workflow.py:1650`).
+  `sdks/python/hatchet_sdk/runnables/workflow.py:1650`); and `hatchet-rest`'s
+  `crons().create` namespaces the workflow name the way Python does, where
+  Go's `CronsClient.Create` does not (its `SchedulesClient.Create` does) —
+  this SDK registers every workflow under its lowercased, namespaced name,
+  so leaving the cron path unnamespaced would point it at a workflow that
+  does not exist.
 - Testing note: the eviction integration tests bring up their own worker
   (separate from the other durable tests') and budget at least 30 seconds —
   capacity eviction waits out a 10-second floor before a candidate is even
@@ -72,10 +77,12 @@ cargo test --workspace --all-features --locked
 cargo check --workspace --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 cargo build -p hatchet-client --examples --locked
+cargo build -p hatchet-rest --examples --locked
 ```
 
 The examples are a separate gate on purpose: the publish dry-run below builds
-only the libraries, so a broken example passes it.
+only the libraries, so a broken example passes it. `hatchet-rest`'s own
+example (`rest_admin`) is built the same way, alongside `hatchet-client`'s.
 
 When touching TLS, `Cargo.toml` features, or `transport.rs`, also check the
 feature combinations CI checks — the one with no TLS at all included — for
@@ -153,6 +160,10 @@ out to `libc::kill` to check whether an owner is still alive).
   either supported engine, and a sibling's start is at the engine's mercy
   (0.4 s to 12 s into the same run), so a gap between two arrivals says
   nothing.
+- **REST integration tests narrow every list to their own namespace, names
+  or metadata tag**; the engine's crons, filters, webhooks and runs are
+  shared by every test, both `hatchet-rest`'s own and every other
+  integration test's.
 - **A `TasksFilter::statuses` narrowing races the engine's own run-status
   bookkeeping**, which lags behind the handler: a handler that has visibly
   started (mpsc-observed) does not prove the engine's own status row has
@@ -191,8 +202,9 @@ config in `sacho.toml`). Never edit the unreleased region of `CHANGES.md` by
 hand — it is generated from the fragments in `changes.d/`.
 
 - A user-visible change comes with a fragment, in the same commit:
-  `sacho add --section hatchet-client <topic>` (or `hatchet-proto`), named after
-  the change, not an issue number. Write prose for users, one top-level list.
+  `sacho add --section hatchet-client <topic>` (or `hatchet-proto`, or
+  `hatchet-rest`), named after the change, not an issue number. Write prose
+  for users, one top-level list.
 - Then `sacho fmt` (formats fragments and refreshes `CHANGES.md`; if it reports
   a stale region, `sacho sync --force` first) and `sacho check`.
 - A commit that touches the checked paths but changes nothing users see carries

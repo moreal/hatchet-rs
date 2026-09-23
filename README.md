@@ -15,6 +15,7 @@ trigger runs from anywhere.
 |---|---|
 | `hatchet-client` | The SDK: configuration, task/workflow declaration, worker runtime, triggering, events |
 | `hatchet-proto` | Generated prost/tonic code for the Hatchet gRPC API (committed; no `protoc` needed) |
+| `hatchet-rest` | A client for the REST management API: runs, logs, crons, scheduled runs, workers, workflows, metrics, rate limits, tenant, filters, webhooks, CEL |
 
 Written from scratch against the official Hatchet repository at v0.107.0 (its
 protos and its Go, Python and TypeScript SDKs). `hatchet-proto` re-exports
@@ -45,6 +46,21 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 Once 0.1.0 is on crates.io this becomes `cargo add hatchet-client`, i.e.
 `hatchet-client = "0.1"`. `hatchet-proto` comes along as a dependency and is re-exported as
 `hatchet_client::hatchet_proto`, so you rarely need to add it yourself.
+
+For the REST management API, either add `hatchet-rest` on its own:
+
+```toml
+[dependencies]
+hatchet-rest = { git = "https://github.com/moreal/hatchet-rs" }
+```
+
+or turn on `hatchet-client`'s `rest` feature and reach it through
+`Client::rest()` (see Configuration below):
+
+```toml
+[dependencies]
+hatchet-client = { git = "https://github.com/moreal/hatchet-rs", features = ["rest"] }
+```
 
 ## Quick start
 
@@ -141,6 +157,15 @@ The token is a JWT whose payload the SDK base64-decodes without verifying the
 signature — the same thing the official SDKs do — to read those three claims.
 An empty environment variable counts as unset.
 
+`hatchet-rest` (directly, or through `Client::rest()`) resolves the same way
+from a smaller set: `HATCHET_CLIENT_TOKEN`, `HATCHET_CLIENT_SERVER_URL`,
+`HATCHET_CLIENT_TENANT_ID`, `HATCHET_CLIENT_NAMESPACE` and
+`HATCHET_CLIENT_TLS_ROOT_CA_FILE`. `HATCHET_CLIENT_TLS_STRATEGY` and mTLS do
+not apply to it — TLS is decided by the server URL's scheme instead, as it is
+for the official Go SDK's REST client. The integration test harness maps the
+engine's REST port (8888) alongside its gRPC port (7077) so both clients can
+reach the same `hatchet-lite` container.
+
 ## TLS features
 
 TLS is assembled from a rustls crypto provider and a root store, each behind a
@@ -161,6 +186,13 @@ root stores are compiled in, and `HATCHET_CLIENT_TLS_ROOT_CA_FILE` overrides
 both. CI checks `--no-default-features`, `tls-ring` alone, and
 `tls-aws-lc,tls-webpki-roots`.
 
+`hatchet-rest` has the same four features, with the same meaning, and
+`hatchet-client`'s `rest` feature forwards each one to it
+(`hatchet-rest?/tls-ring`, and so on), so a single feature choice links one
+TLS stack for both crates. The one difference: on the REST side, with both
+root-store features compiled in, `reqwest` trusts the *union* of the two
+stores, where the gRPC side above has native roots win.
+
 ## Supported scope
 
 | Area | What is there |
@@ -172,21 +204,32 @@ both. CI checks `--no-default-features`, `tls-ring` alone, and
 | Durable tasks | `TaskBuilder::durable_handler` and the `DurableContext` it hands the handler: `sleep_for`, `sleep_until`, `wait_for_event`, `wait_for`/`wait_for_labeled` over the same `Condition`/`any_of` as a task's gates, `memo` and `now`, `spawn`/`spawn_many` to start deterministic child runs and await their results (`DurableRunHandle`); a reconnecting `V1Dispatcher.DurableTask` stream with a 1 Hz `worker_status`; a `durable` slot pool of its own (`WorkerBuilder::durable_slots`, 1000 by default); a diverged run reported non-retryable (`Error::Nondeterminism`); an engine-sent eviction cancelling the invocation without reporting it; worker-initiated eviction of a waiting durable invocation (`TaskBuilder::eviction_policy`, `EvictionPolicy`) and `RunsClient::restore_evicted` to requeue one directly |
 | Client | `push`/`bulk_push` events; `run_no_wait`, `run` (waits for the result) and `run_many`; per-run desired worker labels; sticky child runs (`RunOpts::sticky`); `rate_limits().put` to upsert a tenant-wide rate limit; `WorkflowResult::was_skipped`; `runs().cancel`/`replay`/`cancel_matching`/`replay_matching`/`details` and `RunHandle::cancel`/`WorkflowRunHandle::cancel`; `runs().stream`/`stream_by_metadata` and `RunHandle::stream`/`WorkflowRunHandle::stream` to read a run's output chunks in order |
 | Batch tasks | `TaskBuilder::batch_handler`/`batch_broadcast_handler` with a `BatchConfig` (`max_size`, `max_interval`, `group_key`, `group_max_runs`); the engine buffers concurrent runs and hands them to one worker as a single `START_BATCH`, answered once with a `BatchInput`/`BatchOutput` pair reported per member over `SendBatchActionEvent`; needs an engine that batches (v0.98.0 and newer) — `WorkerBuilder::build` refuses an older one |
+| REST management API | `hatchet-rest` (or `hatchet-client`'s `rest` feature and `Client::rest()`): all 37 operations the official Go SDK's feature clients call — runs (get, status, list, cancel, replay, restore, durable branch), logs, crons, scheduled runs, workers (list, get, pause), workflows (list, find, delete), metrics, rate limits, tenant, filters, webhooks, CEL debug |
+
+### REST vs gRPC
+
+Cancel, replay, a run's details/status and restoring an evicted task each
+exist on both clients: `Client::runs()` reaches them over gRPC (`v1.AdminService`,
+no REST credentials or extra client needed), and `hatchet-rest`'s `RunsApi`
+reaches the same operations Go's `RunsClient` uses. `Client::rate_limits().put`
+(gRPC) and `hatchet-rest`'s `RateLimitsApi::list` (REST) similarly cover the
+one rate-limits operation each side has. Reach for `Client::runs()`/
+`rate_limits()` when a worker process or a trigger already holds a gRPC
+`Client`; reach for `hatchet-rest` (or `Client::rest()`) for anything gRPC
+does not expose at all — logs, crons, scheduled runs, worker
+administration, workflow listing, metrics, filters, webhooks, CEL — or for
+a standalone admin tool that has no reason to open a gRPC connection.
 
 ### Not yet supported / roadmap
 
 None of these exist today, and none of them are faked:
 
-- Durable branching (`AdminService.BranchDurableTask`). Durable tasks
-  themselves, deterministic child spawn from a durable handler and
-  worker-initiated eviction are all supported — see the table above.
-- The REST management API — runs, crons, schedules, workers, filters,
-  webhooks, logs, metrics. Cancelling, replaying and inspecting a run do not
-  wait on this: `Client::runs()` (`cancel`, `replay`, `cancel_matching`,
-  `replay_matching`, `details`) and `RunHandle::cancel`/
-  `WorkflowRunHandle::cancel` reach the same `v1.AdminService` RPCs over gRPC
-  instead, so no REST client and no second set of credentials are needed for
-  those.
+- Durable branching over gRPC (`AdminService.BranchDurableTask`). The REST
+  call the Go SDK uses is available as `hatchet_rest::RunsApi::branch_durable_task`,
+  and was only ever sent for a task that is not durable (see Known
+  limitations). Durable tasks themselves, deterministic child spawn from a
+  durable handler and worker-initiated eviction are all supported — see the
+  table above.
 - OpenTelemetry.
 - Engines older than v0.80.0 (`Listen` v1, legacy `slots`,
   `START_GET_GROUP_KEY`).
@@ -195,7 +238,7 @@ None of these exist today, and none of them are faked:
 
 ### Intentional design differences
 
-Eleven, recorded in [`AGENTS.md`](AGENTS.md):
+Twelve, recorded in [`AGENTS.md`](AGENTS.md):
 
 1. **Graceful shutdown waits for the runs in flight.** Go does not; Python
    does, and this SDK follows Python. A worker asked to stop leaves the action
@@ -304,28 +347,40 @@ Eleven, recorded in [`AGENTS.md`](AGENTS.md):
     member came back as a new single-item `START_BATCH`, measured against
     v0.107.0), so silently overwriting it would hide a setting that quietly
     does nothing rather than one that never had a chance to.
+12. **A cron is created for the namespaced workflow name.** The official Go
+    SDK's `CronsClient.Create` sends the workflow name as given
+    (`sdks/go/features/crons.go:71-110`) while its `SchedulesClient.Create`
+    applies the namespace (`sdks/go/features/schedules.go:68`); Python
+    applies it to both (`sdks/python/hatchet_sdk/features/cron.py:120`,
+    `scheduled.py`). This SDK registers every workflow under its lowercased,
+    namespaced name, so `crons().create`, `schedules().create` and the
+    `workflow_name` filter of `crons().list` (which Go and Python send raw,
+    `sdks/python/hatchet_sdk/features/cron.py:259`) all apply
+    that same rule — anything else would point a namespaced client's cron at
+    a workflow that does not exist.
 
 ### Other user-visible behavioural differences
 
 These are implementation choices, not design goals:
 
-12. **Cancelling, replaying and inspecting a run go over gRPC, not REST.**
+13. **Cancelling, replaying and inspecting a run go over gRPC, not REST.**
    The official Go SDK's `RunsClient.Cancel` and `.Replay` call the REST API
    (`V1TaskCancelWithBodyWithResponse`/`V1TaskReplayWithBodyWithResponse`,
    `sdks/go/features/runs.go:129-152`), and only `.GetDetails` uses gRPC
-   (`sdks/go/features/runs.go:76-88`). This SDK has no REST client at all, so
-   `Client::runs()` reaches `CancelTasks`, `ReplayTasks` and `GetRunDetails`
-   over the same gRPC connection as everything else — one fewer credential
-   and one fewer client to configure, at the cost of a `TasksFilter` that is
-   this SDK's own encoding of a wire message neither official SDK's gRPC
-   path fills in (see Known limitations).
-13. **A cancelled run is its own error, not an empty-message failure.** Both
+   (`sdks/go/features/runs.go:76-88`). `Client::runs()` reaches `CancelTasks`,
+   `ReplayTasks` and `GetRunDetails` over the same gRPC connection as
+   everything else — one fewer credential and one fewer client to configure,
+   at the cost of a `TasksFilter` that is this SDK's own encoding of a wire
+   message neither official SDK's gRPC path fills in (see Known
+   limitations); the REST calls Go uses are in `hatchet-rest`
+   (`Client::rest().runs()`) for those who want them.
+14. **A cancelled run is its own error, not an empty-message failure.** Both
    official SDKs report a cancelled run through the same path as a failed
    one, with nothing distinguishing the two beyond an empty message. This
    SDK reports it as `Error::RunCancelled` instead, matched against the wire
    shape described in Known limitations rather than a status field the
    result stream does not carry.
-14. **`cancel_matching`/`replay_matching` refuse a filter with no narrowing
+15. **`cancel_matching`/`replay_matching` refuse a filter with no narrowing
    criterion.** Neither official SDK does this in its own validation — the
    Python SDK's `BulkCancelReplayOpts` only checks that `ids` or `filters` is
    given, not that the filter itself narrows anything
@@ -333,49 +388,49 @@ These are implementation choices, not design goals:
    additionally requires at least one of `statuses`, `workflow_ids` or
    `additional_metadata`, because `since`/`until` alone still match every run
    of the whole tenant in the window — see Known limitations.
-15. **A run handle keeps its `Client` alive.** `RunHandle` and
+16. **A run handle keeps its `Client` alive.** `RunHandle` and
    `WorkflowRunHandle` now hold a clone of the `Client` they were started
    from (an `Arc`, so the cost is a reference) so they can cancel and wait on
    their own; the official SDKs' equivalents are not a design this SDK is
    diverging from so much as a consequence of adding `cancel()` to the
    handle itself.
-16. **A namespace that already ends in `_` is not given another one.**
+17. **A namespace that already ends in `_` is not given another one.**
    `dev_` stays `dev_`; Go turns it into `dev__`. Python and TypeScript behave
    as this SDK does.
-17. **`run_many` stops at the chunk that failed** and returns the ids it
+18. **`run_many` stops at the chunk that failed** and returns the ids it
    already started as `Error::PartialBulkTrigger` (or the plain error, when
    nothing was started). Go sends every remaining chunk and joins the errors,
    which costs the positional correspondence between ids and inputs. Verified
    against real engines: on success, `run_many` pairs results with inputs by
    position.
-18. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
+19. **`runtime_info.language` is not sent.** The proto's SDK enum has no Rust,
    and the engine *rejects* `Register` with `UNKNOWN` (`invalid sdk: UNKNOWN`)
    — observed against a real engine during development. The SDK sends `extra = "rust"` instead,
    and omits `language_version` too.
-19. **The heartbeat interval starts when a beat completes**, not when it was
+20. **The heartbeat interval starts when a beat completes**, not when it was
    due — 4 seconds either way, and the same as Python. Go measures start to
    start, which follows a slow beat with one right behind it.
-20. **An engine below v0.80.0, or one whose version string will not parse, is
+21. **An engine below v0.80.0, or one whose version string will not parse, is
    an error at worker startup** (`Error::UnsupportedEngine` /
    `Error::InvalidEngineVersion`). Go treats a version it cannot parse as
    supported.
-21. **No fallback to the v1 action stream.** Stream errors are classified as
+22. **No fallback to the v1 action stream.** Stream errors are classified as
     in Go (including `Unimplemented` as fatal), with one exception: Go's action
     listener answers `Unimplemented` on `ListenV2` by falling back to the older
     `Listen` stream, while this SDK requires `ListenV2` — every supported
     engine (v0.80.0 and later) has it — and surfaces the error.
-22. **An on-failure or on-success task keeps the name it was declared with.**
+23. **An on-failure or on-success task keeps the name it was declared with.**
     All three SDKs differ here: Go overwrites the on-failure task's readable id
     with `on-failure` and its action with `<workflow>:on-failure`, Python
     appends `-on-failure` / `-on-success` to the declared name, and this SDK
     sends the name as written. So the name in `Register.actions`, in the keys
     of `Context::step_run_errors`, and in the dashboard is the one in the
     source.
-23. **On-failure handlers are declared on a workflow, not on a task.**
+24. **On-failure handlers are declared on a workflow, not on a task.**
     `Workflow::on_failure` is the only way to declare one; Go additionally lets
     a standalone task carry one (`StandaloneTask.OnFailure`). A standalone task
     that needs one becomes a one-task `Workflow`.
-24. **A condition's event key carries the namespace.** The official Go SDK
+25. **A condition's event key carries the namespace.** The official Go SDK
     sends it exactly as written (`pkg/worker/condition/condition.go:137`); the
     official Python SDK applies the namespace
     (`sdks/python/hatchet_sdk/conditions.py`,
@@ -384,13 +439,13 @@ These are implementation choices, not design goals:
     same treatment a namespaced client could never satisfy its own condition.
     A key that already starts with the namespace is left alone, so another
     namespace's events can still be waited on by their full key.
-25. **`cancel_if` exists, because Python has it and the current Go SDK does
+26. **`cancel_if` exists, because Python has it and the current Go SDK does
     not.** `sdks/go` exposes only `WithWaitFor` and `WithSkipIf`; there is no
     `WithCancelIf` anywhere in the official repository at v0.107.0, and the
     `CancelIf` field survives only on the deprecated `pkg/client/create` task
     struct. The official Python SDK exposes all three gates, and so does this
     SDK.
-26. **A sleep or event `skip_if`/`cancel_if` with no sleep or event `wait_for`
+27. **A sleep or event `skip_if`/`cancel_if` with no sleep or event `wait_for`
     beside it is rejected** as an `Error::InvalidDeclaration`, where both
     official SDKs accept the declaration (Python's only check over the three
     gates is that their readable keys are unique). Verified against real
@@ -399,18 +454,18 @@ These are implementation choices, not design goals:
     finishes — no error, anywhere. Having parents does not help, and neither
     does a `wait_for` made only of parent conditions, which an integration
     test pins on both versions against a control task that does run.
-27. **An or-group id is minted while the registration request is built**, not
+28. **An or-group id is minted while the registration request is built**, not
     when the condition is declared. Go and Python give each condition a fresh
     UUID at construction and overwrite it when it joins an or-group; a
     `Condition` here carries no id at all, so two identical declarations
     compare equal and what a declaration maps to can be tested by value.
-28. **A parent condition's default key includes its expression.** The engine
+29. **A parent condition's default key includes its expression.** The engine
     tells one task's conditions apart by a `readable_data_key`: Go uses the
     bare parent name, so two conditions reading the same parent collide, and
     Python appends the expression *and* the current time, so the same
     declaration never maps twice to the same request. This SDK uses the
     parent's name, plus `:<expression>` when there is one.
-29. **`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` is this SDK's own name.** The
+30. **`HATCHET_CLIENT_DISABLE_GZIP_COMPRESSION` is this SDK's own name.** The
     official Go SDK has a configuration field `DisableGzipCompression`
     (`pkg/client/client.go:153`, v1 option `WithDisableGzipCompression`) and
     no environment variable at all; Python and TypeScript have neither.
@@ -418,33 +473,51 @@ These are implementation choices, not design goals:
     compressed answers, which is exactly what Go does (it registers the gzip
     codec unconditionally with `grpc.UseCompressor("gzip")` only skipped when
     disabled, `pkg/client/client.go:354-357`).
-30. **`RunOpts::desired_worker_id` is honoured on its own.** The official
+31. **`RunOpts::desired_worker_id` is honoured on its own.** The official
     Python SDK drops a `desired_worker_id` unless `sticky` is also set
     (`sdks/python/hatchet_sdk/clients/admin.py:388-390`); the official Go SDK
     has no explicit id at all, only `WithRunSticky`. Naming a worker here
     sends it, because an option that is silently dropped is worse than one
     that fails.
-31. **`RunOpts::sticky()` from a client is an error, not a no-op** — there is
+32. **`RunOpts::sticky()` from a client is an error, not a no-op** — there is
     no worker to stick to.
-32. **A static rate limit's wire is Go's, not Python's.** The official
+33. **A static rate limit's wire is Go's, not Python's.** The official
     Python SDK always sends `limit_values_expr = "-1"` and
     `duration = MINUTE` for a static limit
     (`sdks/python/hatchet_sdk/types/rate_limit.py`, `to_proto`); this SDK
     leaves both unset for `RateLimit::new`, as Go does
     (`pkg/client/admin.go:882-916`), unless `.limit_expr(..)` or
     `.duration(..)` is called explicitly.
-33. **`DurableContext::wait_for_labeled` exists, because Python has it and
+34. **`DurableContext::wait_for_labeled` exists, because Python has it and
     the current Go SDK does not.** The official Go SDK always sends an empty
     `label` on a durable `wait_for` (`pkg/worker/context.go:1207`); the
     official Python SDK lets the caller set one, and this SDK follows Python.
     Both supported engines accept a filled label; what the dashboard does
     with it was not measured from here.
-34. **A durable wait ends when its run is cancelled.** Neither official SDK
+35. **A durable wait ends when its run is cancelled.** Neither official SDK
     wakes a handler parked on a durable wait when the run is cancelled or
     evicted before the wait was registered — it stands there until the worker
     drops it. This SDK fails the wait instead, so the handler returns; the
     run's terminal event is suppressed either way, so nothing is reported
     that would not have been.
+36. **REST errors say what went wrong.** Go's feature clients turn every
+    non-200 into one error string (`sdks/go/features/utils.go:7-19`), and
+    `CronsClient.List`/`Get` return nothing at all on one
+    (`crons.go:136-166`). `hatchet-rest` reports `Forbidden` (401/403),
+    `NotFound` (a 404 with the engine's error body), `NotSupportedByEngine`
+    (a 404 from the engine's router, or 501) and `Http` for the rest.
+37. **A REST delete succeeds on any 2xx.** The spec answers cron,
+    scheduled-run and workflow deletes with 204; Go's check accepts only 200
+    (`crons.go:128`, `schedules.go:120`, `workflows.go:116`) — verified
+    against real engines, which answer 204 as the spec says.
+38. **`workflows().find` wants the exact name.** Go's `WorkflowsClient.Get`
+    takes the first row of a name search (`workflows.go:48-69`), which for
+    `greet` can be `greeter`.
+39. **A REST cancel/replay filter must narrow.** Same rule as `TasksFilter`
+    (15 above); Go sends whatever it is given.
+40. **Only a bodiless `GET` is retried over REST** — this is Go's policy
+    (`pkg/client/retry/rest.go:143-169`); Python's tenacity wrapper also
+    retries 404 and 5xx on writes (`clients/rest/tenacity_utils.py:39-47`).
 
 ### Known limitations
 
@@ -461,7 +534,7 @@ These are implementation choices, not design goals:
   hang: the engine ran the child on a different worker in both directions
   (both engine versions). Naming a worker the child is not registered on is a
   silent no-op from the engine's side, even though this SDK still sends it
-  (see Differences #30).
+  (see Differences #31).
 - **Idempotency keys are only enforced on v0.107.0.** This SDK refuses to
   register a workflow that uses `Idempotency` against an older engine
   (`Error::UnsupportedFeature`, gated at `IDEMPOTENCY_MIN_ENGINE_VERSION`);
@@ -544,7 +617,7 @@ These are implementation choices, not design goals:
   UNIX_EPOCH` — and a filter with `since`/`until` as its only narrowing
   still matches every run of the whole tenant in that window, cancelled or
   replayed ones included; `cancel_matching`/`replay_matching` refuse such a
-  filter rather than send it (see Differences #14). `statuses` must be the
+  filter rather than send it (see Differences #15). `statuses` must be the
   engine's own enumerator names in upper case (`RunStatus::as_str`); anything
   else, including a lowercase name or a numeric code, comes back as a bare
   `Internal` error. A `statuses` filter also matches the engine's *own*
@@ -736,6 +809,36 @@ These are implementation choices, not design goals:
   run (or shutting the worker down) reaches it.
 - **A batch task cannot declare `retries`.** Declaring one is
   `Error::InvalidDeclaration` at registration — see Differences #11.
+- **`RunsApi::branch_durable_task` was never sent for a durable task or a
+  real branch/node id.** It was only observed against a non-durable task,
+  where both supported engines answer `500` (`Error::Http`); the engine
+  defect table below has the same finding for `v1-durable-task:branch`.
+- **`RunsApi::restore` was only called on a task that was never evicted.**
+  It answered `Ok(true)` on both engines there; restoring an actually
+  evicted task over REST was not exercised (the gRPC equivalent,
+  `RunsClient::restore_evicted`, was — see above).
+- **Engine defects, identical on both supported versions.**
+  `crons().get` on a missing or deleted cron id answers `500`
+  (`Error::Http`) rather than `404` — `Error::NotFound` is never reached
+  for a cron this way. `metrics().queue()` answers `400` "deprecated"
+  (`Error::Api`) rather than the metrics it names. `metrics().workflow`
+  answered `500` on every fixture tried; a successful answer from it was
+  not observed. A CEL syntax error answers HTTP `200` with an error body,
+  which this crate reports as `Error::Api { status: 200, .. }` rather than
+  a distinct status.
+- **`429` is real, and comes without `Retry-After`.** A burst of 60 back-to-
+  back calls in the curl spike drew `429` for 37 of them on both supported
+  `hatchet-lite` versions, never with a `Retry-After` header; the integration
+  tests, which poll every 500 ms, never drew one. The retry-then-succeed path
+  (`429`/`502`/`503`/`504`, `Retry-After`) is therefore verified against
+  `hatchet-testkit`'s mock server only, not against a real engine.
+- **`worker:list`'s `labels` query's `"key:value"` shape was not confirmed
+  against a real engine.** It is sent that way by analogy with every other
+  `key:value` metadata query this crate sends, but no integration test
+  filtered a worker list by label.
+- **REST support was only measured on v0.80.0 and v0.107.0.** Versions in
+  between (v0.81.0 through v0.106.x) were not tried against any REST
+  operation.
 
 ## Development
 

@@ -2,8 +2,8 @@
     and `unpause(id)`. A `WorkerListQuery` with nothing set sends no query
     at all, since none of `worker:list`'s parameters exists on v0.80.0.
     `Worker::runtime_info` and its `language` are optional: a
-    `hatchet-client` worker reports no language. Whether `pause` actually
-    turns a worker `PAUSED` has not been verified against a real engine.
+    `hatchet-client` worker reports no language. `pause`/`unpause` do turn a
+    worker `PAUSED`/`ACTIVE`, verified against real engines.
  -  `RestClient::metrics()`: `workflow(id, WorkflowMetricsQuery)`,
     `queue(QueueMetricsQuery)` and `task_queue()`;
     `WorkflowMetricsQuery::status` takes a `WorkflowRunStatus`. Both supported

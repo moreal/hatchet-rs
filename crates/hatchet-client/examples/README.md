@@ -1,9 +1,9 @@
 # Running the examples against hatchet-lite
 
-These eleven examples are runnable `cargo` examples in `hatchet-client`. They
-need a real Hatchet engine to talk to; this walkthrough brings up
-`hatchet-lite` v0.107.0 in Docker, points the examples at it, runs each one,
-and cleans up afterwards.
+Eleven of these are `hatchet-client` examples and one, `rest_admin`, is
+`hatchet-rest`'s. They need a real Hatchet engine to talk to; this walkthrough
+brings up `hatchet-lite` v0.107.0 in Docker, points the examples at it, runs
+each one, and cleans up afterwards.
 
 Everything here was verified by hand: start the containers below, follow the
 steps literally, and you should see the same final line each example prints.
@@ -27,6 +27,7 @@ docker run -d --name hatchet-rs-examples-pg \
 docker run -d --name hatchet-rs-examples-engine \
   --network hatchet-rs-examples-net \
   -p 7077:7077 \
+  -p 8888:8888 \
   -e DATABASE_URL="postgresql://hatchet:hatchet@hatchet-rs-examples-pg:5432/hatchet?sslmode=disable" \
   -e SERVER_AUTH_COOKIE_DOMAIN=localhost \
   -e SERVER_AUTH_COOKIE_INSECURE=t \
@@ -44,7 +45,8 @@ docker run -d --name hatchet-rs-examples-engine \
 `-p 7077:7077` publishes the engine's gRPC port on the host under the same
 number the token below expects (`localhost:7077`); if you map it to a
 different host port, set `HATCHET_CLIENT_HOST_PORT` accordingly in step 3
-instead of relying on the token's own address.
+instead of relying on the token's own address. `-p 8888:8888` publishes the
+REST API and dashboard; `rest_admin` needs it.
 
 ## 2. Wait for it to be ready, and get a token
 
@@ -186,6 +188,20 @@ together with one `run_many` call so the engine buffers them into a single
 `START_BATCH`, and the handler prints that it was called once with all five
 items before answering each one with its own output. Needs an engine that
 batches — v0.98.0 and newer; verified against `hatchet-lite` v0.107.0)
+
+```sh
+HATCHET_CLIENT_TOKEN="$HATCHET_CLIENT_TOKEN" HATCHET_CLIENT_SERVER_URL="http://localhost:8888" \
+    cargo run -p hatchet-rest --example rest_admin
+```
+Expected final line: `rest_admin done`
+(unlike the other examples, `rest_admin` is `hatchet-rest`'s, not
+`hatchet-client`'s: it does not register a worker or trigger a run, so run it
+after one of the others above — it reports the tenant, the workflows and
+workers already registered, the runs from the last hour, and creates, lists
+and deletes a cron on the first registered workflow. It reaches the engine
+over REST, hence `HATCHET_CLIENT_SERVER_URL` instead of
+`HATCHET_CLIENT_HOST_PORT`, and needs `-p 8888:8888` from step 1. Verified
+against `hatchet-lite` v0.107.0)
 
 ## 5. Clean up
 

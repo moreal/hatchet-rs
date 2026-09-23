@@ -3,7 +3,7 @@
 > **실행하는 에이전트에게:** 이 문서는 단계(P1–P11)별 작업 분해다. 각 단계를 시작할 때 superpowers:writing-plans로 **코드 수준 계획**(파일·테스트 코드·구현 코드·명령)을 `docs/plans/`에 먼저 쓰고, superpowers:subagent-driven-development(권장) 또는 superpowers:executing-plans로 실행한다. 단계마다 합격 기준을 모두 통과하고 보고한 뒤 다음 단계로 간다. 단계 간 이월 사항은 `docs/plans/carryover.md`에 적고, 처리하면 지운다.
 
 - 작성일: 2026-09-22
-- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)**, **P3 완료 (2026-09-22)**, **P4 완료 (2026-09-22)**, **P5 완료 (2026-09-22)**, **P6 완료 (2026-09-22)**, **P7 완료 (2026-09-22)**, **P8 완료 (2026-09-23)** — 아래 각 절 참조.
+- 상태: 계획 확정 대기 (P11은 **대표 결정 필요**). **P1 완료 (2026-09-22)**, **P2 완료 (2026-09-22)**, **P3 완료 (2026-09-22)**, **P4 완료 (2026-09-22)**, **P5 완료 (2026-09-22)**, **P6 완료 (2026-09-22)**, **P7 완료 (2026-09-22)**, **P8 완료 (2026-09-23)**, **P9 완료 (2026-09-23)** — 아래 각 절 참조.
 - 기준선: MVP(H0–H9) 완료. `main`의 `8715526` (`chore(changelog): manage the changelog with Sacho`). 크레이트 `hatchet-client`, `hatchet-proto`, `hatchet-testkit`, `hatchet-integration-tests`, `xtask`.
 - 목표: README "Not yet supported / roadmap"의 **모든 항목**과 `docs/plans/carryover.md`의 `## MVP 이후` **모든 항목**을 마일스톤에 배정해 구현한다. 구현하지 않기로 하는 항목은 이유와 함께 "결정 필요/보류"로 남긴다.
 - 제약: `AGENTS.md`와 동일. 특히 **커뮤니티 Rust SDK(eswolinsky3241, jakubadamw) 코드 참조·복사 금지**, 참고는 공식 Hatchet 저장소 v0.107.0(proto·Go·Python·TypeScript SDK)뿐. proto는 `api-contracts/`에 수정 없이 두고 생성 코드는 커밋한다(사용자에게 `protoc` 불필요). 최소 엔진 v0.80.0. 라이선스 MIT OR Apache-2.0. 게시·태그 푸시·공개 설정 변경은 대표 승인 없이 하지 않는다.
@@ -718,9 +718,11 @@ pub type BatchMemberId = String;   // 항목의 task run external id
 
 ---
 
-## P9. REST 관리 API — 새 크레이트 `hatchet-rest`
+## P9. REST 관리 API — 새 크레이트 `hatchet-rest` — **완료 (2026-09-23)**
 
 > **이 단계는 P1 이후 언제든 병렬로 진행할 수 있다.** gRPC 쪽 단계(P2–P8)와 코드가 겹치지 않는다.
+
+> **계획과 달라진 점** (`docs/plans/2026-09-26-p9-rest.md`, `.superpowers/sdd/2026-09-26-p9-rest/progress.md`의 R1–R6에 근거 전문): OpenAPI 스펙이 저장소에 없었으므로 `vendor-protos`를 넓혀 `api-contracts/openapi/`도 수정 없이 들여오는 것부터 시작했다; 통합 하네스가 8888(REST)을 매핑하지 않아 Task 10에서 추가했다; TLS 피처는 밀레스톤이 적은 `tls-rustls`/`tls-native`가 아니라 `hatchet-client`의 기존 네 피처(`tls-ring`/`tls-aws-lc`/`tls-native-roots`/`tls-webpki-roots`)를 그대로 쓰고 `hatchet-client`가 약한 의존 피처로 전파한다(`native-tls`/OpenSSL 백엔드는 두지 않았다); 재시도는 밀레스톤이 적은 "429·5xx, 최대 5회, 상한 80초"(이것은 Go의 **gRPC** 상한)가 아니라 Go의 **REST** 정책(본문 없는 `GET`만, 429/502/503/504+전송 오류, 5회, 250 ms→5 s full jitter, `Retry-After` ≤ 5 s, 시도당 30 s) — `500`은 재시도하지 않는다; 404는 하나가 아니라 둘로 갈랐다(`{"message": ..}`형 404 → `NotFound`, 라우터형 404·501 → `NotSupportedByEngine`; `APIErrors` 본문은 상태와 무관하게 검증 오류 `Api`); `crons().create`도 `schedules().create`처럼 워크플로 이름에 네임스페이스를 붙인다(Go는 크론에 안 붙이지만 Python은 둘 다 붙인다 — 이 SDK가 워크플로 이름 전체를 소문자·네임스페이스로 등록하므로 Python을 따랐다); `Client::rest()`는 `&RestClient`가 아니라 `Result<RestClient>`(캐시됨)다; 응답 상태 이름은 `RunStatus`가 아니라 `TaskStatus`(REST에는 `EVICTED`가 없다; `TaskSummary::is_evicted`로 대신한다); `xtask`는 `hatchet-rest`에 의존하지 않고 `routes.rs`를 `#[path]`로 직접 컴파일해 읽는다(빌드 시간·의존 격리); 합격 기준 4(기본 피처에 `reqwest`가 없음)는 xtask 테스트(`dependency_tree`)로 구현했다; 37개 오퍼레이션 전부를 한 단계에서 냈다(1차/2차로 쪼개지 않았다). 실측 결론 요지 — Task 0 (a)–(i): 두 지원 버전(v0.80.0, v0.107.0) 모두 37개 전부를 서빙하고 오퍼레이션별 버전 게이트가 없다(R1); auth 실패와 라우트 없음은 둘 다 401이 아니라 403이라 구분되지 않는다(본문은 `{"message":"Please provide valid credentials"}`; R2); 삭제는 크론/스케줄/워크플로가 204, 필터/웹훅이 본문 있는 200이다(R3); 페이지네이션은 있는 곳에서는 두 버전이 같고, 없는 응답(v0.80.0의 `worker:list`, 두 버전의 `webhook:list`)만 `Option`이다(R4); 429는 실측 스파이크에서는 봤지만 Task 10의 통합 테스트에서는 한 번도 오지 않아 재시도 경로는 목으로만 검증된다(R5). Task 10 전수 표(양쪽 버전 동일) — `Ok`: 37개 중 34개. `Answered(500)`: `v1-durable-task:branch`(비-durable 작업에 보냄), `workflow:get:metrics`. `Answered(400)`: `tenant:get:queue-metrics`(엔진이 "deprecated"라 답함). `NotSupported`: 없음(R1과 일치). 상세는 `docs/plans/carryover.md`의 `## P9 이후`.
 
 ### 목표
 runs·crons·schedules·workers·filters·webhooks·logs·metrics·rate limits·tenant를 다루는 REST 관리 API를 연다.

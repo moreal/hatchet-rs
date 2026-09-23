@@ -36,6 +36,43 @@
 //! `DELETE` is sent once. Each attempt may take 30 s
 //! ([`RestClientBuilder::timeout`]). What an answer outside 2xx becomes is
 //! tabled on [`Error`].
+//!
+//! ## Configuration
+//!
+//! [`RestClient::from_env`] resolves five settings — token, server URL,
+//! tenant id, namespace, TLS root CA file — each an explicit builder value,
+//! then a `HATCHET_CLIENT_*` environment variable, then (for server URL and
+//! tenant id) a claim of the token. See [`RestClientBuilder`] for the full
+//! table. `HATCHET_CLIENT_TLS_STRATEGY` and mTLS, which `hatchet-client`'s
+//! gRPC side reads, do not apply here — the server URL's scheme decides TLS.
+//!
+//! ## Errors
+//!
+//! See [`Error`] for the full table from HTTP status to error variant. None
+//! of them ever contain the API token or a webhook secret.
+//!
+//! ## Retries
+//!
+//! Covered under Requests above; a `GET` that exhausts its five attempts, or
+//! any request whose connection fails outright, becomes
+//! [`Error::Transport`]. A real engine was not observed to answer `429` in
+//! this crate's integration tests, so the retry-then-succeed path is
+//! verified against `hatchet-testkit`'s mock server only.
+//!
+//! ## Engine versions
+//!
+//! v0.80.0 and v0.107.0 were both observed to serve all 37 operations, with
+//! no per-operation version gate; smaller differences (an optional vs.
+//! required `since`, ignored filters, absent response fields) are noted on
+//! the affected types and methods.
+//!
+//! ## Relationship to `hatchet-client`
+//!
+//! `hatchet-client`'s `rest` feature builds a cached [`RestClient`] from the
+//! same configuration as its gRPC `Client` (`Client::rest()`). Cancel,
+//! replay, a run's details and status, and restoring an evicted task are
+//! available over gRPC too; everything else this crate sends has no gRPC
+//! equivalent.
 
 #![warn(missing_docs)]
 

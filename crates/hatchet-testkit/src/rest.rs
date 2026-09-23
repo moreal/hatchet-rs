@@ -11,8 +11,9 @@
 //!   [`MockRest::respond`] — assert on what the client *sent*, and on how
 //!   it read the answer, never on an id this mock "created".
 //! - **An unscripted route gets Echo's router `404`** (`{"message":"Not
-//!   Found"}`), which is what a real engine answers for a path it does not
-//!   serve — the case `hatchet-rest` reports as `NotSupportedByEngine`.
+//!   Found"}`) — the case `hatchet-rest` reports as `NotSupportedByEngine`.
+//!   A real `hatchet-lite` behind its auth middleware answers an unknown
+//!   path with `403` instead; script that explicitly when a test needs it.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
