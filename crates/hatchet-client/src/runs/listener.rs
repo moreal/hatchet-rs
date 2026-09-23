@@ -391,13 +391,36 @@ async fn run<C, Fut, S, B>(
         // this connection never opens.
         queue_pending(&shared, &requests);
 
-        let outcome = tokio::select! {
-            () = stop.cancelled() => Outcome::Stopped,
-            connected = connect(ReceiverStream::new(received_by_engine)) => match connected {
-                Ok(events) => serve(events, &requests, &shared, &stop).await,
-                // No difference, for what happens next, between "the stream
-                // could not be opened" and "it closed immediately".
-                Err(status) => Outcome::Ended { status: Some(status), received: false },
+        let connecting = connect(ReceiverStream::new(received_by_engine));
+        tokio::pin!(connecting);
+        let outcome = loop {
+            // The engine sends no response headers on this stream until it
+            // has an event to send, so `connecting` does not finish while
+            // every run on it is still going. A run waited for in the
+            // meantime is sent from here, on the request stream that is
+            // already open — or a handler waiting for its child, on the
+            // client its own run is waited for on, would wait for ever.
+            queue_pending(&shared, &requests);
+            tokio::select! {
+                () = stop.cancelled() => break Outcome::Stopped,
+                connected = &mut connecting => break match connected {
+                    Ok(events) => serve(events, &requests, &shared, &stop).await,
+                    // No difference, for what happens next, between "the
+                    // stream could not be opened" and "it closed
+                    // immediately".
+                    Err(status) => Outcome::Ended { status: Some(status), received: false },
+                },
+                () = shared.work.notified() => {}
+                // A full request channel: wait for room rather than for the
+                // next registration. `false` once the connection has dropped
+                // its end, when `connecting` is about to say why.
+                reserved = requests.reserve(), if shared.has_unsent() && !requests.is_closed() => {
+                    if let Ok(permit) = reserved
+                        && let Some(run_id) = shared.take_unsent()
+                    {
+                        permit.send(subscribe(run_id));
+                    }
+                }
             }
         };
         // Half-closing the request stream is what tells the engine this
@@ -632,6 +655,14 @@ mod tests {
     /// connect at all.
     enum Step {
         Stream(mpsc::Receiver<std::result::Result<WorkflowRunEvent, Status>>),
+        /// A stream the engine does not answer — no response headers, so
+        /// the call that opens it does not return — until the sender is
+        /// dropped or fired. What a real engine does until it has an event
+        /// to send.
+        Opening(
+            tokio::sync::oneshot::Receiver<()>,
+            mpsc::Receiver<std::result::Result<WorkflowRunEvent, Status>>,
+        ),
         Fail(Status),
     }
 
@@ -687,6 +718,10 @@ mod tests {
             let step = self.steps.lock().unwrap().pop_front();
             match step {
                 Some(Step::Stream(events)) => Ok(ReceiverStream::new(events)),
+                Some(Step::Opening(answered, events)) => {
+                    let _ = answered.await;
+                    Ok(ReceiverStream::new(events))
+                }
                 Some(Step::Fail(status)) => Err(status),
                 None => std::future::pending().await,
             }
@@ -834,6 +869,41 @@ mod tests {
         let event = waited(waiter).await.expect("the run finished");
         assert_eq!(event.workflow_run_id, "run-1");
         assert_eq!(task_of(&event), "agent-run");
+    }
+
+    /// A real engine sends no response headers on `SubscribeToWorkflowRuns`
+    /// until it has an event to send, so the call that opens the stream does
+    /// not return while the first run waited for is still going. A run
+    /// waited for in the meantime must still go out on that stream — or a
+    /// parent waiting on its child, from the client its own result is waited
+    /// for on, waits for ever.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_waited_for_while_the_stream_is_opening_is_subscribed_to_at_once() {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let (events, receiver) = mpsc::channel(8);
+        let (listener, script, mut recorder, _stop) =
+            listener(vec![Step::Opening(answered, receiver)]);
+
+        let parent = waiting(&listener, "parent");
+        assert_eq!(recorder.ids(1).await, [(0, "parent".to_string())]);
+        let child = waiting(&listener, "child");
+        // Still the first connection, and it has still not been answered.
+        assert_eq!(recorder.ids(1).await, [(0, "child".to_string())]);
+        assert_eq!(script.calls(), 1);
+
+        answer.send(()).unwrap();
+        events
+            .send(Ok(finished("child", "child-task")))
+            .await
+            .unwrap();
+        let event = waited(child).await.expect("the child finished");
+        assert_eq!(event.workflow_run_id, "child");
+        events
+            .send(Ok(finished("parent", "parent-task")))
+            .await
+            .unwrap();
+        let event = waited(parent).await.expect("the parent finished");
+        assert_eq!(event.workflow_run_id, "parent");
     }
 
     #[tokio::test(start_paused = true)]

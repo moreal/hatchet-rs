@@ -16,6 +16,8 @@
 mod basics;
 #[path = "engine/batch.rs"]
 mod batch;
+#[path = "engine/child_run.rs"]
+mod child_run;
 #[path = "engine/conditions.rs"]
 mod conditions;
 #[path = "engine/declaration.rs"]
