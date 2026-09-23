@@ -34,6 +34,8 @@ mod lifecycle;
 mod output_stream;
 #[path = "engine/rate_limits.rs"]
 mod rate_limits;
+#[path = "engine/rest.rs"]
+mod rest;
 #[path = "engine/run_control.rs"]
 mod run_control;
 #[path = "engine/scheduling.rs"]

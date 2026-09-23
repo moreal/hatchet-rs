@@ -9,7 +9,8 @@ repository.workspace = true
 publish = false
 
 [dev-dependencies]
-hatchet-client = { path = "../hatchet-client" }
+hatchet-client = { path = "../hatchet-client", features = ["rest"] }
+hatchet-rest = { path = "../hatchet-rest" }
 libc.workspace = true
 rand.workspace = true
 serde.workspace = true

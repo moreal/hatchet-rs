@@ -7,8 +7,8 @@
 //! — a Docker connection, a container handle — stops working the moment the
 //! test that happened to create it finishes. So the harness owns a dedicated
 //! multi-thread runtime in a `static` and performs *every* Docker operation on
-//! it. What the tests get back is plain data: the mapped gRPC port, a tenant
-//! token, and the engine's version string. Each test builds its own
+//! it. What the tests get back is plain data: the mapped gRPC and REST
+//! ports, a tenant token, and the engine's version string. Each test builds its own
 //! [`hatchet_client::Client`] on its own runtime from that data.
 //!
 //! Tests share the engine, so each one takes its own lowercase namespace
@@ -58,13 +58,15 @@ const NAME_PREFIX: &str = "hatchet-rs-it";
 const OWNER_MAX_AGE: Duration = Duration::from_secs(30 * 60);
 
 /// The tenant `hatchet-lite` seeds on first boot.
-const TENANT_ID: &str = "707d0855-80ab-4e1f-a156-f1c4546cbf52";
+pub const TENANT_ID: &str = "707d0855-80ab-4e1f-a156-f1c4546cbf52";
 
 const HATCHET_IMAGE: &str = "ghcr.io/hatchet-dev/hatchet/hatchet-lite";
 const DEFAULT_ENGINE_VERSION: &str = "v0.107.0";
 const POSTGRES_IMAGE: &str = "postgres";
 const POSTGRES_TAG: &str = "15";
 const GRPC_PORT: u16 = 7077;
+/// The REST API (and the dashboard) inside the container.
+const REST_PORT: u16 = 8888;
 
 /// How long the engine gets to become usable, image pull excluded.
 const START_LIMIT: Duration = Duration::from_secs(120);
@@ -230,6 +232,7 @@ impl Running {
 pub struct Engine {
     reported_version: String,
     grpc_host_port: String,
+    rest_base_url: String,
     token: String,
     containers: Mutex<Option<Containers>>,
 }
@@ -258,6 +261,42 @@ impl Engine {
         &self.grpc_host_port
     }
 
+    /// `http://127.0.0.1:<the host port 8888 is mapped to>`: the REST API.
+    ///
+    /// The token's own `server_url` claim is `http://localhost:8888`, the
+    /// address *inside* the container, so every REST client has to override
+    /// it — the same reason [`grpc_host_port`](Engine::grpc_host_port)
+    /// exists for gRPC.
+    pub fn rest_base_url(&self) -> &str {
+        &self.rest_base_url
+    }
+
+    /// A REST client for `namespace`, on the harness's token and address.
+    ///
+    /// # Panics
+    ///
+    /// If the token and address do not make a client (a harness bug).
+    pub fn rest(&self, namespace: &str) -> hatchet_rest::RestClient {
+        self.rest_builder()
+            .namespace(namespace)
+            .build()
+            .expect("the harness token and address make a REST client")
+    }
+
+    /// A [`hatchet_rest::RestClientBuilder`] pre-filled with the harness's
+    /// token and REST address, for a test that needs to change something
+    /// (a wrong token, most of all).
+    pub fn rest_builder(&self) -> hatchet_rest::RestClientBuilder {
+        hatchet_rest::RestClient::builder()
+            .token(self.token.as_str())
+            .server_url(self.rest_base_url.as_str())
+    }
+
+    /// The tenant token the harness issued.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
     /// A client for `namespace`, built on the caller's runtime.
     ///
     /// # Panics
@@ -277,6 +316,8 @@ impl Engine {
         Client::builder()
             .token(self.token.as_str())
             .host_port(self.grpc_host_port.as_str())
+            // So that `Client::rest()` reaches the mapped port too.
+            .server_url(self.rest_base_url.as_str())
             .namespace(namespace)
             .tls(TlsStrategy::None)
     }
@@ -325,6 +366,7 @@ async fn start(version: &str) -> Result<Engine, BoxError> {
 
     let engine = GenericImage::new(HATCHET_IMAGE, version)
         .with_exposed_port(GRPC_PORT.into())
+        .with_exposed_port(REST_PORT.into())
         .with_network(network)
         .with_container_name(format!("{NAME_PREFIX}-engine-{suffix}"))
         .with_label(LABEL_KEY, owner_id())
@@ -351,19 +393,31 @@ async fn start(version: &str) -> Result<Engine, BoxError> {
 
     // Everything from here on can fail, and both containers are already
     // running, so every exit removes them.
-    let ready = match engine.get_host_port_ipv4(GRPC_PORT).await {
-        Ok(port) => {
-            let host_port = format!("127.0.0.1:{port}");
-            become_ready(&engine, &host_port)
-                .await
-                .map(|(token, reported_version)| Engine {
-                    reported_version,
-                    grpc_host_port: host_port,
-                    token,
-                    containers: Mutex::new(None),
-                })
+    let ports: Result<(u16, u16), BoxError> = async {
+        Ok((
+            engine.get_host_port_ipv4(GRPC_PORT).await?,
+            engine.get_host_port_ipv4(REST_PORT).await?,
+        ))
+    }
+    .await;
+    let ready = match ports {
+        Ok((grpc_port, rest_port)) => {
+            let host_port = format!("127.0.0.1:{grpc_port}");
+            let rest_base_url = format!("http://127.0.0.1:{rest_port}");
+            match become_ready(&engine, &host_port).await {
+                Ok((token, reported_version)) => {
+                    rest_ready(&token, &rest_base_url).await.map(|()| Engine {
+                        reported_version,
+                        grpc_host_port: host_port,
+                        rest_base_url,
+                        token,
+                        containers: Mutex::new(None),
+                    })
+                }
+                Err(error) => Err(error),
+            }
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     };
     match ready {
         Ok(started) => {
@@ -428,6 +482,31 @@ async fn become_ready(
 
     Err(format!(
         "the engine was not ready within {}s; the last attempt said: {last}",
+        START_LIMIT.as_secs()
+    )
+    .into())
+}
+
+/// Waits until the REST API answers `tenant:get` with `token`.
+///
+/// gRPC answering says nothing about the REST listener, which the engine
+/// opens on its own schedule.
+async fn rest_ready(token: &str, base_url: &str) -> Result<(), BoxError> {
+    let rest = hatchet_rest::RestClient::builder()
+        .token(token)
+        .server_url(base_url)
+        .build()?;
+    let deadline = tokio::time::Instant::now() + START_LIMIT;
+    let mut last = "the REST API was never asked".to_string();
+    while tokio::time::Instant::now() < deadline {
+        match rest.tenant().get().await {
+            Ok(_) => return Ok(()),
+            Err(error) => last = error.to_string(),
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    Err(format!(
+        "the REST API was not ready within {}s; the last attempt said: {last}",
         START_LIMIT.as_secs()
     )
     .into())
