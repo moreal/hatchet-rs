@@ -40,3 +40,7 @@ url.workspace = true
 # would pull in aws-lc-rs (a C/cmake build) for no documentation gain.
 [package.metadata.docs.rs]
 features = ["tls-ring", "tls-native-roots"]
+
+[dev-dependencies]
+hatchet-testkit = { path = "../hatchet-testkit", features = ["http"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
