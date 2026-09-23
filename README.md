@@ -4,10 +4,13 @@ Rust SDK for [Hatchet](https://hatchet.run), the self-hosted task queue and
 workflow engine: declare tasks and workflows, run them on a Rust worker, and
 trigger runs from anywhere.
 
-> **Status: pre-release.** Neither crate has been published to crates.io yet,
-> and the API may still change before 0.1.0. What is here works and is
-> exercised against real `hatchet-lite` engines in CI; see
+> **Status: 0.1.0 released on crates.io (2026-09-23); pre-1.0, breaking
+> changes are listed in [`CHANGES.md`](CHANGES.md).** What is here works and
+> is exercised against real `hatchet-lite` engines in CI; see
 > [Supported scope](#supported-scope) for what is in and what is not.
+> API documentation: [`hatchet-client`](https://docs.rs/hatchet-client),
+> [`hatchet-rest`](https://docs.rs/hatchet-rest),
+> [`hatchet-proto`](https://docs.rs/hatchet-proto).
 
 ## Crates
 
@@ -41,24 +44,21 @@ so a major-version bump of any of them is a breaking change for it.
 
 ## Installation
 
-Until the crates are published, depend on this repository directly:
-
 ```toml
 [dependencies]
-hatchet-client = { git = "https://github.com/moreal/hatchet-rs" }
+hatchet-client = "0.1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Once 0.1.0 is on crates.io this becomes `cargo add hatchet-client`, i.e.
-`hatchet-client = "0.1"`. `hatchet-proto` comes along as a dependency and is re-exported as
+`hatchet-proto` comes along as a dependency and is re-exported as
 `hatchet_client::hatchet_proto`, so you rarely need to add it yourself.
 
 For the REST management API, either add `hatchet-rest` on its own:
 
 ```toml
 [dependencies]
-hatchet-rest = { git = "https://github.com/moreal/hatchet-rs" }
+hatchet-rest = "0.1"
 ```
 
 or turn on `hatchet-client`'s `rest` feature and reach it through
@@ -66,8 +66,12 @@ or turn on `hatchet-client`'s `rest` feature and reach it through
 
 ```toml
 [dependencies]
-hatchet-client = { git = "https://github.com/moreal/hatchet-rs", features = ["rest"] }
+hatchet-client = { version = "0.1", features = ["rest"] }
 ```
+
+To track `main` instead of a published release, depend on the git repository
+directly (`hatchet-client = { git = "https://github.com/moreal/hatchet-rs" }`,
+same for `hatchet-rest`).
 
 ## Quick start
 

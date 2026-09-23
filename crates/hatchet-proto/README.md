@@ -7,7 +7,9 @@ server traits.
 This is the plumbing under [`hatchet-client`][hatchet-client]. Reach for it
 directly only when you want to speak to the engine at the gRPC level.
 
-**Status: pre-release.** This crate has not been published to crates.io yet.
+**Status: 0.1.0 released on crates.io (2026-09-23); pre-1.0, breaking changes
+are listed in [`CHANGES.md`](https://github.com/moreal/hatchet-rs/blob/main/CHANGES.md).**
+API documentation: [docs.rs/hatchet-proto](https://docs.rs/hatchet-proto).
 
 ## What it is generated from
 

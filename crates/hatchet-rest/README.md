@@ -5,7 +5,17 @@ A client for the [Hatchet](https://hatchet.run) REST management API — the
 crons, scheduled runs, workers, workflows, metrics, rate limits, the
 tenant, filters, webhooks and CEL debugging.
 
-Pre-release: the API may still change before 1.0.
+**Status: 0.1.0 released on crates.io (2026-09-23); pre-1.0, breaking changes
+are listed in [`CHANGES.md`](https://github.com/moreal/hatchet-rs/blob/main/CHANGES.md).**
+API documentation: [docs.rs/hatchet-rest](https://docs.rs/hatchet-rest).
+
+```toml
+[dependencies]
+hatchet-rest = "0.1"
+```
+
+To track `main` instead of a published release, depend on the git repository
+directly: `hatchet-rest = { git = "https://github.com/moreal/hatchet-rs" }`.
 
 ## Quick start
 

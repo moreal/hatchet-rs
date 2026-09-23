@@ -3,13 +3,17 @@
 Rust SDK for [Hatchet](https://hatchet.run): declare tasks and workflows, run
 them on a worker, and trigger runs from anywhere.
 
-**Status: pre-release.** This crate has not been published to crates.io yet, and
-its API may still change. Until it is, depend on it from git:
+**Status: 0.1.0 released on crates.io (2026-09-23); pre-1.0, breaking changes
+are listed in [`CHANGES.md`](https://github.com/moreal/hatchet-rs/blob/main/CHANGES.md).**
+API documentation: [docs.rs/hatchet-client](https://docs.rs/hatchet-client).
 
 ```toml
 [dependencies]
-hatchet-client = { git = "https://github.com/moreal/hatchet-rs" }
+hatchet-client = "0.1"
 ```
+
+To track `main` instead of a published release, depend on the git repository
+directly: `hatchet-client = { git = "https://github.com/moreal/hatchet-rs" }`.
 
 ## Requirements
 

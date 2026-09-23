@@ -86,3 +86,6 @@
 - **`cargo xtask e2e` 래퍼를 두지 않았다**(E1 「Corrections」 7). 진입점은 `bash e2e/run.sh` 하나. 원하면 스크립트를 `exec`하는 부명령을 더한다.
 - **v0.80.0의 hatchet-lite는 `SIGTERM`에 반응하지 않는다**(이미지의 `entrypoint.sh`가 엔진을 `exec`하지 않는다, v0.107.0은 고쳐졌다) — `docker compose down`이 그 버전에서 유예 시간을 다 쓴다. 엔진 쪽이고 우리가 고칠 것은 없다; 정리 시간이 문제가 되면 `hatchet` 서비스에 `stop_grace_period`를 짧게 준다.
 - **E1이 쓰지 않은 길**: 대시보드(호스트 포트를 열지 않는다), TLS(`HATCHET_CLIENT_TLS_STRATEGY=none`만), 워커 여러 대(스티키·레이블·슬롯 경쟁), 워커 재시작 뒤의 durable 재배정. 필요하면 compose에 서비스를 더하는 시나리오로.
+
+## 릴리스 이후
+- docs.rs 빌드 결과 확인
