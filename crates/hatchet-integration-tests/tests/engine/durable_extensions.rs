@@ -895,21 +895,18 @@ async fn one_durable_slot_holds_two_runs_only_when_a_policy_lets_the_waiting_one
 
     // ...and the slot is not stuck either: release the first and the second
     // gets it.
-    harness::within(
-        "releasing the control runs",
-        client
-            .events()
-            .push("release-control", &json!({}), PushOpts::default()),
-    )
-    .await
-    .expect("the event is pushed");
-    let _: Value = harness::within_for(
-        "the first control run finishing",
-        RESTORE_LIMIT,
-        first.result(),
-    )
-    .await
-    .expect("the released run completes");
+    // Re-pushed until the run finishes, for the same reason as `releasing`'s
+    // doc: a slow runner can still be registering the wait.
+    let _: Value = releasing(&client, "release-control", async {
+        harness::within_for(
+            "the first control run finishing",
+            RESTORE_LIMIT,
+            first.result(),
+        )
+        .await
+        .expect("the released run completes")
+    })
+    .await;
     let Seen::Started {
         run: next_holder, ..
     } = next(

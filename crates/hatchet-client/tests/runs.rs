@@ -452,11 +452,12 @@ async fn an_output_of_the_wrong_shape_is_a_run_output_error() {
     assert!(reason.contains("agent-run"), "{reason}");
 }
 
-/// The clock is paused so the reconnect's backoff costs no real time, and
-/// pinned so it does not also leap over the round trips to the engine.
-#[tokio::test(start_paused = true)]
+/// Real time on purpose: the first reconnect backs off at most one second,
+/// which is cheap, while a paused clock (even pinned) let a slow CI runner
+/// burn the whole virtual deadline while the socket round trips were still
+/// in flight.
+#[tokio::test]
 async fn waiting_survives_a_dropped_result_stream() {
-    let _pin = hatchet_testkit::pin_paused_clock();
     let engine = MockEngine::start().await;
     let client = client_for(&engine);
     let task = agent_run("agent-run");
