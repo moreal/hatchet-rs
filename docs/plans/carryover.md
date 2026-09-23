@@ -79,3 +79,10 @@
 
 ## 하지 않기로 한 것
 - **v0.80.0 미만 엔진 지원**(P11, 2026-09-23 대표 결정): 지원 범위는 Hatchet v0.80.0 이상이며, `Listen` v1 폴백·레거시 `slots`·`START_GET_GROUP_KEY`·v0 등록 경로는 만들지 않는다. README "Requirements"에 명시했다. 로드맵에서 뺐다.
+
+## E1 이후
+- **CI의 e2e 이미지 빌드는 매번 콜드 컴파일이다**(E1 「Corrections」 4): BuildKit 캐시 마운트는 `type=gha`로 내보내지지 않는다. 측정값은 E1 계획의 결과 절. 매트릭스 한 칸이 15분을 넘거나 CI 비용이 문제가 되면 `cargo-chef`(1.88에서 설치되는지부터) 또는 캐시 마운트를 내보내는 방법(`buildkit-cache-dance` 류)을 검토한다.
+- **진행 중인 실행이 있을 때의 정상 종료(드레인)는 E1이 시험하지 않는다** — `run.sh`는 체크가 끝난 뒤, 아무 실행도 없을 때 워커를 멈춘다. 드레인은 `hatchet-integration-tests`의 `lifecycle` 모듈이 두 버전에서 증명한다. 컨테이너에서도 증명하고 싶어지면 `hold` 실행을 걸어 둔 채 `stop`하고 그 실행이 끝났는지(또는 유예가 지나 취소되었는지) 보는 시나리오를 `run.sh`에 더한다.
+- **`cargo xtask e2e` 래퍼를 두지 않았다**(E1 「Corrections」 7). 진입점은 `bash e2e/run.sh` 하나. 원하면 스크립트를 `exec`하는 부명령을 더한다.
+- **v0.80.0의 hatchet-lite는 `SIGTERM`에 반응하지 않는다**(이미지의 `entrypoint.sh`가 엔진을 `exec`하지 않는다, v0.107.0은 고쳐졌다) — `docker compose down`이 그 버전에서 유예 시간을 다 쓴다. 엔진 쪽이고 우리가 고칠 것은 없다; 정리 시간이 문제가 되면 `hatchet` 서비스에 `stop_grace_period`를 짧게 준다.
+- **E1이 쓰지 않은 길**: 대시보드(호스트 포트를 열지 않는다), TLS(`HATCHET_CLIENT_TLS_STRATEGY=none`만), 워커 여러 대(스티키·레이블·슬롯 경쟁), 워커 재시작 뒤의 durable 재배정. 필요하면 compose에 서비스를 더하는 시나리오로.

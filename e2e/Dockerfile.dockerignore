@@ -1,0 +1,14 @@
+# The build needs Cargo.toml, Cargo.lock, crates/, xtask/ (a workspace
+# member, so its manifest must be there), api-contracts/ and e2e/.
+# Everything else stays out — above all target/, tens of GiB on a working
+# machine.
+target
+**/target
+.git
+.github
+.superpowers
+docs
+changes.d
+e2e/logs
+**/.DS_Store
+.env

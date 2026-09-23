@@ -149,6 +149,28 @@ been reused by an unrelated process). CI runs both versions in the
 `integration` matrix job. `hatchet-integration-tests` is Unix-only (it shells
 out to `libc::kill` to check whether an owner is still alive).
 
+The containerised end-to-end check (`e2e/`, crate `hatchet-e2e`,
+`publish = false`) is a third, separate gate: it builds `e2e-worker` and
+`e2e-check` into one image and runs them against `hatchet-lite` under Docker
+Compose. `hatchet-e2e` is never published — `cargo publish --dry-run` skips
+it the same way it skips `hatchet-integration-tests` and `xtask`. Run it once
+per supported engine before a release and whenever `e2e/` changes: (needs
+Docker; not part of the pre-commit gate)
+
+```sh
+bash e2e/run.sh --engine v0.107.0
+bash e2e/run.sh --engine v0.80.0
+```
+
+It needs Docker (Compose v2, BuildKit), publishes no host port (so it can run
+beside the integration suite, and the two engine versions beside each other),
+and removes its stack on exit. CI runs it in the `e2e` matrix job.
+`E2E_FORCE_FAIL=<scenario>` shows the failure path. `e2e/token.sh` mints the
+worker's credential file from `hatchet-admin token create`'s output: the JWT
+is the line starting with `ey`, but not necessarily the *last* line —
+v0.80.0 logs `cleaning up server config` after it — so a script reading
+that output greps for the `ey`-prefixed line rather than taking the tail.
+
 ## Testing rules (learned the hard way — breaking one of these is how tests flake)
 
 - **A test that pauses tokio's clock *and* talks to `MockEngine` must hold a
@@ -213,6 +235,13 @@ out to `libc::kill` to check whether an owner is still alive).
   the engine's "task run still `RUNNING` on a worker that is gone" situation
   deterministically, in the same ~30 s the engine takes after a connection is
   simply killed.
+- **The e2e check (`e2e/src/checks.rs`) follows the same rules from
+  outside the worker**: every wait goes through `hatchet_e2e::wait`
+  (bounded, on a condition), a durable wait's event is re-pushed no more
+  often than every five seconds until the run ends (it is only seen once
+  the wait is registered), and REST lists are narrowed by a tag or a
+  workflow id, never by `statuses`. A scenario that does not apply to an
+  engine reports `SKIP` with the reason — it never passes vacuously.
 
 ## gRPC streams
 

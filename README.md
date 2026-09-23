@@ -996,6 +996,49 @@ HATCHET_LITE_VERSION=v0.107.0 cargo test -p hatchet-integration-tests --locked -
 HATCHET_LITE_VERSION=v0.80.0  cargo test -p hatchet-integration-tests --locked -- --ignored --test-threads=4
 ```
 
+### End-to-end (Docker Compose)
+
+The containerised end-to-end check in `e2e/` tests the SDK the way a user
+ships it: it builds a worker made with this SDK into its own release-built
+image, runs it next to `hatchet-lite` and Postgres under Docker Compose, and
+checks it from a second container — over gRPC and REST, from outside the
+worker process entirely. It needs Docker (Compose v2, BuildKit) and publishes
+no host port, so two engine versions can run side by side. Run it once per
+supported engine:
+
+```sh
+bash e2e/run.sh --engine v0.107.0
+bash e2e/run.sh --engine v0.80.0
+```
+
+Each run drives eleven scenarios in order and prints a PASS/FAIL/SKIP table,
+exiting non-zero on any failure:
+
+- `worker-registered` — the worker shows up over REST as `ACTIVE` with every
+  registered action, batch task included or not depending on the engine.
+- `standalone-grpc` — a standalone task triggered over gRPC, awaited on its
+  result handle.
+- `task-log-rest` — a run's `ctx.log` line, read back over REST.
+- `schedule-rest` — a run started via REST `schedules().create`.
+- `dag-success` — a two-task DAG, checked by each task's own output.
+- `dag-on-failure` — a DAG whose first task fails, and its `on_failure` task
+  runs and sees the failure.
+- `event-trigger` — a workflow started by pushing an event.
+- `durable-event` — a durable task that `memo`s, then waits on an event
+  pushed from the check.
+- `batch` — a `max_size(3)` batch task; `SKIP`s on engines below
+  `BATCH_MIN_ENGINE_VERSION` (v0.98.0), since the SDK itself refuses to
+  register it there.
+- `output-stream` — a task's `put_stream` chunks, read back through
+  `runs().stream`.
+- `cancel` — a run cancelled mid-flight, checked for `Error::RunCancelled`.
+
+After the check, `run.sh` stops the worker with `SIGTERM` and requires a
+clean shutdown before it tears the stack down. Useful flags: `--no-build`
+(reuse an already-built image), `--keep` (leave the stack up for inspection),
+and `E2E_FORCE_FAIL=<scenario>` (force one scenario to report failure, to
+exercise the failure path). Logs from every service land in `e2e/logs/`.
+
 Before a release, also:
 
 ```sh

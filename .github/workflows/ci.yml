@@ -138,6 +138,47 @@ jobs:
         env:
           HATCHET_LITE_VERSION: ${{ matrix.hatchet }}
 
+  e2e:
+    # A worker built on this SDK, in its own release-built container image,
+    # next to hatchet-lite under Docker Compose, checked from a second
+    # container (e2e/run.sh). Separate from `integration`, which runs the
+    # SDK in-process against a testcontainers engine.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        hatchet: [v0.80.0, v0.107.0]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      # Built here rather than by compose so the layers can go to the
+      # GitHub Actions cache. The Rust compile itself is not cached across
+      # runs (its cache mounts are not exported), only the base and apt
+      # layers are.
+      - name: Build the e2e image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: e2e/Dockerfile
+          tags: hatchet-rs-e2e:local
+          load: true
+          cache-from: type=gha,scope=e2e
+          cache-to: type=gha,mode=max,scope=e2e
+      # Pulled up front, as in `integration`: the stack's start budget is
+      # for the engine becoming ready, not for fetching images.
+      - name: Pull the engine images
+        run: |
+          docker pull postgres:15
+          docker pull ghcr.io/hatchet-dev/hatchet/hatchet-lite:${{ matrix.hatchet }}
+      - run: bash e2e/run.sh --engine ${{ matrix.hatchet }} --no-build
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs-${{ matrix.hatchet }}
+          path: e2e/logs/
+          if-no-files-found: ignore
+
   msrv:
     runs-on: ubuntu-latest
     steps:
