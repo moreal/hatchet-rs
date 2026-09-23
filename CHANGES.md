@@ -949,3 +949,49 @@ To be released.
     2xx becomes `Error::Forbidden`, `NotFound`, `NotSupportedByEngine`,
     `Api` (the engine's `APIErrors`) or `Http`. The first endpoints are
     `tenant().get()` and `rate_limits().list(..)`.
+ -  `RestClient::crons()` and `RestClient::schedules()`: `create`, `list`,
+    `get` and `delete`, with `TriggerOpts` for the runs' input, metadata and
+    priority. The workflow is named as declared and gets the client's
+    namespace, lowercased, as `hatchet-client` registers it (the official Go
+    SDK leaves the namespace off a cron's workflow; this follows Python);
+    the cron expression is sent as given. Deletes accept any 2xx (the engine
+    answers `204`). A cron id the engine does not know is answered with
+    `500` by both supported engines, so `crons().get` reports it as
+    `Error::Http`, not `Error::NotFound`.
+ -  `RestClient::workflows()`: `list`, `find` (the exact registered name,
+    where the engine's own name search matches substrings) and `delete`.
+ -  `RestClient::filters()`: `list`, `get`, `create(FilterSpec)`,
+    `update(id, FilterUpdate)` and `delete`, which returns the deleted
+    filter.
+ -  `RestClient::webhooks()`: `list`, `get`, `create(WebhookSpec)`,
+    `update(name, WebhookUpdate)` and `delete`, all addressed by the
+    webhook's name. `WebhookAuth::{basic, api_key, hmac, svix}` builds
+    exactly one of the three authentication shapes the engine accepts, and
+    its `Debug` output never shows the secret.
+ -  `RestClient::cel().debug(CelDebugRequest)` evaluates a CEL expression
+    on the engine. An expression the engine cannot evaluate is an
+    `Error::Api` with status 200, because the engine answers it with 200
+    and an `error` message.
+ -  `RestClient::runs()`: `get` (a run with its tasks, events and shape),
+    `status`, `list` (`RunListQuery`: time window, statuses, workflow ids,
+    worker, metadata pairs, parent task, triggering event, payloads,
+    running filter, idempotency keys, paging; `since` is always sent and
+    defaults to 1970-01-01, because v0.107.0 refuses a run list without it),
+    `cancel` and `replay` by ids or by a `TaskFilter` (sent once, never
+    retried; a filter that narrows by no status, workflow id or metadata is
+    refused with `Error::InvalidArgument`, the same rule as
+    `hatchet-client`'s `TasksFilter`), `restore` and
+    `branch_durable_task`. Statuses are `TaskStatus`, which has no
+    `EVICTED`; eviction shows as `TaskSummary::is_evicted`.
+ -  `RestClient::logs().list(task_run_id, LogListQuery)`: a task run's log
+    lines, by level, text, time window, attempt and direction.
+ -  `RestClient::workers()`: `list(WorkerListQuery)`, `get(id)`, `pause(id)`
+    and `unpause(id)`. A `WorkerListQuery` with nothing set sends no query
+    at all, since none of `worker:list`'s parameters exists on v0.80.0.
+    `Worker::runtime_info` and its `language` are optional: a
+    `hatchet-client` worker reports no language. Whether `pause` actually
+    turns a worker `PAUSED` has not been verified against a real engine.
+ -  `RestClient::metrics()`: `workflow(id, WorkflowMetricsQuery)`,
+    `queue(QueueMetricsQuery)` and `task_queue()`. Both supported engines
+    refuse `queue` as deprecated (`Error::Api`, HTTP 400); `task_queue` is
+    the one that answers.

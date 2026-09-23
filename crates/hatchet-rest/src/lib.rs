@@ -34,29 +34,64 @@
 
 #![warn(missing_docs)]
 
+mod cel;
 mod config;
+mod crons;
 mod error;
+mod filters;
+mod logs;
+mod metrics;
 mod rate_limits;
 mod retry;
 mod routes;
+mod runs;
+mod schedules;
 mod tenant;
 mod time;
 mod tls;
 mod token;
 mod transport;
 mod types;
+mod webhooks;
+mod workers;
+mod workflows;
 
 use std::fmt;
 use std::sync::Arc;
 
+pub use cel::{CelApi, CelDebugOutput, CelDebugRequest, CelDebugStatus};
 pub use config::RestClientBuilder;
+pub use crons::{Cron, CronListQuery, CronOrderBy, CronsApi, TriggerOpts, TriggerOrigin};
 pub use error::{ApiError, Error, Result};
+pub use filters::{Filter, FilterListQuery, FilterSpec, FilterUpdate, FiltersApi};
+pub use logs::{LogLevel, LogLine, LogListQuery, LogsApi};
+pub use metrics::{
+    MetricsApi, QueueMetrics, QueueMetricsQuery, TaskQueueMetrics, TenantQueueMetrics,
+    WorkflowMetrics, WorkflowMetricsQuery,
+};
 pub use rate_limits::{
     RateLimit, RateLimitListQuery, RateLimitOrderBy, RateLimitOrderDirection, RateLimitsApi,
 };
 pub use routes::{Method, Operation, Route};
+pub use runs::{
+    DurableBranch, MetadataOperator, RunKind, RunListQuery, RunSelector, RunningFilter, RunsApi,
+    SortDirection, TaskEvent, TaskFilter, TaskStatus, TaskSummary, WorkflowRun, WorkflowRunDetails,
+};
+pub use schedules::{
+    ScheduleListQuery, ScheduleOrderBy, ScheduledRun, ScheduledRunStatus, SchedulesApi,
+    WorkflowRunStatus,
+};
 pub use tenant::{Tenant, TenantApi, TenantEnvironment, TenantVersion};
 pub use types::{JsonObject, Page, Pagination, ResourceMeta};
+pub use webhooks::{
+    HmacAlgorithm, HmacEncoding, Webhook, WebhookAuth, WebhookAuthType, WebhookListQuery,
+    WebhookSource, WebhookSpec, WebhookUpdate, WebhooksApi,
+};
+pub use workers::{
+    RegisteredWorkflow, SlotCapacity, Worker, WorkerKind, WorkerLabel, WorkerListQuery,
+    WorkerRuntime, WorkerStatus, WorkersApi,
+};
+pub use workflows::{Workflow, WorkflowListQuery, WorkflowTag, WorkflowsApi};
 
 /// A client for the Hatchet REST API. Cheap to clone; clones share one
 /// connection pool. Its `Debug` output never shows the token.

@@ -146,8 +146,6 @@ where
 /// Go's zero time (`0001-01-01T00:00:00Z`, which the engine sends for a
 /// timestamp nobody set — observed on both supported engines) all read as
 /// `None`.
-// Test-only until its first caller, the runs bundle, lands.
-#[cfg(test)]
 pub(crate) fn deserialize_option<'de, D>(deserializer: D) -> Result<Option<SystemTime>, D::Error>
 where
     D: serde::Deserializer<'de>,
