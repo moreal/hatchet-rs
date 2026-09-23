@@ -64,13 +64,21 @@
 //!
 //! The crate is a test tool and is never published; it deliberately does not
 //! depend on `hatchet-client`, so the SDK can depend on it in tests.
+//!
+//! With the `http` feature, `MockRest` is the same kind of double for the
+//! engine's REST API: a table of canned responses and a log of requests.
 
 #![warn(missing_docs)]
 
 mod dispatcher;
+#[cfg(feature = "http")]
+mod rest;
 mod services;
 mod state;
 mod v1_dispatcher;
+
+#[cfg(feature = "http")]
+pub use rest::{MockResponse, MockRest, RecordedRequest};
 
 use std::any::Any;
 use std::fmt;
@@ -121,7 +129,7 @@ pub use hatchet_proto::tonic;
 const DEFAULT_VERSION: &str = "v0.107.0";
 
 /// How long a `wait_for_*` call waits before it panics.
-const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How far a paused clock can jump in one park while a [`ClockPin`] is held.
 ///
