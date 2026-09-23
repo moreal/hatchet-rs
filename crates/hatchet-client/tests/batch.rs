@@ -454,6 +454,7 @@ async fn a_batch_action_calls_the_handler_once_with_every_item() {
 
     // STARTED names every member, and goes out before anything else.
     engine.wait_for_calls("SendBatchActionEvent", 2).await;
+    assert_eq!(engine.batch_events().len(), 2, "exactly two reports");
     let events = engine.batch_events();
     assert_eq!(
         events[0].event_type,
@@ -505,6 +506,7 @@ async fn every_item_completing_is_one_started_and_one_completed() {
     );
 
     engine.wait_for_calls("SendBatchActionEvent", 2).await;
+    assert_eq!(engine.batch_events().len(), 2, "exactly two reports");
     let started = events_of(&engine, StepActionEventType::StepEventTypeStarted);
     let completed = events_of(&engine, StepActionEventType::StepEventTypeCompleted);
     assert_eq!(started.len(), 1, "STARTED is sent once for the whole batch");
@@ -671,6 +673,7 @@ async fn a_broadcast_handler_answers_every_member_with_the_same_payload() {
     );
 
     engine.wait_for_calls("SendBatchActionEvent", 2).await;
+    assert_eq!(engine.batch_events().len(), 2, "exactly two reports");
     let completed = events_of(&engine, StepActionEventType::StepEventTypeCompleted);
     assert_eq!(completed.len(), 1);
     assert_eq!(
@@ -721,6 +724,7 @@ async fn a_handler_that_fails_or_panics_fails_every_member() {
         );
 
         engine.wait_for_calls("SendBatchActionEvent", 2).await;
+        assert_eq!(engine.batch_events().len(), 2, "exactly two reports");
         let failed = events_of(&engine, StepActionEventType::StepEventTypeFailed);
         assert_eq!(failed.len(), 1, "{what}");
         assert_eq!(failed[0].items.len(), 2, "{what}");
@@ -827,6 +831,7 @@ async fn a_batch_payload_that_cannot_be_read_fails_every_member_without_calling_
     engine.push_action(action);
 
     engine.wait_for_calls("SendBatchActionEvent", 2).await;
+    assert_eq!(engine.batch_events().len(), 2, "exactly two reports");
     let failed = events_of(&engine, StepActionEventType::StepEventTypeFailed);
     assert_eq!(failed.len(), 1);
     assert_eq!(

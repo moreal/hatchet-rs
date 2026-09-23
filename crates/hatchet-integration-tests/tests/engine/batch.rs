@@ -195,7 +195,9 @@ async fn five_runs_are_handled_as_one_batch_and_each_gets_its_own_result() {
 
     // Only now is the count read - beside an observation that had to have
     // happened in the same window.
-    let first = seen.recv().await.expect("the handler ran");
+    let first = harness::within("the handler reporting", seen.recv())
+        .await
+        .expect("the handler ran");
     println!(
         "[batch] {} item(s) after {:?}, batch_id={:?}, reason={:?}, expected={:?}, key={:?}",
         first.size, first.elapsed, first.batch_id, first.reason, first.expected, first.key,
@@ -288,7 +290,9 @@ async fn a_partly_filled_batch_is_flushed_by_its_interval() {
             .expect("the run completes");
         assert!(handled.batch <= 3, "a batch of at most three: {handled:?}");
     }
-    let first = seen.recv().await.expect("the handler ran");
+    let first = harness::within("the handler reporting", seen.recv())
+        .await
+        .expect("the handler ran");
     println!(
         "[interval] {} item(s) {:?} after the trigger, reason={:?}, expected={:?}",
         first.size,
