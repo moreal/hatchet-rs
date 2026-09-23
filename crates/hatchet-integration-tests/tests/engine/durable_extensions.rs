@@ -156,6 +156,40 @@ fn drained(observations: &mut mpsc::UnboundedReceiver<Seen>) -> Vec<Seen> {
     seen
 }
 
+/// How often [`releasing`] pushes its event again.
+///
+/// Under the capacity floor, so a run that holds the only durable slot is
+/// answered before the eviction manager may take it for waiting too long.
+const REPUSH: Duration = Duration::from_secs(5);
+
+/// Awaits `done`, pushing `key` now and again every [`REPUSH`] until it
+/// resolves.
+///
+/// For a run that has only just reported it started: that tells the test the
+/// handler is running, not that its wait is on the engine yet, and a push that
+/// lands first answers nothing. Nothing outside the SDK can observe the
+/// registration, so the push is repeated rather than timed. Seen on a 2-vCPU
+/// CI runner, where a single push after the start lost the race and the run
+/// was then evicted for capacity and never assigned again; reproduced locally
+/// by delaying the handler's wait by three seconds.
+async fn releasing<T>(client: &Client, key: &str, done: impl Future<Output = T>) -> T {
+    let pushing = async {
+        loop {
+            harness::within(
+                "pushing the releasing event",
+                client.events().push(key, &json!({}), PushOpts::default()),
+            )
+            .await
+            .expect("the event is pushed");
+            tokio::time::sleep(REPUSH).await;
+        }
+    };
+    tokio::select! {
+        value = done => value,
+        never = pushing => match never {},
+    }
+}
+
 /// Builds `builder` and starts the worker it describes.
 async fn started(builder: WorkerBuilder) -> harness::Running {
     let worker = harness::within(
@@ -888,21 +922,17 @@ async fn one_durable_slot_holds_two_runs_only_when_a_policy_lets_the_waiting_one
         panic!("a durable handler reports that it started");
     };
     assert_ne!(next_holder, holder, "the slot went to the other run");
-    // The second run registered its own wait after that push, so it needs one
-    // of its own.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    harness::within(
-        "releasing the second control run",
-        client
-            .events()
-            .push("release-control", &json!({}), PushOpts::default()),
-    )
-    .await
-    .expect("the event is pushed");
-    let _: Value = harness::within_for(
-        "the second control run finishing",
-        RESTORE_LIMIT,
-        second.result(),
+    // The second run registers its own wait after that push, so it needs one
+    // of its own — pushed until it lands, since the start is no proof the wait
+    // is on the engine yet.
+    let _: Value = releasing(
+        &client,
+        "release-control",
+        harness::within_for(
+            "the second control run finishing",
+            RESTORE_LIMIT,
+            second.result(),
+        ),
     )
     .await
     .expect("the released run completes");
@@ -985,21 +1015,19 @@ async fn one_durable_slot_holds_two_runs_only_when_a_policy_lets_the_waiting_one
     );
 
     // Both finish: the one that kept the slot and the one that was shed, each
-    // replaying its wait and finding it already answered.
-    harness::within(
-        "releasing the sheddable runs",
-        client
-            .events()
-            .push("release-shed", &json!({}), PushOpts::default()),
-    )
-    .await
-    .expect("the event is pushed");
-    let _: Value = harness::within_for("run A finishing", RESTORE_LIMIT, a.result())
-        .await
-        .expect("the run that was shed comes back and completes");
-    let _: Value = harness::within_for("run B finishing", RESTORE_LIMIT, b.result())
-        .await
-        .expect("the run that kept the slot completes");
+    // replaying its wait and finding it already answered. B has only just
+    // started, so the event is pushed until both are done (see `releasing`): a
+    // push that beat B's wait onto the engine would answer only A's, and B
+    // would be shed for capacity with nothing ever coming back for it.
+    releasing(&client, "release-shed", async {
+        let _: Value = harness::within_for("run A finishing", RESTORE_LIMIT, a.result())
+            .await
+            .expect("the run that was shed comes back and completes");
+        let _: Value = harness::within_for("run B finishing", RESTORE_LIMIT, b.result())
+            .await
+            .expect("the run that kept the slot completes");
+    })
+    .await;
 
     worker.stop().await;
 }
