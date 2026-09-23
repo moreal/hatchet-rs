@@ -12,9 +12,10 @@ use std::marker::PhantomData;
 use hatchet_proto::root::{StepRunResult, WorkflowRunEvent};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tracing::{Instrument, Span};
 
 use crate::error::{Error, Result, TaskFailure};
-use crate::{Client, RunOpts, Task, Workflow, retry, trigger};
+use crate::{Client, RunOpts, Task, Workflow, otel, retry, trigger};
 
 pub(crate) mod bulk;
 pub(crate) mod client;
@@ -72,13 +73,12 @@ impl<I, O> Task<I, O> {
     where
         I: Serialize,
     {
-        let run_id = trigger(client, self.name(), input, &opts).await?;
-        Ok(RunHandle {
-            run_id,
-            task_name: self.name().to_string(),
-            client: client.clone(),
-            _output: PhantomData,
-        })
+        let span = otel::run_workflow(self.name());
+        let run_id = trigger(client, self.name(), input, &opts, &span)
+            .instrument(span.clone())
+            .await;
+        otel::record_result(&span, &run_id);
+        Ok(self.handle(client, run_id?))
     }
 
     /// Triggers a run of this task and waits for its output.
@@ -124,7 +124,18 @@ impl<I, O> Task<I, O> {
         I: Serialize,
         O: DeserializeOwned,
     {
-        self.run_no_wait(client, input, opts).await?.result().await
+        // One span from the trigger to the result, the way the official Go
+        // SDK's `Run` holds its `hatchet.run_workflow` open while it waits
+        // (`sdks/go/workflow.go:932-963`).
+        let span = otel::run_workflow(self.name());
+        let output = async {
+            let run_id = trigger(client, self.name(), input, &opts, &span).await?;
+            self.handle(client, run_id).result().await
+        }
+        .instrument(span.clone())
+        .await;
+        otel::record_result(&span, &output);
+        output
     }
 
     /// Triggers a run of this task for every `(input, opts)` pair, in as few
@@ -187,28 +198,26 @@ impl<I, O> Task<I, O> {
     where
         I: Serialize,
     {
-        let requests = inputs
+        let inputs: Vec<(I, RunOpts)> = inputs.into_iter().collect();
+        let span = otel::run_workflows(self.name(), inputs.len());
+        let run_ids = trigger_all(client, self.name(), &inputs, &span)
+            .instrument(span.clone())
+            .await;
+        otel::record_result(&span, &run_ids);
+        Ok(run_ids?
             .into_iter()
-            .map(|(input, opts)| {
-                trigger::request(
-                    client.config().namespace(),
-                    self.name(),
-                    &input,
-                    &opts,
-                    None,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let run_ids = bulk::trigger_many(client, requests).await?;
-        Ok(run_ids
-            .into_iter()
-            .map(|run_id| RunHandle {
-                run_id,
-                task_name: self.name().to_string(),
-                client: client.clone(),
-                _output: PhantomData,
-            })
+            .map(|run_id| self.handle(client, run_id))
             .collect())
+    }
+
+    /// A handle on this task's run `run_id`.
+    fn handle(&self, client: &Client, run_id: String) -> RunHandle<O> {
+        RunHandle {
+            run_id,
+            task_name: self.name().to_string(),
+            client: client.clone(),
+            _output: PhantomData,
+        }
     }
 }
 
@@ -226,11 +235,12 @@ impl Workflow {
         input: &I,
         opts: RunOpts,
     ) -> Result<WorkflowRunHandle> {
-        let run_id = trigger(client, self.name(), input, &opts).await?;
-        Ok(WorkflowRunHandle {
-            run_id,
-            client: client.clone(),
-        })
+        let span = otel::run_workflow(self.name());
+        let run_id = trigger(client, self.name(), input, &opts, &span)
+            .instrument(span.clone())
+            .await;
+        otel::record_result(&span, &run_id);
+        Ok(self.handle(client, run_id?))
     }
 
     /// Triggers a run of this workflow and waits for every task in it to
@@ -248,7 +258,16 @@ impl Workflow {
         input: &I,
         opts: RunOpts,
     ) -> Result<WorkflowResult> {
-        self.run_no_wait(client, input, opts).await?.result().await
+        // One span from the trigger to the result, as in `Task::run`.
+        let span = otel::run_workflow(self.name());
+        let result = async {
+            let run_id = trigger(client, self.name(), input, &opts, &span).await?;
+            self.handle(client, run_id).result().await
+        }
+        .instrument(span.clone())
+        .await;
+        otel::record_result(&span, &result);
+        result
     }
 
     /// Triggers a run of this workflow for every `(input, opts)` pair, the
@@ -276,26 +295,24 @@ impl Workflow {
         client: &Client,
         inputs: impl IntoIterator<Item = (I, RunOpts)>,
     ) -> Result<Vec<WorkflowRunHandle>> {
-        let requests = inputs
+        let inputs: Vec<(I, RunOpts)> = inputs.into_iter().collect();
+        let span = otel::run_workflows(self.name(), inputs.len());
+        let run_ids = trigger_all(client, self.name(), &inputs, &span)
+            .instrument(span.clone())
+            .await;
+        otel::record_result(&span, &run_ids);
+        Ok(run_ids?
             .into_iter()
-            .map(|(input, opts)| {
-                trigger::request(
-                    client.config().namespace(),
-                    self.name(),
-                    &input,
-                    &opts,
-                    None,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let run_ids = bulk::trigger_many(client, requests).await?;
-        Ok(run_ids
-            .into_iter()
-            .map(|run_id| WorkflowRunHandle {
-                run_id,
-                client: client.clone(),
-            })
+            .map(|run_id| self.handle(client, run_id))
             .collect())
+    }
+
+    /// A handle on this workflow's run `run_id`.
+    fn handle(&self, client: &Client, run_id: String) -> WorkflowRunHandle {
+        WorkflowRunHandle {
+            run_id,
+            client: client.clone(),
+        }
     }
 }
 
@@ -816,15 +833,18 @@ fn decode<T: DeserializeOwned>(run_id: &str, result: &StepRunResult) -> Result<T
     })
 }
 
-/// Triggers a run of the workflow declared as `name`, with no parent, and
-/// hands back its run id.
-pub(crate) async fn trigger<I: Serialize>(
+/// Triggers a run of the workflow declared as `name`, with no parent, under
+/// `span` — whose traceparent the request carries (with the `otel` feature)
+/// and on which the run's id is recorded — and hands back its run id.
+async fn trigger<I: Serialize>(
     client: &Client,
     name: &str,
     input: &I,
     opts: &RunOpts,
+    span: &Span,
 ) -> Result<String> {
-    let request = trigger::request(client.config().namespace(), name, input, opts, None)?;
+    let mut request = trigger::request(client.config().namespace(), name, input, opts, None)?;
+    otel::inject(span, &mut request.additional_metadata);
     let response = retry::unary(|| {
         let mut workflows = client.workflows_grpc();
         let request = retry::timed(request.clone());
@@ -832,7 +852,32 @@ pub(crate) async fn trigger<I: Serialize>(
     })
     .await
     .map_err(|status| crate::collision::from_trigger(Error::from(status)))?;
-    Ok(response.into_inner().workflow_run_id)
+    let run_id = response.into_inner().workflow_run_id;
+    span.record("hatchet.child_workflow_run_id", run_id.as_str());
+    Ok(run_id)
+}
+
+/// Builds the request for every `(input, opts)` pair — each carrying
+/// `span`'s traceparent, as Go's `RunMany` puts its one
+/// `hatchet.run_workflows` span into every item (`sdks/go/workflow.go:1151`)
+/// — and sends them in as few `BulkTriggerWorkflow` calls as the engine
+/// allows. Every request is built before the first call.
+async fn trigger_all<I: Serialize>(
+    client: &Client,
+    name: &str,
+    inputs: &[(I, RunOpts)],
+    span: &Span,
+) -> Result<Vec<String>> {
+    let requests = inputs
+        .iter()
+        .map(|(input, opts)| {
+            let mut request =
+                trigger::request(client.config().namespace(), name, input, opts, None)?;
+            otel::inject(span, &mut request.additional_metadata);
+            Ok(request)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    bulk::trigger_many(client, requests).await
 }
 
 #[cfg(test)]

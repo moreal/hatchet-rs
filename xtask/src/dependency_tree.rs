@@ -1,7 +1,8 @@
 //! Acceptance criterion 4 of P9: `hatchet-client` links no HTTP client
-//! unless its `rest` feature asks for one. Checked on the resolved
-//! dependency graph (`cargo tree`), not on the manifest, so a transitive
-//! path would be caught too.
+//! unless its `rest` feature asks for one; criterion 1 of P10: no
+//! OpenTelemetry unless its `otel` feature asks, and never the OpenTelemetry
+//! SDK. Checked on the resolved dependency graph (`cargo tree`), not on the
+//! manifest, so a transitive path would be caught too.
 
 #[cfg(test)]
 mod tests {
@@ -87,6 +88,43 @@ mod tests {
         assert!(
             !has(&aws_lc, "ring"),
             "a tls-aws-lc build with `rest` links ring as well: {aws_lc:?}"
+        );
+    }
+
+    /// P10 criterion 1: OpenTelemetry is linked only with the `otel` feature,
+    /// and even then only its API — the SDK and every exporter stay the
+    /// user's choice.
+    #[test]
+    fn opentelemetry_is_linked_only_with_the_otel_feature_and_its_sdk_never() {
+        let Some(default) = normal_dependencies(&[]) else {
+            return;
+        };
+        let bare = normal_dependencies(&["--no-default-features"]).expect("cargo tree ran once");
+        let rest = normal_dependencies(&["--features", "rest"]).expect("cargo tree ran once");
+        for names in [&default, &bare, &rest] {
+            assert!(
+                has(names, "tonic"),
+                "control: the listing is real: {names:?}"
+            );
+            for absent in [
+                "opentelemetry",
+                "tracing-opentelemetry",
+                "opentelemetry_sdk",
+            ] {
+                assert!(
+                    !has(names, absent),
+                    "{absent} is in hatchet-client's graph without `otel`: {names:?}"
+                );
+            }
+        }
+
+        // The control: the feature does bring the API.
+        let with_otel = normal_dependencies(&["--features", "otel"]).expect("cargo tree ran once");
+        assert!(has(&with_otel, "opentelemetry"), "{with_otel:?}");
+        assert!(has(&with_otel, "tracing-opentelemetry"), "{with_otel:?}");
+        assert!(
+            !has(&with_otel, "opentelemetry_sdk"),
+            "the OpenTelemetry SDK is the user's choice, never this crate's: {with_otel:?}"
         );
     }
 }

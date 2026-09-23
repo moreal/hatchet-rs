@@ -25,6 +25,12 @@ http-body-util = "0.1"
 hyper = "1"
 hyper-util = "0.1"
 libc = "0.2"
+# OpenTelemetry, for hatchet-client's `otel` feature. The two API lines move
+# together: tracing-opentelemetry 0.33 is built on opentelemetry 0.32, and a
+# user's own subscriber has to use the same pair for a trace to continue.
+opentelemetry = { version = "0.32", default-features = false }
+# Tests only: the SDK and its exporters are the user's choice.
+opentelemetry_sdk = { version = "0.32", default-features = false }
 rand = "0.9"
 # The 0.12 line: its `rustls-tls-*` features map one-to-one onto the
 # `tls-*` features hatchet-client already has (see crates/hatchet-rest).
@@ -40,6 +46,7 @@ tokio-stream = "0.1"
 tokio-util = "0.7"
 tower = "0.5"
 tracing = "0.1"
+tracing-opentelemetry = { version = "0.33", default-features = false }
 tracing-subscriber = "0.3"
 url = "2"
 # `cargo xtask check-rest` walks the OpenAPI YAML; no serde mapping needed.

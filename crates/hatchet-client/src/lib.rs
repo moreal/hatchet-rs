@@ -72,6 +72,27 @@
 //! that crate. The `tls-*` features are forwarded to it, so one TLS stack is
 //! linked. Without the feature, this crate links no HTTP client.
 //!
+//! Triggering a run opens a `tracing` span named the way the official Go SDK
+//! names its own: `hatchet.run_workflow` around [`Task::run_no_wait`],
+//! [`Task::run`] and their [`Workflow`] counterparts (for `run`, until the
+//! result arrives), and one `hatchet.run_workflows` around a `run_many`. They
+//! are `INFO` spans with the attributes `instrumentor`,
+//! `hatchet.workflow_name` (as declared), `hatchet.child_workflow_run_id` or
+//! `hatchet.num_workflows`, and the `otel.kind`/`otel.status_*` fields a
+//! `tracing-opentelemetry` layer turns into a producer span and its status.
+//! They exist with or without any feature, and never record a run's input or
+//! metadata.
+//!
+//! With the `otel` feature (off by default), a trigger also writes its span's
+//! W3C `traceparent` (version `00`) into the run's additional metadata under
+//! the key `"traceparent"` — the key the official SDKs use — replacing a
+//! value already there, as they do; a `run_many` writes its one span's value
+//! into every run. That happens only when the subscriber has a
+//! `tracing-opentelemetry` 0.33 layer (built on `opentelemetry` 0.32, the
+//! pair this crate links) and the span is enabled; otherwise the metadata is
+//! sent as given. No OpenTelemetry type appears in this crate's API, and the
+//! OpenTelemetry SDK and exporters are the application's own choice.
+//!
 //! Declare a task, register it on a worker, and let the engine hand it work.
 //! The handler's [`Context`] is how it talks back: logging, asking for more
 //! time, streaming partial results, spawning child runs.
@@ -170,6 +191,7 @@ mod declare;
 mod durable;
 mod error;
 mod events;
+mod otel;
 mod rate_limits;
 mod retry;
 mod runs;

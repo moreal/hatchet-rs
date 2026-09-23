@@ -74,6 +74,7 @@ each crate's own README.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
+cargo test -p hatchet-client --test otel --locked
 cargo check --workspace --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 cargo build -p hatchet-client --examples --locked
@@ -95,6 +96,19 @@ for p in hatchet-client hatchet-rest; do
            "--no-default-features --features tls-aws-lc,tls-webpki-roots"; do
     cargo check -p $p $f --locked || break 2
   done
+done
+```
+
+`cargo test -p hatchet-client --test otel` runs without the `otel` feature on
+purpose: `--all-features` only ever runs that file with it. When touching the
+`otel` feature or `src/otel/`, also check it on the default TLS, on none, and
+beside `rest`, as CI does:
+
+```sh
+for f in "--features otel" \
+         "--no-default-features --features otel" \
+         "--features otel,rest"; do
+  cargo check -p hatchet-client $f --locked || break
 done
 ```
 

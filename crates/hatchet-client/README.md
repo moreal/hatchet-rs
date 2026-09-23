@@ -102,13 +102,17 @@ feature that forwards to tonic's feature of the same name:
 | `tls-native-roots` | yes | verify the engine against the platform's trust store |
 | `tls-webpki-roots` | no | verify it against the bundled webpki roots |
 | `rest` | no | `Client::rest()`: the REST management API through `hatchet-rest` (links reqwest); the `tls-*` features are forwarded to it |
+| `otel` | no | a trigger writes its `hatchet.run_workflow`/`hatchet.run_workflows` span's W3C `traceparent` into the run's additional metadata, as the official SDKs do (links `opentelemetry` 0.32's API and `tracing-opentelemetry` 0.33, never the OpenTelemetry SDK) |
 
 With no crypto provider the crate still builds, and plaintext
 (`HATCHET_CLIENT_TLS_STRATEGY=none`) still works; `tls` and `mtls` then fail at
 `Client::new` with an `Error::Config` that names the features to enable. Native
 roots win when both root stores are compiled in, and
 `HATCHET_CLIENT_TLS_ROOT_CA_FILE` overrides both. Without `rest`, this crate
-links no HTTP client (a test in `xtask` checks the dependency graph).
+links no HTTP client (a test in `xtask` checks the dependency graph). The
+trigger spans are `tracing` spans and exist without `otel`; the feature only
+adds the `traceparent`, and only when the application's subscriber has a
+`tracing-opentelemetry` 0.33 layer.
 
 ## License
 

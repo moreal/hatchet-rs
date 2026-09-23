@@ -28,6 +28,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo check --workspace --locked
       - run: cargo test --workspace --all-features --locked
+      # `tests/otel.rs` without the feature: the spans are there and nothing is
+      # injected. `--all-features` above only ever runs it with the feature.
+      - run: cargo test -p hatchet-client --test otel --locked
       # The dry-run in `package` only verifies the libraries; examples have no
       # other gate.
       - run: cargo build -p hatchet-client --examples --locked
@@ -58,6 +61,13 @@ jobs:
             features: "--no-default-features --features rest"
           - crate: hatchet-client
             features: "--no-default-features --features rest,tls-aws-lc,tls-webpki-roots"
+          # The `otel` feature, on the default TLS, on none, and beside `rest`.
+          - crate: hatchet-client
+            features: "--features otel"
+          - crate: hatchet-client
+            features: "--no-default-features --features otel"
+          - crate: hatchet-client
+            features: "--features otel,rest"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
