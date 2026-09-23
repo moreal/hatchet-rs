@@ -123,16 +123,16 @@ pub struct Worker {
     #[serde(default, deserialize_with = "crate::time::deserialize_option")]
     pub last_listener_established: Option<SystemTime>,
     /// The action ids it takes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub actions: Vec<String>,
     /// The workflows it registered.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub registered_workflows: Vec<RegisteredWorkflow>,
     /// Capacity per slot type (`default`, `durable`, …).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub slot_config: BTreeMap<String, SlotCapacity>,
     /// Its labels.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub labels: Vec<WorkerLabel>,
     /// What it reported about itself.
     #[serde(default)]
@@ -321,6 +321,25 @@ impl WorkersApi<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// `worker:update` answers with `"actions": null` and without `labels`
+    /// or `registeredWorkflows` on both supported engines.
+    #[test]
+    fn a_worker_update_answer_with_null_lists_decodes() {
+        let worker: super::Worker = serde_json::from_value(serde_json::json!({
+            "metadata": {"id": "w-1", "createdAt": "2026-09-26T00:00:00Z", "updatedAt": "2026-09-26T00:00:00Z"},
+            "name": "w",
+            "type": "SELFHOSTED",
+            "status": "PAUSED",
+            "actions": null,
+            "slotConfig": null
+        }))
+        .expect("null lists read as empty");
+        assert!(worker.actions.is_empty());
+        assert!(worker.registered_workflows.is_empty());
+        assert!(worker.labels.is_empty());
+        assert!(worker.slot_config.is_empty());
+    }
+
     use super::*;
 
     #[test]

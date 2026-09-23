@@ -149,6 +149,18 @@ impl Pagination {
     }
 }
 
+/// Reads an explicit `null` as the type's default. The engine writes `null`
+/// for list fields it has nothing for (`worker:update` answers with
+/// `"actions": null`), and `#[serde(default)]` alone only covers a key that
+/// is absent.
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
