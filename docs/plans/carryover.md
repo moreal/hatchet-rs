@@ -89,3 +89,4 @@
 
 ## 릴리스 이후
 - docs.rs 빌드 결과 확인
+- **`otel::a_replayed_durable_spawn_keeps_the_first_attempts_trace_in_the_child`가 부하 상태에서 4회 중 2회 실패한 것을 한 번 관찰했다**(v0.107.0, 재실행의 trace id가 첫 시도와 다름, `otel.rs:840`). 이후 격리·모듈·전체 스위트·두 엔진 동시 실행에 CPU 부하까지 걸어 19회 이상 돌렸으나 재현되지 않았고, 재현된 실행에서는 엔진이 재배정 시 첫 시도의 traceparent를 그대로 넘겼다. 남은 가설: 테스트별 `set_default` 구독자와 tracing-core의 전역 callsite Interest 캐시 상호작용(구독자 없는 스레드에서 먼저 닿은 callsite가 비활성으로 캐시되면 `start_step_run` 스팬이 루트가 된다). 다시 실패하면 그 실행의 스팬 덤프(부모·remote 여부·worker id)를 먹여 판정할 것.
