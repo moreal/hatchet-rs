@@ -839,8 +839,9 @@ impl SchedulesApi<'_> {
 > `hatchet.step_run_id`/`hatchet.step_id`/`hatchet.action_name`/`hatchet.step_name`/
 > `hatchet.retry_count`(+있을 때 `hatchet.workflow_id`/`hatchet.workflow_version_id`/
 > `hatchet.parent_workflow_run_id`/`hatchet.child_workflow_index`/`hatchet.child_workflow_key`)를
-> 쓴다. Python에만 있는 `hatchet.cancel_step_run`(Go는 열지 않는다)과 이 SDK만의
-> `hatchet-rest` `hatchet.schedule_workflow`(주입 없음, Go 그대로)를 더했다. 이벤트 푸시
+> 쓴다. Python에만 있는 `hatchet.cancel_step_run`(Go는 열지 않는다)과
+> `hatchet-rest`의 `hatchet.schedule_workflow`(Go도 연다; 주입 없음)를 더했다. 기준 7의 예제는
+> stdout 익스포터 대신 인메모리 익스포터로 트레이스 id를 직접 출력한다. 이벤트 푸시
 > (`hatchet.push_event`/`bulk_push_event`)에도 traceparent를 주입한다. 엔진의 OTLP
 > 수집기로는 기본으로 보내지 않는다(Go·Python의 계측기는 보낸다 — 의도적 차이 13번,
 > `docs/plans/carryover.md`의 `## P10 이후`). 예제 이름은 `examples/otel.rs`. Task 0

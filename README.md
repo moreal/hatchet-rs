@@ -272,10 +272,10 @@ tracing_subscriber::registry()
   siblings): one trace runs from the caller, through the trigger, the
   worker's run and a child it spawns; a `traceparent` pushed with an event
   continues in the run that event triggers; an engine-sent cancellation opens
-  `hatchet.cancel_step_run` as a child of the run's own trace.
+  a `hatchet.cancel_step_run` span (a root span, as in the Python SDK).
 - **Verified, per engine version, for a run that arrives without a valid
   `traceparent`:** v0.107.0 adds an engine `traceparent` derived from the run
-  id (stable across a replay), so a worker's spans join the engine's own
+  id, so a worker's spans join the engine's own
   trace even when no client started one; v0.80.0 adds nothing, and the run's
   span starts a trace of its own. This holds both for a run with **no**
   `traceparent` in its metadata and for one with a **malformed** value (for
@@ -284,17 +284,19 @@ tracing_subscriber::registry()
   run **continues that engine-derived trace** — it is not a fresh, isolated
   root there, even though the value the client sent could not be parsed; on
   v0.80.0 the malformed value reaches the handler exactly as sent, this SDK's
-  parser rejects it, and the run is a root. A version-`ff`, all-zero-id or
-  uppercase-hex value is instead kept as sent by both engines and rejected by
-  this SDK's parser the same way a v0.80.0 malformed value is. v0.81–v0.106
-  were not measured (see `docs/plans/carryover.md`).
+  parser rejects it, and the run is a root. Measured in the P10 spike, with
+  no standing test: a version-`ff`, all-zero-id or uppercase-hex value is
+  kept as sent by both engines (and rejected by this SDK's parser the same
+  way), and v0.107.0's engine-derived value is stable across a replay.
+  v0.81–v0.106 were not measured (see `docs/plans/carryover.md`).
 - **Verified against v0.107.0 only** (the durable-spawn gate,
   `DURABLE_SPAWN_MIN_ENGINE_VERSION`, already excludes v0.80.0 from durable
   spawn): a replayed durable spawn sends a new `traceparent`, but the engine
   hands back the same child the first attempt started, which keeps that
   first attempt's `traceparent` — the engine's determinism check ignores the
   metadata.
-- `tracestate` is preserved by both engines and never touched by this SDK.
+- `tracestate` is never touched by this SDK; that both engines preserve it
+  was measured in the P10 spike (no standing test).
 - The SDK sets up no exporter and reads no `OTEL_*` variable — neither do the
   official SDKs; configure your OpenTelemetry SDK as you would for any
   service. The official instrumentors also export to the engine's own OTLP
@@ -629,7 +631,7 @@ These are implementation choices, not design goals:
     takes the first row of a name search (`workflows.go:48-69`), which for
     `greet` can be `greeter`.
 40. **A REST cancel/replay filter must narrow.** Same rule as `TasksFilter`
-    (15 above); Go sends whatever it is given.
+    (16 above); Go sends whatever it is given.
 41. **Only a bodiless `GET` is retried over REST** — this is Go's policy
     (`pkg/client/retry/rest.go:143-169`); Python's tenacity wrapper also
     retries 404 and 5xx on writes (`clients/rest/tenacity_utils.py:39-47`).
@@ -639,7 +641,7 @@ These are implementation choices, not design goals:
 - **Tracing spans are at `INFO`, so a filter that turns them off also turns
   off propagation.** A `RUST_LOG`/`EnvFilter` setting that drops
   `hatchet_client` below `INFO` (or filters out the trigger/run spans by
-  name) means `otel::inject` has nothing to read a context from, and a run
+  name) means the trigger has no span to read a context from, and a run
   goes out with no `traceparent` this SDK added, exactly as if the `otel`
   feature were off.
 - **`otel` propagation needs your subscriber's `tracing-opentelemetry` layer
@@ -662,7 +664,7 @@ These are implementation choices, not design goals:
   hang: the engine ran the child on a different worker in both directions
   (both engine versions). Naming a worker the child is not registered on is a
   silent no-op from the engine's side, even though this SDK still sends it
-  (see Differences #31).
+  (see Differences #32).
 - **Idempotency keys are only enforced on v0.107.0.** This SDK refuses to
   register a workflow that uses `Idempotency` against an older engine
   (`Error::UnsupportedFeature`, gated at `IDEMPOTENCY_MIN_ENGINE_VERSION`);
@@ -745,7 +747,7 @@ These are implementation choices, not design goals:
   UNIX_EPOCH` — and a filter with `since`/`until` as its only narrowing
   still matches every run of the whole tenant in that window, cancelled or
   replayed ones included; `cancel_matching`/`replay_matching` refuse such a
-  filter rather than send it (see Differences #15). `statuses` must be the
+  filter rather than send it (see Differences #16). `statuses` must be the
   engine's own enumerator names in upper case (`RunStatus::as_str`); anything
   else, including a lowercase name or a numeric code, comes back as a bare
   `Internal` error. A `statuses` filter also matches the engine's *own*

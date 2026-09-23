@@ -5,9 +5,9 @@
 //! each run's `traceparent`. The spans are this SDK's own `tracing` spans;
 //! a `tracing-opentelemetry` layer hands them to OpenTelemetry, and any
 //! exporter works the same way from there (OTLP to a collector, above all).
-//! This example uses an in-memory exporter and prints the trace ids by
-//! hand, so it needs no exporter crate beyond what the `otel` feature
-//! already links for testing.
+//! This example uses `opentelemetry_sdk`'s in-memory exporter (a
+//! dev-dependency of this crate) and prints the trace ids by hand, so it
+//! needs no exporter crate beyond that.
 //!
 //! Run against a local hatchet-lite engine (see `examples/README.md`):
 //!
@@ -89,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = worker.shutdown_handle();
     let running = tokio::spawn(worker.run());
 
-    // The caller's own span: `greet_task.run` below opens its
+    // The caller's own span: `greet.run` below opens its
     // `hatchet.run_workflow` span as a child of whatever is current, so
     // triggering inside this one makes the whole run part of this trace.
     let caller_span = tracing::info_span!("caller");

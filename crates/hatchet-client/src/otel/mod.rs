@@ -107,7 +107,9 @@ pub(crate) fn start_step_run(action: &AssignedAction, worker_id: &str) -> Span {
     // First, before anything can start the OpenTelemetry span: its parent is
     // fixed from then on.
     #[cfg(feature = "otel")]
-    traceparent::continue_from(&span, action.additional_metadata.as_deref());
+    if !span.is_disabled() {
+        traceparent::continue_from(&span, action.additional_metadata.as_deref());
+    }
     if let Some(id) = &action.workflow_id {
         span.record("hatchet.workflow_id", id.as_str());
     }
@@ -148,7 +150,9 @@ pub(crate) fn start_batch_run(action: &AssignedAction, worker_id: &str, members:
         hatchet.batch_size = count(members),
     );
     #[cfg(feature = "otel")]
-    traceparent::continue_from(&span, action.additional_metadata.as_deref());
+    if !span.is_disabled() {
+        traceparent::continue_from(&span, action.additional_metadata.as_deref());
+    }
     span
 }
 
