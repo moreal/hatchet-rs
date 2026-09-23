@@ -1,0 +1,127 @@
+# The hatchet-rs end-to-end stack: a worker built on this SDK, in its own
+# image, next to hatchet-lite, and a second container that checks it from
+# outside. Driven by e2e/run.sh (see docs/plans/2026-09-27-e1-e2e-compose.md).
+#
+# No port is published to the host: every container reaches the others by
+# service name on the project's own network, so two engine versions (two
+# projects, `run.sh -p …`) can run side by side, and nothing collides with
+# an engine started for the examples or the integration tests.
+name: hatchet-rs-e2e
+
+# The engine's settings. `token` runs with the same ones, because
+# `hatchet-admin token create` writes the addresses it finds here into the
+# token's claims — and `hatchet:7077` / `http://hatchet:8888` are what a
+# container on this network can reach.
+x-hatchet-env: &hatchet-env
+  DATABASE_URL: "postgresql://hatchet:hatchet@postgres:5432/hatchet?sslmode=disable"
+  SERVER_AUTH_COOKIE_DOMAIN: "localhost"
+  SERVER_AUTH_COOKIE_INSECURE: "t"
+  SERVER_AUTH_SET_EMAIL_VERIFIED: "t"
+  SERVER_GRPC_BIND_ADDRESS: "0.0.0.0"
+  SERVER_GRPC_BROADCAST_ADDRESS: "hatchet:7077"
+  SERVER_GRPC_INSECURE: "t"
+  SERVER_GRPC_PORT: "7077"
+  # hatchet-lite's own internal client, inside the same container.
+  SERVER_INTERNAL_CLIENT_INTERNAL_GRPC_BROADCAST_ADDRESS: "localhost:7077"
+  # A test stack never phones home (the official repository's AGENTS.md).
+  SERVER_SECURITY_CHECK_ENABLED: "false"
+  SERVER_URL: "http://hatchet:8888"
+
+# What the worker and the check read: hatchet-client's own variables, set
+# explicitly rather than left to the token's claims, and the token file the
+# image's entrypoint turns into HATCHET_CLIENT_TOKEN.
+x-client-env: &client-env
+  E2E_TOKEN_FILE: "/token/hatchet.token"
+  HATCHET_CLIENT_HOST_PORT: "hatchet:7077"
+  HATCHET_CLIENT_SERVER_URL: "http://hatchet:8888"
+  HATCHET_CLIENT_TLS_STRATEGY: "none"
+  HATCHET_CLIENT_NAMESPACE: "e2e"
+
+x-hatchet-image: &hatchet-image "ghcr.io/hatchet-dev/hatchet/hatchet-lite:${HATCHET_LITE_VERSION:-v0.107.0}"
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: hatchet
+      POSTGRES_PASSWORD: hatchet
+      POSTGRES_DB: hatchet
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hatchet -d hatchet"]
+      interval: 1s
+      timeout: 5s
+      retries: 60
+
+  hatchet:
+    image: *hatchet-image
+    environment: *hatchet-env
+    volumes:
+      # Filled by the image's entrypoint on first boot (`hatchet-admin
+      # quickstart --overwrite=false`), signing keys included. `token`
+      # mounts the same volume to sign with the same keys.
+      - hatchet-config:/config
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # Cheap and free of side effects. Whether the default tenant exists
+      # yet is for `token` to find out: it retries until issuing succeeds.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8888/api/ready && nc -z 127.0.0.1 7077"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
+      start_period: 5s
+
+  token:
+    image: *hatchet-image
+    environment: *hatchet-env
+    entrypoint: ["/bin/sh", "/e2e/token.sh"]
+    volumes:
+      - ./token.sh:/e2e/token.sh:ro
+      - hatchet-config:/config:ro
+      - token:/token
+    depends_on:
+      hatchet:
+        condition: service_healthy
+    restart: "no"
+
+  worker:
+    build:
+      context: ..
+      dockerfile: e2e/Dockerfile
+    image: hatchet-rs-e2e:local
+    command: ["e2e-worker"]
+    # Docker's init as PID 1: it hands SIGTERM to the worker (which the
+    # entrypoint `exec`s into) and reaps what it leaves behind.
+    init: true
+    environment: *client-env
+    volumes:
+      - token:/token:ro
+    depends_on:
+      token:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+
+  check:
+    image: hatchet-rs-e2e:local
+    pull_policy: never
+    command: ["e2e-check"]
+    init: true
+    # Not started by `up`; `run.sh` runs it in the foreground with
+    # `docker compose run`, which hands its exit code back.
+    profiles: ["check"]
+    environment:
+      <<: *client-env
+      E2E_EXPECT_ENGINE_VERSION: "${HATCHET_LITE_VERSION:-v0.107.0}"
+      E2E_FORCE_FAIL: "${E2E_FORCE_FAIL:-}"
+    volumes:
+      - token:/token:ro
+    depends_on:
+      token:
+        condition: service_completed_successfully
+      worker:
+        condition: service_started
+
+volumes:
+  hatchet-config:
+  token:

@@ -796,6 +796,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatchet-e2e"
+version = "0.0.0"
+dependencies = [
+ "hatchet-client",
+ "hatchet-rest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "hatchet-integration-tests"
 version = "0.1.0"
 dependencies = [

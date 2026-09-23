@@ -1,0 +1,31 @@
+[package]
+name = "hatchet-e2e"
+description = "A worker built on hatchet-client, run from a container image against hatchet-lite under Docker Compose, and the driver that checks it from outside"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Never published: `cargo publish --workspace` skips it, as it does
+# hatchet-integration-tests and xtask.
+publish = false
+
+[[bin]]
+name = "e2e-worker"
+path = "src/bin/e2e-worker.rs"
+
+[[bin]]
+name = "e2e-check"
+path = "src/bin/e2e-check.rs"
+
+[dependencies]
+hatchet-client = { path = "../crates/hatchet-client", features = ["rest"] }
+hatchet-rest = { path = "../crates/hatchet-rest" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
