@@ -439,16 +439,28 @@ async fn cancel_matching_hits_the_tagged_run_and_spares_the_control() {
     let filter = TasksFilter::new()
         .since(since)
         .additional_metadata([("run", namespace.as_str())]);
-    let cancelled_tasks = harness::within(
-        "cancelling the tagged run",
-        client.runs().cancel_matching(filter),
+    //
+    // The same lag can hide the run from the filter altogether, so an empty
+    // match is asked again. The limit is shorter than `PATIENCE`, which is
+    // when the tagged handler stops waiting to be cancelled.
+    harness::within_for(
+        "the filter matching the tagged run's task",
+        Duration::from_secs(30),
+        async {
+            loop {
+                let cancelled_tasks = client
+                    .runs()
+                    .cancel_matching(filter.clone())
+                    .await
+                    .expect("cancel_matching succeeds");
+                if !cancelled_tasks.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        },
     )
-    .await
-    .expect("cancel_matching succeeds");
-    assert!(
-        !cancelled_tasks.is_empty(),
-        "the filter must have matched the tagged run's task"
-    );
+    .await;
 
     let cancelled = harness::within_for(
         "the tagged handler noticing the cancellation",

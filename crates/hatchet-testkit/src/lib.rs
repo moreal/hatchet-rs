@@ -365,13 +365,18 @@ impl MockEngine {
             .accept_compressed(CompressionEncoding::Gzip)
             .send_compressed(CompressionEncoding::Gzip);
         tokio::spawn(async move {
+            // Without this, Nagle's algorithm holds a small frame back until the
+            // client acknowledges the one before it, which takes up to 40 ms
+            // of real time. Under a paused clock that is seconds of virtual
+            // time, long enough for unrelated timers to fire first.
+            let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
             let served = Server::builder()
                 .add_service(dispatcher)
                 .add_service(admin)
                 .add_service(workflows)
                 .add_service(events)
                 .add_service(v1_dispatcher)
-                .serve_with_incoming_shutdown(TcpIncoming::from(listener), async {
+                .serve_with_incoming_shutdown(incoming, async {
                     let _ = shutdown_rx.await;
                 })
                 .await;
